@@ -1,0 +1,643 @@
+import { Chess } from 'chess.js';
+import { detectOpening, isBookPly } from '../chess/openings';
+import {
+  AnalyzedMove,
+  BotProfile,
+  Color,
+  GameReviewReport,
+  MoveClassification,
+} from '../types/tournament';
+
+export interface EngineLine {
+  multipv: number;
+  cp: number;
+  mate: number | null;
+  pvUci: string[];
+  pvSan: string[];
+  depth: number;
+}
+
+export type StockfishVariant = 'lite' | 'full';
+
+export interface EvalResult {
+  cp: number; // White POV centipawns
+  mate: number | null; // White POV mate in N
+  bestMoveUci: string | null;
+  pvUci: string[];
+  secondBestCp: number | null;
+  lines: EngineLine[];
+  depth: number;
+}
+
+export const CLASSIFICATION_META: Record<
+  MoveClassification,
+  { label: string; symbol: string; color: string; bg: string }
+> = {
+  brilliant: { label: 'Brilliant', symbol: '!!', color: '#1baca6', bg: 'rgba(27, 172, 166, 0.18)' },
+  great: { label: 'Great', symbol: '!', color: '#5c8bb0', bg: 'rgba(92, 139, 176, 0.18)' },
+  best: { label: 'Best', symbol: '★', color: '#81b64c', bg: 'rgba(129, 182, 76, 0.18)' },
+  excellent: { label: 'Excellent', symbol: '✓', color: '#96bc4b', bg: 'rgba(150, 188, 75, 0.16)' },
+  good: { label: 'Good', symbol: '✓', color: '#96af8b', bg: 'rgba(150, 175, 139, 0.16)' },
+  book: { label: 'Book', symbol: 'B', color: '#a88865', bg: 'rgba(168, 136, 101, 0.18)' },
+  tricky: { label: 'Tricky', symbol: '!?', color: '#8f5cc9', bg: 'rgba(143, 92, 201, 0.22)' },
+  inaccuracy: { label: 'Inaccuracy', symbol: '?!', color: '#f7c631', bg: 'rgba(247, 198, 49, 0.18)' },
+  mistake: { label: 'Mistake', symbol: '?', color: '#e58f2a', bg: 'rgba(229, 143, 42, 0.18)' },
+  blunder: { label: 'Blunder', symbol: '??', color: '#ca3431', bg: 'rgba(202, 52, 49, 0.22)' },
+};
+
+/** Lichess / Chess.com-style logistic win percentage from centipawns (White POV) */
+export function cpToWinPct(cp: number, mate: number | null = null): number {
+  if (mate !== null) return mate > 0 ? 100 : 0;
+  const clamped = Math.max(-1200, Math.min(1200, cp));
+  return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * clamped)) - 1);
+}
+
+export function formatEvalScore(cp: number, mate: number | null): string {
+  if (mate !== null) return mate > 0 ? `M${mate}` : `-M${Math.abs(mate)}`;
+  const pawns = cp / 100;
+  if (Math.abs(pawns) < 0.05) return '0.0';
+  return pawns > 0 ? `+${pawns.toFixed(1)}` : pawns.toFixed(1);
+}
+
+function moveAccuracy(winPctLoss: number): number {
+  if (winPctLoss <= 0) return 100;
+  const acc = 103.1668 * Math.exp(-0.04354 * winPctLoss) - 3.1669;
+  return Math.max(0, Math.min(100, acc));
+}
+
+function pieceMaterialCount(fen: string, color: Color): number {
+  const vals: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9 };
+  const board = fen.split(' ')[0] || '';
+  let sum = 0;
+  for (const ch of board) {
+    const low = ch.toLowerCase();
+    if (!(low in vals)) continue;
+    const isW = ch === ch.toUpperCase();
+    if ((color === 'w' && isW) || (color === 'b' && !isW)) sum += vals[low];
+  }
+  return sum;
+}
+
+function uciToSanLine(fen: string, uciMoves: string[], maxLen = 5): string[] {
+  const chess = new Chess(fen);
+  const out: string[] = [];
+  for (let i = 0; i < Math.min(maxLen, uciMoves.length); i++) {
+    const u = uciMoves[i];
+    if (!u || u.length < 4) break;
+    try {
+      const m = chess.move({
+        from: u.slice(0, 2),
+        to: u.slice(2, 4),
+        promotion: u[4] as 'q' | 'r' | 'b' | 'n' | undefined,
+      });
+      if (!m) break;
+      out.push(m.san);
+    } catch {
+      break;
+    }
+  }
+  return out;
+}
+
+function uciToSan(fen: string, uci: string | null): string | null {
+  if (!uci || uci.length < 4) return null;
+  return uciToSanLine(fen, [uci], 1)[0] || null;
+}
+
+export function getMoveTimeForDepth(depth: number): number {
+  if (depth <= 8) return 380;
+  if (depth <= 10) return 650;
+  if (depth <= 12) return 1200;
+  if (depth <= 15) return 2800;
+  if (depth <= 18) return 6000;
+  return 13_000; // Depth 19–20
+}
+
+/**
+ * Lightweight client-side Stockfish 19 Lite WASM Web Worker wrapper.
+ * Runs 100% inside the browser — zero backend CPU load!
+ * Works on GitHub Pages with no COOP/COEP headers required (~1.76 MB cached!).
+ */
+export class StockfishClient {
+  private worker: Worker | null = null;
+  private readyPromise: Promise<void> | null = null;
+  private destroyed = false;
+  private currentSkill = 20;
+  public variant: StockfishVariant;
+
+  constructor(variant: StockfishVariant = 'lite') {
+    this.variant = variant;
+  }
+
+  private getWorkerUrl(): string {
+    const rel = this.variant === 'full' ? './stockfish/full/stockfish.js' : './stockfish/stockfish.js';
+    return new URL(rel, window.location.href).href;
+  }
+
+  async init(multiPv = 2): Promise<void> {
+    if (this.destroyed) throw new Error('StockfishClient destroyed');
+    if (this.readyPromise) return this.readyPromise;
+
+    this.readyPromise = new Promise<void>((resolve, reject) => {
+      try {
+        const w = new Worker(this.getWorkerUrl());
+        this.worker = w;
+
+        const timeout = setTimeout(() => {
+          reject(new Error('Stockfish 19 failed to initialize in time.'));
+        }, 15_000);
+
+        const onMsg = (ev: MessageEvent<string>) => {
+          const line = String(ev.data || '');
+          if (line.includes('uciok')) {
+            w.postMessage(`setoption name MultiPV value ${multiPv}`);
+            w.postMessage('setoption name Hash value 48');
+            w.postMessage('isready');
+          } else if (line.includes('readyok')) {
+            clearTimeout(timeout);
+            w.removeEventListener('message', onMsg);
+            resolve();
+          }
+        };
+
+        w.addEventListener('message', onMsg);
+        w.addEventListener('error', (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        });
+        w.postMessage('uci');
+      } catch (err) {
+        reject(err);
+      }
+    });
+
+    return this.readyPromise;
+  }
+
+  async setSkillLevel(skill: number) {
+    await this.init(1);
+    const clamped = Math.max(0, Math.min(20, Math.round(skill)));
+    if (this.worker && clamped !== this.currentSkill) {
+      this.currentSkill = clamped;
+      this.worker.postMessage(`setoption name Skill Level value ${clamped}`);
+    }
+  }
+
+  async evaluate(fen: string, depth = 10, moveTimeMs?: number): Promise<EvalResult> {
+    await this.init();
+    const w = this.worker;
+    if (!w || this.destroyed) throw new Error('Worker unavailable');
+
+    const timeBudget = moveTimeMs ?? getMoveTimeForDepth(depth);
+    const chess = new Chess(fen);
+    if (chess.isGameOver()) {
+      if (chess.isCheckmate()) {
+        const mateSign = chess.turn() === 'w' ? -1 : 1;
+        return {
+          cp: mateSign * 10_000,
+          mate: 0,
+          bestMoveUci: null,
+          pvUci: [],
+          secondBestCp: null,
+          lines: [],
+          depth,
+        };
+      }
+      return { cp: 0, mate: null, bestMoveUci: null, pvUci: [], secondBestCp: null, lines: [], depth };
+    }
+
+    const sideSign = chess.turn() === 'w' ? 1 : -1;
+
+    return new Promise<EvalResult>((resolve) => {
+      let bestCp = 0;
+      let bestMate: number | null = null;
+      let secondCp: number | null = null;
+      let bestPv: string[] = [];
+      let bestMove: string | null = null;
+      let maxDepth = 0;
+      let settled = false;
+      const lineMap = new Map<number, { cp: number; mate: number | null; pvUci: string[]; depth: number }>();
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(guard);
+        w.removeEventListener('message', onMsg);
+        const lines: EngineLine[] = Array.from(lineMap.entries())
+          .sort((a, b) => a[0] - b[0])
+          .map(([mpv, info]) => ({
+            multipv: mpv,
+            cp: info.cp,
+            mate: info.mate,
+            pvUci: info.pvUci,
+            pvSan: uciToSanLine(fen, info.pvUci, 6),
+            depth: info.depth,
+          }));
+        resolve({
+          cp: bestCp,
+          mate: bestMate,
+          bestMoveUci: bestMove || bestPv[0] || null,
+          pvUci: bestPv,
+          secondBestCp: secondCp,
+          lines,
+          depth: maxDepth || depth,
+        });
+      };
+
+      const guard = setTimeout(() => {
+        try {
+          w.postMessage('stop');
+        } catch {
+          // ignore
+        }
+        finish();
+      }, Math.max(3000, timeBudget + 2200));
+
+      const onMsg = (ev: MessageEvent<string>) => {
+        const line = String(ev.data || '');
+        if (line.startsWith('info ') && line.includes(' score ')) {
+          const depthMatch = line.match(/\bdepth (\d+)/);
+          const pvIdxMatch = line.match(/\bmultipv (\d+)/);
+          const cpMatch = line.match(/\bscore cp (-?\d+)/);
+          const mateMatch = line.match(/\bscore mate (-?\d+)/);
+          const pvMatch = line.match(/\bpv (.+)$/);
+
+          const d = depthMatch ? parseInt(depthMatch[1], 10) : 0;
+          const pvIdx = pvIdxMatch ? parseInt(pvIdxMatch[1], 10) : 1;
+
+          let whiteCp = 0;
+          let whiteMate: number | null = null;
+          if (mateMatch) {
+            const rawM = parseInt(mateMatch[1], 10);
+            whiteMate = rawM * sideSign;
+            whiteCp = (rawM > 0 ? 10_000 : -10_000) * sideSign;
+          } else if (cpMatch) {
+            whiteCp = parseInt(cpMatch[1], 10) * sideSign;
+          }
+          const pvUci = pvMatch ? pvMatch[1].trim().split(/\s+/) : [];
+          const prevLine = lineMap.get(pvIdx);
+          if (!prevLine || d >= prevLine.depth) {
+            lineMap.set(pvIdx, { cp: whiteCp, mate: whiteMate, pvUci, depth: d });
+          }
+
+          if (pvIdx === 1 && d >= maxDepth) {
+            maxDepth = d;
+            bestCp = whiteCp;
+            bestMate = whiteMate;
+            if (pvUci.length) bestPv = pvUci;
+          } else if (pvIdx === 2 && d >= Math.max(1, maxDepth - 1)) {
+            secondCp = whiteCp;
+          }
+        } else if (line.startsWith('bestmove ')) {
+          const bm = line.split(/\s+/)[1];
+          if (bm && bm !== '(none)') bestMove = bm;
+          finish();
+        }
+      };
+
+      w.addEventListener('message', onMsg);
+      w.postMessage(`position fen ${fen}`);
+      w.postMessage(`go depth ${depth} movetime ${timeBudget}`);
+    });
+  }
+
+  /**
+   * Computes a human-like move for a BotProfile using Stockfish 19 UCI Skill Level + controlled blunder rate.
+   */
+  async pickBotMove(
+    fen: string,
+    bot: BotProfile
+  ): Promise<{ from: string; to: string; promotion?: string } | null> {
+    const chess = new Chess(fen);
+    const legal = chess.moves({ verbose: true });
+    if (legal.length === 0) return null;
+
+    if (bot.blunderRate > 0 && Math.random() < bot.blunderRate) {
+      // Pick a semi-random legal move (weighted toward captures/checks so bots feel playful, not broken)
+      const active = legal.filter((m) => m.captured || m.san.includes('+'));
+      const pool = active.length && Math.random() < 0.55 ? active : legal;
+      const pick = pool[Math.floor(Math.random() * pool.length)];
+      return { from: pick.from, to: pick.to, promotion: pick.promotion };
+    }
+
+    await this.setSkillLevel(bot.skillLevel);
+    const res = await this.evaluate(fen, bot.depth, bot.moveTimeMs);
+    if (!res.bestMoveUci || res.bestMoveUci.length < 4) {
+      const pick = legal[Math.floor(Math.random() * legal.length)];
+      return { from: pick.from, to: pick.to, promotion: pick.promotion };
+    }
+    return {
+      from: res.bestMoveUci.slice(0, 2),
+      to: res.bestMoveUci.slice(2, 4),
+      promotion: res.bestMoveUci[4] || undefined,
+    };
+  }
+
+  destroy() {
+    this.destroyed = true;
+    if (this.worker) {
+      try {
+        this.worker.postMessage('quit');
+        this.worker.terminate();
+      } catch {
+        // ignore
+      }
+      this.worker = null;
+    }
+  }
+}
+
+/**
+ * Classifies a chess move including Chess.com's new "Tricky (!?)" move badge!
+ * Tricky = objectively slightly suboptimal/risky (good/inaccuracy range) OR creative sacrifice,
+ *          yet creates a sharp practical problem where the opponent has a narrow "only-move" defense.
+ */
+function classifyMove(opts: {
+  isBook: boolean;
+  isPlayedBest: boolean;
+  winPctBefore: number;
+  winPctAfter: number;
+  winPctLoss: number;
+  gapToSecondWinPct: number;
+  oppGapToSecondWinPct: number;
+  sacrificedMaterial: boolean;
+  isCheckOrCapture: boolean;
+  evalAfterMoverCp: number;
+  mateAgainstMover: boolean;
+}): MoveClassification {
+  if (opts.isBook) return 'book';
+  if (opts.isPlayedBest && opts.sacrificedMaterial && opts.evalAfterMoverCp >= 80 && opts.gapToSecondWinPct >= 6) {
+    return 'brilliant';
+  }
+  if (opts.winPctLoss <= 2 && opts.gapToSecondWinPct >= 14 && opts.winPctAfter >= 45) {
+    return 'great';
+  }
+  if (opts.isPlayedBest || opts.winPctLoss <= 0.7) return 'best';
+
+  // Chess.com-style "Tricky" (!? — purple):
+  // Not #1 best (drops ~2.5%–17.5%), doesn't hang mate, AND puts the opponent in a sharp trap where
+  // their 2nd-best defense collapses heavily (oppGapToSecondWinPct >= 15%, or >= 10% with check/capture/sacrifice).
+  const createsNarrowTrap =
+    !opts.mateAgainstMover &&
+    opts.winPctAfter >= 28 &&
+    opts.winPctLoss >= 2.2 &&
+    opts.winPctLoss <= 17.5 &&
+    (opts.oppGapToSecondWinPct >= 15 ||
+      ((opts.isCheckOrCapture || opts.sacrificedMaterial) && opts.oppGapToSecondWinPct >= 10));
+
+  if (createsNarrowTrap) {
+    return 'tricky';
+  }
+
+  if (opts.winPctLoss <= 2.4) return 'excellent';
+  if (opts.winPctLoss <= 5.5) return 'good';
+  if (opts.winPctLoss <= 10.5) return 'inaccuracy';
+  if (opts.winPctLoss <= 20.5) return 'mistake';
+  return 'blunder';
+}
+
+function buildCommentary(
+  cls: MoveClassification,
+  san: string,
+  bestSan: string | null,
+  oppBestSan: string | null,
+  evalAfterWhiteCp: number,
+  mateAfter: number | null,
+  openingName?: string
+): string {
+  const score = formatEvalScore(evalAfterWhiteCp, mateAfter);
+  switch (cls) {
+    case 'book':
+      return openingName ? `Theory move in the ${openingName}.` : 'Standard opening theory move.';
+    case 'brilliant':
+      return `${san} is a brilliant sacrifice! It keeps a decisive edge (${score}).`;
+    case 'great':
+      return `${san} is the only great move here — alternatives fall sharply! (${score})`;
+    case 'best':
+      return `${san} is the top Stockfish 19 choice (${score}).`;
+    case 'excellent':
+      return `${san} is very strong and keeps everything solid (${score}).`;
+    case 'good':
+      return `${san} is a solid move (${score}).${bestSan && bestSan !== san ? ` Engine slightly preferred ${bestSan}.` : ''}`;
+    case 'tricky':
+      return `Tricky move! ${san} creates a dangerous practical trap — your opponent had a very narrow defense${
+        oppBestSan ? ` (only ${oppBestSan} holds)` : ''
+      }.${bestSan && bestSan !== san ? ` Strictly best was ${bestSan}.` : ''}`;
+    case 'inaccuracy':
+      return `${san} is a slight inaccuracy (${score}).${bestSan ? ` ${bestSan} was sharper.` : ''}`;
+    case 'mistake':
+      return `${san} is a mistake!${bestSan ? ` Better was ${bestSan}.` : ''} (${score})`;
+    case 'blunder':
+      return `${san} is a blunder!${bestSan ? ` Playing ${bestSan} saved the position.` : ''} (${score})`;
+  }
+}
+
+export async function runGameReview(opts: {
+  pgnOrMoves: string | Array<{ from: string; to: string; promotion?: string }>;
+  depth?: number;
+  variant?: StockfishVariant;
+  onProgress?: (current: number, total: number, statusText: string) => void;
+  signal?: AbortSignal;
+}): Promise<GameReviewReport> {
+  const replay = new Chess();
+  const fens: string[] = [replay.fen()];
+  const rawMoves: Array<{
+    san: string;
+    uci: string;
+    from: string;
+    to: string;
+    color: Color;
+    fenAfter: string;
+    isCheckOrCapture: boolean;
+  }> = [];
+
+  if (typeof opts.pgnOrMoves === 'string') {
+    const loader = new Chess();
+    loader.loadPgn(opts.pgnOrMoves);
+    for (const m of loader.history({ verbose: true })) {
+      replay.move({ from: m.from, to: m.to, promotion: m.promotion });
+      const fenAfter = replay.fen();
+      fens.push(fenAfter);
+      rawMoves.push({
+        san: m.san,
+        uci: `${m.from}${m.to}${m.promotion || ''}`,
+        from: m.from,
+        to: m.to,
+        color: m.color,
+        fenAfter,
+        isCheckOrCapture: Boolean(m.captured || m.san.includes('+')),
+      });
+    }
+  } else {
+    for (const m of opts.pgnOrMoves) {
+      const moved = replay.move({
+        from: m.from,
+        to: m.to,
+        promotion: m.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
+      });
+      if (!moved) continue;
+      const fenAfter = replay.fen();
+      fens.push(fenAfter);
+      rawMoves.push({
+        san: moved.san,
+        uci: `${moved.from}${moved.to}${moved.promotion || ''}`,
+        from: moved.from,
+        to: moved.to,
+        color: moved.color,
+        fenAfter,
+        isCheckOrCapture: Boolean(moved.captured || moved.san.includes('+')),
+      });
+    }
+  }
+
+  const sanHistory = rawMoves.map((m) => m.san);
+  const opening = detectOpening(sanHistory);
+  const depth = Math.max(6, Math.min(20, opts.depth ?? 10));
+  const moveTimeMs = getMoveTimeForDepth(depth);
+
+  const variant = opts.variant ?? 'lite';
+  const client = new StockfishClient(variant);
+  opts.onProgress?.(
+    0,
+    fens.length,
+    `Loading Stockfish 19 ${variant === 'full' ? 'Full NNUE (94.6 MB)' : 'Lite (1.8 MB)'}...`
+  );
+
+  try {
+    await client.init(2);
+    const evals: EvalResult[] = [];
+    for (let i = 0; i < fens.length; i++) {
+      if (opts.signal?.aborted) throw new Error('Analysis cancelled');
+      opts.onProgress?.(
+        i + 1,
+        fens.length,
+        `Stockfish 19 analyzing position ${i + 1} / ${fens.length} (Depth ${depth})...`
+      );
+      const res = await client.evaluate(fens[i], depth, moveTimeMs);
+      evals.push(res);
+    }
+
+    const analyzedMoves: AnalyzedMove[] = [];
+    const counts: GameReviewReport['counts'] = {
+      w: { brilliant: 0, great: 0, best: 0, excellent: 0, good: 0, book: 0, tricky: 0, inaccuracy: 0, mistake: 0, blunder: 0 },
+      b: { brilliant: 0, great: 0, best: 0, excellent: 0, good: 0, book: 0, tricky: 0, inaccuracy: 0, mistake: 0, blunder: 0 },
+    };
+    const wAccList: number[] = [];
+    const bAccList: number[] = [];
+
+    for (let i = 0; i < rawMoves.length; i++) {
+      const mv = rawMoves[i];
+      const before = evals[i];
+      const after = evals[i + 1];
+      const fenBefore = fens[i];
+
+      const whiteWinBefore = cpToWinPct(before.cp, before.mate);
+      const whiteWinAfter = cpToWinPct(after.cp, after.mate);
+      const winPctBefore = mv.color === 'w' ? whiteWinBefore : 100 - whiteWinBefore;
+      const winPctAfter = mv.color === 'w' ? whiteWinAfter : 100 - whiteWinAfter;
+      const winPctLoss = Math.max(0, winPctBefore - winPctAfter);
+
+      const secondWinMover =
+        before.secondBestCp !== null
+          ? mv.color === 'w'
+            ? cpToWinPct(before.secondBestCp)
+            : 100 - cpToWinPct(before.secondBestCp)
+          : winPctBefore;
+      const gapToSecondWinPct = Math.max(0, winPctBefore - secondWinMover);
+
+      // Compute opponent's gap between #1 reply and #2 reply after this move (for Tricky detection!)
+      const oppColor: Color = mv.color === 'w' ? 'b' : 'w';
+      const oppWinBest = oppColor === 'w' ? whiteWinAfter : 100 - whiteWinAfter;
+      const oppWinSecond =
+        after.secondBestCp !== null
+          ? oppColor === 'w'
+            ? cpToWinPct(after.secondBestCp)
+            : 100 - cpToWinPct(after.secondBestCp)
+          : oppWinBest;
+      const oppGapToSecondWinPct = Math.max(0, oppWinBest - oppWinSecond);
+
+      const matBeforeSelf = pieceMaterialCount(fenBefore, mv.color);
+      const matAfterSelf = pieceMaterialCount(mv.fenAfter, mv.color);
+      const matBeforeOpp = pieceMaterialCount(fenBefore, oppColor);
+      const matAfterOpp = pieceMaterialCount(mv.fenAfter, oppColor);
+      const netMatChange = (matAfterSelf - matBeforeSelf) - (matAfterOpp - matBeforeOpp);
+      const sacrificedMaterial = netMatChange <= -2;
+
+      const evalAfterMoverCp = mv.color === 'w' ? after.cp : -after.cp;
+      const mateAgainstMover =
+        after.mate !== null &&
+        ((mv.color === 'w' && after.mate < 0) || (mv.color === 'b' && after.mate > 0));
+      const isPlayedBest = before.bestMoveUci === mv.uci;
+      const isBook = isBookPly(sanHistory, i);
+      const bestSan = uciToSan(fenBefore, before.bestMoveUci);
+      const oppBestSan = uciToSan(mv.fenAfter, after.bestMoveUci);
+      const bestLineSan = uciToSanLine(fenBefore, before.pvUci, 5);
+
+      const cls = classifyMove({
+        isBook,
+        isPlayedBest,
+        winPctBefore,
+        winPctAfter,
+        winPctLoss,
+        gapToSecondWinPct,
+        oppGapToSecondWinPct,
+        sacrificedMaterial,
+        isCheckOrCapture: mv.isCheckOrCapture,
+        evalAfterMoverCp,
+        mateAgainstMover,
+      });
+
+      counts[mv.color][cls] += 1;
+      const acc = isBook ? 99 : moveAccuracy(winPctLoss);
+      if (mv.color === 'w') wAccList.push(acc);
+      else bAccList.push(acc);
+
+      const opAtPly = detectOpening(sanHistory.slice(0, i + 1));
+
+      analyzedMoves.push({
+        ply: i + 1,
+        san: mv.san,
+        uci: mv.uci,
+        from: mv.from,
+        to: mv.to,
+        color: mv.color,
+        fenBefore,
+        fenAfter: mv.fenAfter,
+        evalBeforeCp: Math.max(-1200, Math.min(1200, before.cp)),
+        evalAfterCp: Math.max(-1200, Math.min(1200, after.cp)),
+        mateBefore: before.mate,
+        mateAfter: after.mate,
+        bestMoveUci: before.bestMoveUci,
+        bestMoveSan: bestSan,
+        bestLineSan,
+        oppBestMoveSan: oppBestSan,
+        oppGapToSecondWinPct: Number(oppGapToSecondWinPct.toFixed(1)),
+        winPctBefore,
+        winPctAfter,
+        winPctLoss,
+        classification: cls,
+        commentary: buildCommentary(cls, mv.san, bestSan, oppBestSan, after.cp, after.mate, opAtPly?.name),
+        openingName: opAtPly?.name,
+      });
+    }
+
+    const avg = (arr: number[]) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 100);
+    const whiteAccuracy = Number(avg(wAccList).toFixed(1));
+    const blackAccuracy = Number(avg(bAccList).toFixed(1));
+    const estElo = (acc: number) => Math.round(Math.max(400, Math.min(2800, 400 + Math.pow(acc / 100, 2.2) * 2300)));
+
+    return {
+      moves: analyzedMoves,
+      whiteAccuracy,
+      blackAccuracy,
+      whiteEstimatedElo: estElo(whiteAccuracy),
+      blackEstimatedElo: estElo(blackAccuracy),
+      counts,
+      openingName: opening ? `${opening.eco}: ${opening.name}` : 'Unusual Opening',
+      depth,
+      analyzedAt: Date.now(),
+    };
+  } finally {
+    client.destroy();
+  }
+}

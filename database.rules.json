@@ -1,0 +1,24 @@
+{
+  "rules": {
+    "tournaments": {
+      ".read": true,
+      ".write": true
+    },
+    "index": {
+      ".read": true,
+      ".write": true
+    },
+    "chat": {
+      ".read": true,
+      ".write": true
+    },
+    "reactions": {
+      ".read": true,
+      ".write": true
+    },
+    "signals": {
+      ".read": true,
+      ".write": true
+    }
+  }
+}
