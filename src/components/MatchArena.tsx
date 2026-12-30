@@ -787,8 +787,15 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const topAdv = topColor === 'w' ? mat.whiteAdvantage : -mat.whiteAdvantage;
   const bottomAdv = bottomColor === 'w' ? mat.whiteAdvantage : -mat.whiteAdvantage;
 
-  const matchChat = chatMessages.filter((c) => c.matchId === match.id);
-  const matchReactions = reactions.filter((r) => r.matchId === match.id && Date.now() - r.timestamp < 2800);
+  const rawMatchChat = chatMessages.filter((c) => c.matchId === match.id);
+  const hideSpectatorComms = isActiveParticipant && match.status !== 'finished';
+  // Fair Play Isolation: active players NEVER see spectator chat or spectator reaction bursts while playing!
+  const matchChat = hideSpectatorComms
+    ? rawMatchChat.filter((c) => c.senderRole === 'host' || c.senderRole === 'player')
+    : rawMatchChat;
+  const matchReactions = hideSpectatorComms
+    ? []
+    : reactions.filter((r) => r.matchId === match.id && Date.now() - r.timestamp < 2800);
 
   const renderPlayerBar = (
     player: typeof whitePlayer,
@@ -1624,6 +1631,15 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
           {sidebarTab === 'chat' && (
             <div className="flex flex-1 flex-col">
               <div className="flex-1 space-y-2 overflow-y-auto p-3">
+                <div className={`rounded-lg border px-2.5 py-1.5 text-[10px] font-semibold ${
+                  hideSpectatorComms
+                    ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
+                    : 'border-sky-500/25 bg-sky-500/10 text-sky-300'
+                }`}>
+                  {hideSpectatorComms
+                    ? 'Fair Play Mode: Spectator messages & reactions are completely hidden from players during this match.'
+                    : 'Spectator Chat is isolated — active players cannot see spectator messages or cheer bursts while playing.'}
+                </div>
                 {matchChat.length === 0 ? (
                   <div className="py-8 text-center text-xs text-slate-500">
                     <MessageSquare className="mx-auto mb-1.5 h-6 w-6 opacity-50" />
@@ -1649,20 +1665,22 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center justify-center gap-1 border-t border-white/8 bg-[#131720] px-2 py-2">
-                {QUICK_CHEERS.map((lbl) => (
-                  <button
-                    key={lbl}
-                    type="button"
-                    onClick={() => onSendReaction(match.id, lbl)}
-                    className="cursor-pointer rounded-md border border-white/10 bg-[#181d27] px-2 py-1 text-[10px] font-bold text-[#fcd34d] transition hover:bg-white/10"
-                  >
-                    {lbl}
-                  </button>
-                ))}
-              </div>
+              {!hideSpectatorComms && (
+                <div className="flex flex-wrap items-center justify-center gap-1 border-t border-white/8 bg-[#131720] px-2 py-2">
+                  {QUICK_CHEERS.map((lbl) => (
+                    <button
+                      key={lbl}
+                      type="button"
+                      onClick={() => onSendReaction(match.id, lbl)}
+                      className="cursor-pointer rounded-md border border-white/10 bg-[#181d27] px-2 py-1 text-[10px] font-bold text-[#fcd34d] transition hover:bg-white/10"
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              )}
 
-              {(tournament.allowSpectatorChat || role !== 'spectator') && (
+              {(tournament.allowSpectatorChat || role !== 'spectator') ? (
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -1676,13 +1694,23 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                     type="text"
                     value={chatDraft}
                     onChange={(e) => setChatDraft(e.target.value)}
-                    placeholder="Send a message..."
+                    placeholder={
+                      hideSpectatorComms
+                        ? 'Message opponent / Host...'
+                        : role === 'spectator'
+                        ? 'Chat with spectators (hidden from players)...'
+                        : 'Send announcement / spectator chat...'
+                    }
                     className="flex-1 rounded-xl border border-white/10 bg-[#0e1117] px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
                   />
                   <button type="submit" className="btn-chess-primary px-3 py-1.5">
                     <Send className="h-3.5 w-3.5" />
                   </button>
                 </form>
+              ) : (
+                <div className="border-t border-white/8 p-2.5 text-center text-[11px] font-semibold text-slate-500">
+                  Spectator chat is disabled by the Host.
+                </div>
               )}
             </div>
           )}
