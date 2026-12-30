@@ -1,56 +1,81 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowDown,
-  ArrowUp,
-  ArrowLeftRight,
+  Ban,
   Camera,
   CheckCircle2,
-  Copy,
+  Coins,
+  FileSpreadsheet,
   Gift,
-  Link2,
   Maximize2,
   MonitorUp,
   Pause,
+  PauseCircle,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
+  Save,
+  Settings,
   Shield,
+  ShieldCheck,
   Shuffle,
+  Sparkles,
   Trash2,
   Users,
   Video,
   X,
 } from 'lucide-react';
 import { TournamentAction } from '../chess/actions';
-import { uid } from '../chess/bracket';
-import { HostProctorReceiver, RemotePlayerStreams } from '../proctor/webrtcProctor';
+import { getMatchClockLabel } from '../chess/bracket';
 import {
+  computePlayerTrust,
+  computeStandingsAndPrizePool,
+  suggestTimeOdds,
+} from '../chess/scoring';
+import { normalizeEmail } from '../config/tournamentConfig';
+import {
+  HostProctorReceiver,
+  RemotePlayerStreams,
+  captureCompressedSnapshot,
+} from '../proctor/webrtcProctor';
+import {
+  fetchPlayersFromAppsScript,
+  parsePlayersCsv,
+} from '../services/sheetSyncService';
+import {
+  EntryTier,
   MatchGame,
   ProctorPolicy,
-  TIME_CONTROL_PRESETS,
-  TimeControl,
+  ProctorSnapshotFrame,
   Tournament,
   WebRTCSignal,
 } from '../types/tournament';
+import { DisciplineBadge, EntryTierBadge, PlayerAvatar, TrustBadge } from './Badges';
 
 interface HostPanelProps {
   tournament: Tournament;
   hostId: string;
   dispatch: (action: TournamentAction) => Promise<{ ok: boolean; error?: string }>;
+  onSaveGlobalConfig: (patch: {
+    name?: string;
+    datesLabel?: string;
+    startIso?: string;
+    endIso?: string;
+    googleFormUrl?: string;
+    appsScriptUrl?: string;
+    hostEmails?: string[];
+    entryFeePaid?: number;
+    roundRobinLegs?: 1 | 2;
+  }) => Promise<void>;
   onSendSignal: (sig: Omit<WebRTCSignal, 'id' | 'timestamp'>) => void;
   incomingSignals: WebRTCSignal[];
+  onPublishSnapshot: (frame: Omit<ProctorSnapshotFrame, 'updatedAt'>) => void;
   onOpenMatch: (matchId: string) => void;
+  onReviewMatch: (matchId: string) => void;
 }
 
-function StreamVideo({
-  stream,
-  className = '',
-}: {
-  stream: MediaStream | null;
-  className?: string;
-}) {
+function StreamVideo({ stream, className = '' }: { stream: MediaStream | null; className?: string }) {
   const ref = useRef<HTMLVideoElement>(null);
   useEffect(() => {
     if (ref.current) ref.current.srcObject = stream || null;
@@ -63,42 +88,58 @@ export const HostPanel: React.FC<HostPanelProps> = ({
   tournament,
   hostId,
   dispatch,
+  onSaveGlobalConfig,
   onSendSignal,
   incomingSignals,
+  onPublishSnapshot,
   onOpenMatch,
+  onReviewMatch,
 }) => {
-  const [subTab, setSubTab] = useState<'proctor' | 'roster' | 'matches' | 'prizes'>('proctor');
-  const [newPlayerName, setNewPlayerName] = useState('');
-  const [bulkNames, setBulkNames] = useState('');
-  const [showBulk, setShowBulk] = useState(false);
-  const [notice, setNotice] = useState('');
-  const [swapPick, setSwapPick] = useState<{ matchId: string; slot: 'white' | 'black' } | null>(null);
+  const [subTab, setSubTab] = useState<'proctor' | 'roster' | 'matches' | 'prizes'>('roster');
+  const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  // Add player form
+  const [pName, setPName] = useState('');
+  const [pEmail, setPEmail] = useState('');
+  const [pClass, setPClass] = useState('');
+  const [pElo, setPElo] = useState('1000');
+  const [pTier, setPTier] = useState<EntryTier>('FREE');
+  const [pRef, setPRef] = useState('');
+
+  // Sheet sync
+  const [appsScriptDraft, setAppsScriptDraft] = useState(tournament.appsScriptUrl || '');
+  const [syncing, setSyncing] = useState(false);
+  const [showCsv, setShowCsv] = useState(false);
+  const [csvText, setCsvText] = useState('');
+
+  // Global config form
+  const [cfgName, setCfgName] = useState(tournament.name);
+  const [cfgDates, setCfgDates] = useState(tournament.datesLabel);
+  const [cfgStart, setCfgStart] = useState(tournament.startIso);
+  const [cfgEnd, setCfgEnd] = useState(tournament.endIso);
+  const [cfgFormUrl, setCfgFormUrl] = useState(tournament.googleFormUrl || '');
+  const [cfgHostEmails, setCfgHostEmails] = useState((tournament.hostEmails || []).join(', '));
+  const [cfgFee, setCfgFee] = useState(String(tournament.entryFeePaid || 50));
+
+  // Proctor wall WebRTC
+  const [remoteStreams, setRemoteStreams] = useState<Record<string, RemotePlayerStreams>>({});
+  const receiverRef = useRef<HostProctorReceiver | null>(null);
+  const seenSignalsRef = useRef<Set<string>>(new Set());
   const [warningDraft, setWarningDraft] = useState<Record<string, string>>({});
-  const [copiedKey, setCopiedKey] = useState('');
-  const [customMin, setCustomMin] = useState(5);
-  const [customInc, setCustomInc] = useState(3);
   const [expandedFeed, setExpandedFeed] = useState<{
     matchId: string;
     playerId: string;
     playerName: string;
   } | null>(null);
 
-  // Prize editing local state
-  const [newPrizePlace, setNewPrizePlace] = useState('');
-  const [newPrizeReward, setNewPrizeReward] = useState('');
-  const [newPrizeEmoji, setNewPrizeEmoji] = useState('🍬');
-
-  // WebRTC inbound streams map keyed by `${matchId}:${playerId}`
-  const [remoteStreams, setRemoteStreams] = useState<Record<string, RemotePlayerStreams>>({});
-  const receiverRef = useRef<HostProctorReceiver | null>(null);
-  const seenSignalsRef = useRef<Set<string>>(new Set());
+  // Per-match asymmetric clock draft
+  const [clockDrafts, setClockDrafts] = useState<
+    Record<string, { wMin: string; wInc: string; bMin: string; bInc: string }>
+  >({});
 
   useEffect(() => {
     const rec = new HostProctorReceiver(hostId, onSendSignal, (matchId, playerId, data) => {
-      setRemoteStreams((prev) => ({
-        ...prev,
-        [`${matchId}:${playerId}`]: data,
-      }));
+      setRemoteStreams((prev) => ({ ...prev, [`${matchId}:${playerId}`]: data }));
     });
     receiverRef.current = rec;
     return () => {
@@ -116,27 +157,40 @@ export const HostPanel: React.FC<HostPanelProps> = ({
     }
   }, [incomingSignals]);
 
-  const showFlash = (msg: string) => {
-    setNotice(msg);
-    setTimeout(() => setNotice(''), 2800);
+  const flash = (text: string, kind: 'ok' | 'err' = 'ok') => {
+    setNotice({ kind, text });
+    window.setTimeout(() => setNotice(null), 4000);
   };
 
   const runAction = async (action: TournamentAction, okMsg?: string) => {
     const res = await dispatch(action);
-    if (!res.ok) showFlash(`⚠️ ${res.error || 'Action failed'}`);
-    else if (okMsg) showFlash(`✓ ${okMsg}`);
+    if (!res.ok) flash(res.error || 'Action failed', 'err');
+    else if (okMsg) flash(okMsg, 'ok');
   };
 
-  const allMatches = Object.values(tournament.matches).sort((a, b) => {
-    if (a.round !== b.round) return a.round - b.round;
-    return a.position - b.position;
-  });
+  const { standings, prizePool } = useMemo(
+    () => computeStandingsAndPrizePool(tournament),
+    [tournament]
+  );
+
+  const playerMap = useMemo(
+    () => new Map(tournament.players.map((p) => [p.id, p])),
+    [tournament.players]
+  );
+
+  const allMatches = useMemo(
+    () =>
+      Object.values(tournament.matches || {}).sort(
+        (a, b) => (a.stage === b.stage ? a.round - b.round || a.position - b.position : a.stage === 'league' ? -1 : 1)
+      ),
+    [tournament.matches]
+  );
 
   const activeMatches = allMatches.filter(
     (m) => m.status === 'live' || m.status === 'waiting' || m.status === 'paused'
   );
 
-  // Auto-request streams when players become active in Proctor Monitor
+  // Auto-request player WebRTC feeds & relay snapshots to all spectators while Proctor Console is open!
   useEffect(() => {
     if (subTab !== 'proctor' || !receiverRef.current) return;
     for (const m of activeMatches) {
@@ -156,352 +210,686 @@ export const HostPanel: React.FC<HostPanelProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [subTab, tournament.proctorStatuses, activeMatches.length]);
 
-  const buildInviteUrl = (role: 'player' | 'spectator' | 'host', playerId?: string) => {
-    const url = new URL(window.location.href.split('#')[0].split('?')[0]);
-    url.searchParams.set('code', tournament.code);
-    url.searchParams.set('role', role);
-    if (playerId) url.searchParams.set('player', playerId);
-    return url.toString();
-  };
+  useEffect(() => {
+    if (activeMatches.length === 0) return;
+    const timer = window.setInterval(async () => {
+      for (const m of activeMatches) {
+        for (const pid of [m.whiteId, m.blackId]) {
+          if (!pid) continue;
+          const remote = remoteStreams[`${m.id}:${pid}`];
+          if (!remote?.screen && !remote?.camera) continue;
+          const [scr, cam] = await Promise.all([
+            captureCompressedSnapshot(remote.screen, 560, 315, 0.48),
+            captureCompressedSnapshot(remote.camera, 192, 144, 0.48),
+          ]);
+          if (scr || cam) {
+            onPublishSnapshot({
+              matchId: m.id,
+              playerId: pid,
+              screenDataUrl: scr,
+              cameraDataUrl: cam,
+              source: 'host_relay',
+            });
+          }
+        }
+      }
+    }, 3500);
+    return () => clearInterval(timer);
+  }, [activeMatches, remoteStreams, onPublishSnapshot]);
 
-  const copyText = (key: string, text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(''), 1800);
-  };
-
-  const playerMap = new Map(tournament.players.map((p) => [p.id, p]));
   const totalAlerts = allMatches.reduce(
     (sum, m) => sum + (m.integrityEvents || []).filter((e) => e.severity !== 'info').length,
     0
   );
 
-  const renderMatchCardProctor = (m: MatchGame) => {
-    const slots = [
-      { id: m.whiteId, colorLabel: 'White' },
-      { id: m.blackId, colorLabel: 'Black' },
-    ];
-    return (
-      <div
-        key={m.id}
-        className="rounded-2xl border border-white/10 bg-[#21201d] p-4 shadow-lg"
-      >
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span
-              className={`rounded px-2 py-0.5 text-[10px] font-extrabold uppercase ${
-                m.status === 'live'
-                  ? 'bg-[#ca3431] text-white'
-                  : m.status === 'paused'
-                  ? 'bg-[#e58f2a] text-[#21201d]'
-                  : 'bg-[#5c8bb0] text-white'
-              }`}
-            >
-              {m.status}
-            </span>
-            <span className="text-sm font-extrabold text-white">{m.roundName}</span>
-            <span className="text-xs text-[#8b877f]">• {m.timeControl.label}</span>
-          </div>
+  const nominatedAwards = allMatches
+    .map((m) => m.brilliantAward)
+    .filter((a): a is NonNullable<MatchGame['brilliantAward']> => Boolean(a));
 
-          <div className="flex flex-wrap gap-1.5">
-            {m.status === 'waiting' && (
-              <button
-                type="button"
-                onClick={() => runAction({ type: 'START_MATCH', matchId: m.id }, 'Match started!')}
-                className="btn-chess-primary flex items-center gap-1 px-2.5 py-1 text-xs"
-              >
-                <Play className="h-3 w-3" /> Force Start
-              </button>
-            )}
-            {m.status === 'live' && (
-              <button
-                type="button"
-                onClick={() => runAction({ type: 'PAUSE_MATCH', matchId: m.id }, 'Match paused')}
-                className="btn-chess-secondary flex items-center gap-1 px-2.5 py-1 text-xs"
-              >
-                <Pause className="h-3 w-3" /> Pause
-              </button>
-            )}
-            {m.status === 'paused' && (
-              <button
-                type="button"
-                onClick={() => runAction({ type: 'RESUME_MATCH', matchId: m.id }, 'Match resumed')}
-                className="btn-chess-primary flex items-center gap-1 px-2.5 py-1 text-xs"
-              >
-                <Play className="h-3 w-3" /> Resume
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => onOpenMatch(m.id)}
-              className="btn-chess-secondary px-2.5 py-1 text-xs"
-            >
-              Open Board
-            </button>
-          </div>
-        </div>
+  const sym = tournament.currencySymbol || '₹';
 
-        {/* Two player live feeds */}
-        <div className="grid gap-3 md:grid-cols-2">
-          {slots.map(({ id: pid, colorLabel }) => {
-            if (!pid) return null;
-            const p = playerMap.get(pid);
-            const key = `${m.id}:${pid}`;
-            const st = tournament.proctorStatuses[key];
-            const remote = remoteStreams[key];
-            const pEvents = (m.integrityEvents || []).filter(
-              (e) => e.playerId === pid && e.severity !== 'info'
-            );
-            const risk =
-              !st?.screenActive && m.proctorPolicy !== 'honor'
-                ? 'high'
-                : pEvents.some((e) => e.severity === 'critical') || (st?.tabSwitchCount || 0) >= 3
-                ? 'high'
-                : (st?.tabSwitchCount || 0) > 0 || (st && st.screenActive && st.displaySurface !== 'monitor')
-                ? 'warn'
-                : 'ok';
-
-            return (
-              <div
-                key={pid}
-                className={`overflow-hidden rounded-xl border bg-[#191816] ${
-                  risk === 'high'
-                    ? 'border-[#ca3431]/70'
-                    : risk === 'warn'
-                    ? 'border-[#e58f2a]/70'
-                    : 'border-[#81b64c]/40'
-                }`}
-              >
-                {/* Header */}
-                <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
-                  <div className="flex items-center gap-2">
-                    <span className="text-base">{p?.emoji}</span>
-                    <div>
-                      <div className="text-xs font-bold text-white">
-                        {p?.name}{' '}
-                        <span className="text-[10px] font-normal text-[#8b877f]">({colorLabel})</span>
-                      </div>
-                      <div className="flex items-center gap-2 text-[10px] text-[#b9b5ad]">
-                        <span className={st?.screenActive ? 'text-[#81b64c]' : 'text-[#ff8581]'}>
-                          🖥 {st?.screenActive ? st.displaySurface : 'No screen'}
-                        </span>
-                        <span className={st?.cameraActive ? 'text-[#81b64c]' : 'text-[#8b877f]'}>
-                          📷 {st?.cameraActive ? 'Cam OK' : 'No cam'}
-                        </span>
-                        <span>Tabs: {st?.tabSwitchCount || 0}</span>
-                      </div>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => receiverRef.current?.requestPlayerStream(m.id, pid)}
-                      className="cursor-pointer rounded bg-white/10 p-1.5 text-[#d6d2c9] hover:bg-white/20"
-                      title="Refresh WebRTC stream"
-                    >
-                      <RefreshCw className="h-3 w-3" />
-                    </button>
-                    {remote?.screen && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedFeed({
-                            matchId: m.id,
-                            playerId: pid,
-                            playerName: p?.name || 'Player',
-                          })
-                        }
-                        className="cursor-pointer rounded bg-white/10 p-1.5 text-[#d6d2c9] hover:bg-white/20"
-                        title="Expand fullscreen"
-                      >
-                        <Maximize2 className="h-3 w-3" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Screen + Webcam PiP */}
-                <div className="relative aspect-video w-full bg-black">
-                  {remote?.screen ? (
-                    <StreamVideo stream={remote.screen} className="h-full w-full object-contain" />
-                  ) : (
-                    <div className="flex h-full flex-col items-center justify-center gap-1 text-center text-[11px] text-[#6f6b64]">
-                      <MonitorUp className="h-6 w-6 opacity-50" />
-                      <span>
-                        {st?.screenActive
-                          ? 'Connecting WebRTC feed...'
-                          : m.proctorPolicy === 'honor'
-                          ? 'Honor System (No screen required)'
-                          : 'Waiting for player to share screen'}
-                      </span>
-                    </div>
-                  )}
-
-                  {remote?.camera && (
-                    <div className="absolute bottom-2 right-2 w-24 overflow-hidden rounded-lg border-2 border-[#81b64c]/80 bg-black shadow-xl sm:w-28">
-                      <StreamVideo stream={remote.camera} className="aspect-video w-full object-cover" />
-                    </div>
-                  )}
-                </div>
-
-                {/* Quick warning + forfeit bar */}
-                <div className="flex gap-1.5 p-2">
-                  <input
-                    type="text"
-                    value={warningDraft[key] || ''}
-                    onChange={(e) => setWarningDraft((d) => ({ ...d, [key]: e.target.value }))}
-                    placeholder="Send warning message..."
-                    className="flex-1 rounded bg-[#262421] px-2 py-1 text-[11px] text-white placeholder-[#6f6b64] focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const msg = (warningDraft[key] || 'Please share your Entire Screen & keep focus on the game!').trim();
-                      runAction(
-                        { type: 'HOST_SEND_WARNING', matchId: m.id, playerId: pid, message: msg },
-                        `Warning sent to ${p?.name}`
-                      );
-                      setWarningDraft((d) => ({ ...d, [key]: '' }));
-                    }}
-                    className="cursor-pointer rounded bg-[#e58f2a]/20 px-2 py-1 text-[10px] font-bold text-[#ffdba8] hover:bg-[#e58f2a]/35"
-                  >
-                    Warn
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const opp = pid === m.whiteId ? m.blackId : m.whiteId;
-                      if (!opp) return;
-                      runAction(
-                        {
-                          type: 'HOST_OVERRIDE_RESULT',
-                          matchId: m.id,
-                          winnerId: opp,
-                          reason: 'forfeit',
-                          resultText: 'Forfeit (Host)',
-                        },
-                        `${p?.name} forfeited`
-                      );
-                    }}
-                    className="cursor-pointer rounded bg-[#ca3431]/25 px-2 py-1 text-[10px] font-bold text-[#ffb0ac] hover:bg-[#ca3431]/40"
-                  >
-                    DQ
-                  </button>
-                </div>
-
-                {pEvents.length > 0 && (
-                  <div className="border-t border-white/5 px-2.5 py-1.5 text-[10px] text-[#ffdba8]">
-                    Latest alert: {pEvents[pEvents.length - 1].message}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      </div>
+  const handleSyncSheet = async () => {
+    setSyncing(true);
+    const urlToUse = appsScriptDraft.trim() || tournament.appsScriptUrl;
+    if (urlToUse !== tournament.appsScriptUrl) {
+      await onSaveGlobalConfig({ appsScriptUrl: urlToUse });
+    }
+    const res = await fetchPlayersFromAppsScript(urlToUse);
+    setSyncing(false);
+    if (!res.ok) {
+      flash(res.error || 'Sheet sync failed.', 'err');
+      return;
+    }
+    if (res.rows.length === 0) {
+      flash('Connected to Sheet, but 0 valid player rows found (check Email & Name columns).', 'err');
+      return;
+    }
+    await runAction(
+      { type: 'SYNC_SHEET_PLAYERS', rows: res.rows, overwriteExistingTier: false },
+      `Synced ${res.rows.length} players from Google Sheet!`
     );
+  };
+
+  const handleDiscipline = (playerId: string, action: 'warn' | 'suspend' | 'ban' | 'reinstate', matchId?: string) => {
+    const p = playerMap.get(playerId);
+    if (!p) return;
+    if (action === 'warn') {
+      const msg = window.prompt(`Issue Fair Play Warning to ${p.name}:`, 'Keep Entire Screen shared and stay focused on the board.');
+      if (!msg) return;
+      runAction({ type: 'ISSUE_WARNING', matchId, playerId, message: msg }, `Warning issued to ${p.name}`);
+    } else if (action === 'suspend') {
+      const reason = window.prompt(`Suspend ${p.name} — reason:`, 'Suspicious activity — pending Host review');
+      if (!reason) return;
+      runAction({ type: 'SUSPEND_PLAYER', playerId, reason }, `${p.name} suspended`);
+    } else if (action === 'ban') {
+      const reason = window.prompt(
+        `PERMANENTLY BAN & DISQUALIFY ${p.name} for cheating.\nThis forfeits their active match, all remaining games, and strips ALL payouts/refunds.\n\nEnter reason:`,
+        'Fair Play Violation — Confirmed cheating'
+      );
+      if (!reason) return;
+      runAction({ type: 'BAN_PLAYER', playerId, reason }, `${p.name} permanently banned & disqualified`);
+    } else {
+      runAction({ type: 'REINSTATE_PLAYER', playerId, reason: 'Reinstated by Host' }, `${p.name} reinstated`);
+    }
   };
 
   return (
     <div className="space-y-4">
       {/* Sub-navigation */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#262421] p-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/8 bg-[#181d27] p-2">
         <div className="flex flex-wrap gap-1.5">
           {[
+            { id: 'roster' as const, icon: Users, label: `Roster & Sync (${tournament.players.length})` },
             { id: 'proctor' as const, icon: Video, label: `Live Proctor${totalAlerts ? ` (${totalAlerts})` : ''}` },
-            { id: 'roster' as const, icon: Users, label: `Players & Draw (${tournament.players.length})` },
-            { id: 'matches' as const, icon: Shield, label: 'Matches & Rules' },
-            { id: 'prizes' as const, icon: Gift, label: 'Prizes & Links' },
-          ].map((tab) => {
-            const Icon = tab.icon;
-            const active = subTab === tab.id;
+            { id: 'matches' as const, icon: Shield, label: `Matches & Odds (${allMatches.length})` },
+            { id: 'prizes' as const, icon: Gift, label: 'Prizes & Config' },
+          ].map((t) => {
+            const Icon = t.icon;
+            const active = subTab === t.id;
             return (
               <button
-                key={tab.id}
+                key={t.id}
                 type="button"
-                onClick={() => setSubTab(tab.id)}
-                className={`flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold transition ${
+                onClick={() => setSubTab(t.id)}
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold transition ${
                   active
-                    ? 'bg-[#81b64c] text-white shadow'
-                    : 'text-[#b9b5ad] hover:bg-white/10 hover:text-white'
+                    ? 'bg-emerald-500 text-white shadow'
+                    : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" />
-                {tab.label}
+                {t.label}
               </button>
             );
           })}
         </div>
+
         {notice && (
-          <div className="rounded-lg bg-[#81b64c]/20 px-3 py-1 text-xs font-bold text-[#c7e09f]">
-            {notice}
+          <div
+            className={`rounded-xl px-3 py-1.5 text-xs font-bold ${
+              notice.kind === 'err'
+                ? 'border border-red-500/40 bg-red-500/15 text-red-200'
+                : 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+            }`}
+          >
+            {notice.text}
           </div>
         )}
       </div>
 
-      {/* 1. LIVE PROCTOR MONITOR */}
-      {subTab === 'proctor' && (
-        <div className="space-y-4">
-          <div className="rounded-xl border border-[#81b64c]/30 bg-[#262421] p-3.5 text-xs leading-relaxed text-[#b9b5ad]">
-            <span className="font-bold text-[#a9da78]">How Live Proctoring Works:</span> When you click{' '}
-            <strong className="text-white">Open Check-In</strong> on any match, players are prompted to share their{' '}
-            <strong className="text-white">Entire Screen + Webcam</strong>. Video streams directly P2P via WebRTC to
-            your panel below (zero backend server bandwidth!).
-          </div>
-
-          {activeMatches.length === 0 ? (
-            <div className="rounded-2xl border border-white/10 bg-[#262421] p-10 text-center">
-              <Video className="mx-auto mb-2 h-8 w-8 text-[#8b877f]" />
-              <div className="text-sm font-bold text-white">No active matches right now</div>
-              <p className="mt-1 text-xs text-[#8b877f]">
-                Open a match from the <strong>Matches & Rules</strong> tab to summon players for their camera & screen check!
+      {/* 1. ROSTER, HYBRID PAID/FREE & GOOGLE SHEET SYNC */}
+      {subTab === 'roster' && (
+        <div className="grid gap-4 lg:grid-cols-[370px_1fr]">
+          <div className="space-y-4">
+            {/* Google Sheet Sync Card */}
+            <div className="surface-card space-y-3 p-4">
+              <div className="flex items-center gap-2 text-sm font-extrabold text-white">
+                <FileSpreadsheet className="h-4 w-4 text-emerald-400" />
+                Google Sheet Live Sync
+              </div>
+              <p className="text-[11px] leading-relaxed text-slate-400">
+                Paste your deployed <strong className="text-slate-200">Google Apps Script Web App URL</strong> (no API key in frontend!). Sync imports Email, Name, Class, Elo, and Paid/Free tier.
               </p>
+              <input
+                type="url"
+                value={appsScriptDraft}
+                onChange={(e) => setAppsScriptDraft(e.target.value)}
+                placeholder="https://script.google.com/macros/s/.../exec"
+                className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+              />
               <button
                 type="button"
-                onClick={() => setSubTab('matches')}
-                className="btn-chess-primary mt-4 px-4 py-2 text-xs"
+                disabled={syncing}
+                onClick={handleSyncSheet}
+                className="btn-chess-primary flex w-full items-center justify-center gap-2 py-2.5 text-xs"
               >
-                Go to Matches & Rules
+                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                {syncing ? 'Syncing Sheet...' : 'Sync from Google Sheet'}
               </button>
+
+              <button
+                type="button"
+                onClick={() => setShowCsv((v) => !v)}
+                className="cursor-pointer text-[11px] font-semibold text-emerald-400 hover:underline"
+              >
+                {showCsv ? 'Hide CSV fallback' : '+ Import CSV directly (fallback)'}
+              </button>
+              {showCsv && (
+                <div className="space-y-2">
+                  <textarea
+                    rows={4}
+                    value={csvText}
+                    onChange={(e) => setCsvText(e.target.value)}
+                    placeholder="Email,Name,Class,Elo,EntryTier,PaymentRef"
+                    className="w-full rounded-xl border border-white/12 bg-[#0e1117] p-2.5 font-mono text-[11px] text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const rows = parsePlayersCsv(csvText);
+                      if (!rows.length) {
+                        flash('No valid CSV rows found. Include header row with Email and Name.', 'err');
+                        return;
+                      }
+                      runAction({ type: 'SYNC_SHEET_PLAYERS', rows, overwriteExistingTier: false }, `Imported ${rows.length} players from CSV`);
+                      setCsvText('');
+                      setShowCsv(false);
+                    }}
+                    className="btn-chess-secondary w-full py-1.5 text-xs"
+                  >
+                    Import CSV Rows
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Manual Add Player */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                runAction(
+                  {
+                    type: 'ADD_PLAYER',
+                    name: pName,
+                    email: pEmail,
+                    className: pClass || 'Open',
+                    elo: Number(pElo) || 1000,
+                    entryTier: pTier,
+                    paymentRef: pRef,
+                  },
+                  `Added ${pName}`
+                );
+                setPName('');
+                setPEmail('');
+                setPClass('');
+                setPRef('');
+              }}
+              className="surface-card space-y-2.5 p-4"
+            >
+              <div className="flex items-center gap-2 text-sm font-extrabold text-white">
+                <Plus className="h-4 w-4 text-emerald-400" />
+                Add Player Manually
+              </div>
+              <input
+                required
+                value={pName}
+                onChange={(e) => setPName(e.target.value)}
+                placeholder="Full Name"
+                className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-xs text-white"
+              />
+              <input
+                required
+                type="email"
+                value={pEmail}
+                onChange={(e) => setPEmail(e.target.value)}
+                placeholder="Registered Email ID"
+                className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-xs text-white"
+              />
+              <div className="grid grid-cols-3 gap-2">
+                <input
+                  value={pClass}
+                  onChange={(e) => setPClass(e.target.value)}
+                  placeholder="Class"
+                  className="rounded-xl border border-white/12 bg-[#0e1117] px-2.5 py-2 text-xs text-white"
+                />
+                <input
+                  type="number"
+                  value={pElo}
+                  onChange={(e) => setPElo(e.target.value)}
+                  placeholder="Elo"
+                  className="font-mono-tabular rounded-xl border border-white/12 bg-[#0e1117] px-2.5 py-2 text-xs text-white"
+                />
+                <select
+                  value={pTier}
+                  onChange={(e) => setPTier(e.target.value as EntryTier)}
+                  className="rounded-xl border border-white/12 bg-[#0e1117] px-2 py-2 text-xs text-white"
+                >
+                  <option value="FREE">FREE</option>
+                  <option value="PAID">PAID ({sym}{tournament.entryFeePaid})</option>
+                </select>
+              </div>
+              <input
+                value={pRef}
+                onChange={(e) => setPRef(e.target.value)}
+                placeholder="UPI / Payment Ref (optional)"
+                className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-xs text-white"
+              />
+              <button type="submit" className="btn-chess-secondary w-full py-2 text-xs">
+                Add to Roster
+              </button>
+            </form>
+
+            {/* Stage 1 & Stage 2 Scheduler */}
+            <div className="surface-card space-y-2.5 p-4">
+              <div className="text-sm font-extrabold text-white">Tournament Scheduler</div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => runAction({ type: 'BUILD_LEAGUE_SCHEDULE', legs: 1, autoOdds: true }, 'Generated Single Round-Robin (1x)')}
+                  className={`cursor-pointer rounded-xl border px-2 py-2 text-xs font-bold ${
+                    tournament.roundRobinLegs === 1 ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200' : 'border-white/10 bg-[#131720] text-slate-300'
+                  }`}
+                >
+                  Build 1× League
+                </button>
+                <button
+                  type="button"
+                  onClick={() => runAction({ type: 'BUILD_LEAGUE_SCHEDULE', legs: 2, autoOdds: true }, 'Generated Double Round-Robin (2x)')}
+                  className={`cursor-pointer rounded-xl border px-2 py-2 text-xs font-bold ${
+                    tournament.roundRobinLegs === 2 ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200' : 'border-white/10 bg-[#131720] text-slate-300'
+                  }`}
+                >
+                  Build 2× League
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => runAction({ type: 'BUILD_LEAGUE_SCHEDULE', legs: tournament.roundRobinLegs, shuffle: true, autoOdds: true }, 'League reshuffled with balanced colors!')}
+                className="btn-chess-secondary flex w-full items-center justify-center gap-1.5 py-2 text-xs"
+              >
+                <Shuffle className="h-3.5 w-3.5 text-[#fcd34d]" />
+                Shuffle &amp; Rebuild Round-Robin
+              </button>
+              <button
+                type="button"
+                onClick={() => runAction({ type: 'SEED_PLAYOFFS', autoOdds: true }, 'Top 4 Playoffs seeded!')}
+                className="btn-chess-gold flex w-full items-center justify-center gap-1.5 py-2.5 text-xs"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Seed Top 4 Playoffs (#1v#4, #2v#3)
+              </button>
+              {allMatches.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (window.confirm('Clear all scheduled and completed matches? Roster stays intact.')) {
+                      runAction({ type: 'RESET_ALL_MATCHES' }, 'All matches cleared');
+                    }
+                  }}
+                  className="btn-chess-danger flex w-full items-center justify-center gap-1.5 py-1.5 text-xs"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Clear All Matches
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Roster Table with 1-Click PAID/FREE Toggle & Discipline Controls */}
+          <div className="surface-card overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 px-4 py-3">
+              <div>
+                <h3 className="text-sm font-extrabold text-white">
+                  Registered Roster ({tournament.players.length})
+                </h3>
+                <div className="font-mono-tabular text-[11px] text-slate-400">
+                  Paid: <strong className="text-[#fcd34d]">{prizePool.totalPaidCount}</strong> • Free:{' '}
+                  <strong>{prizePool.freeCount}</strong> • Cash Pool:{' '}
+                  <strong className="text-emerald-400">{sym}{prizePool.totalPool}</strong>
+                </div>
+              </div>
+            </div>
+
+            {tournament.players.length === 0 ? (
+              <div className="p-12 text-center text-xs text-slate-400">
+                No players yet. Use <strong>Sync from Google Sheet</strong> or add players manually on the left.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[700px] text-left text-xs">
+                  <thead className="border-b border-white/8 bg-[#131720] text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    <tr>
+                      <th className="px-3 py-2.5">Player / Email</th>
+                      <th className="px-3 py-2.5">Class</th>
+                      <th className="px-3 py-2.5">Elo</th>
+                      <th className="px-3 py-2.5">Entry Tier (1-Click)</th>
+                      <th className="px-3 py-2.5">Trust</th>
+                      <th className="px-3 py-2.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.06]">
+                    {standings.map((row) => {
+                      const p = row.player;
+                      const isBanned = p.disciplineStatus === 'banned';
+                      const isSusp = p.disciplineStatus === 'suspended';
+                      return (
+                        <tr key={p.id} className="hover:bg-white/[0.02]">
+                          <td className="px-3 py-2.5">
+                            <div className="flex items-center gap-2">
+                              <PlayerAvatar player={p} size="sm" />
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-bold text-white">{p.name}</span>
+                                  <DisciplineBadge status={p.disciplineStatus} />
+                                </div>
+                                <div className="font-mono-tabular text-[10px] text-slate-400">
+                                  {normalizeEmail(p.email)}
+                                  {p.paymentRef ? ` • Ref: ${p.paymentRef}` : ''}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 text-slate-300">{p.className}</td>
+                          <td className="px-3 py-2.5">
+                            <input
+                              type="number"
+                              defaultValue={p.elo}
+                              onBlur={(e) => {
+                                const val = Number(e.target.value);
+                                if (Number.isFinite(val) && val !== p.elo) {
+                                  runAction({ type: 'UPDATE_PLAYER', playerId: p.id, elo: val }, `Updated ${p.name} Elo to ${val}`);
+                                }
+                              }}
+                              className="font-mono-tabular w-18 rounded-lg border border-white/10 bg-[#0e1117] px-2 py-1 text-xs text-emerald-300"
+                            />
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                runAction(
+                                  {
+                                    type: 'TOGGLE_PLAYER_PAID',
+                                    playerId: p.id,
+                                    entryTier: p.entryTier === 'PAID' ? 'FREE' : 'PAID',
+                                  },
+                                  `${p.name} switched to ${p.entryTier === 'PAID' ? 'FREE' : 'PAID'}!`
+                                )
+                              }
+                              className="inline-flex cursor-pointer items-center gap-1.5 transition hover:scale-105"
+                              title="Click to toggle FREE / PAID after verifying UPI payment"
+                            >
+                              <EntryTierBadge tier={p.entryTier} />
+                              <span className="text-[10px] text-slate-500 underline">toggle</span>
+                            </button>
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <TrustBadge trust={row.trust} showScore />
+                          </td>
+                          <td className="px-3 py-2.5 text-right">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleDiscipline(p.id, 'warn')}
+                                className="cursor-pointer rounded-md bg-amber-500/15 px-2 py-1 text-[10px] font-bold text-amber-300 hover:bg-amber-500/30"
+                                title="Issue Warning"
+                              >
+                                Warn
+                              </button>
+                              {isSusp || isBanned ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDiscipline(p.id, 'reinstate')}
+                                  className="cursor-pointer rounded-md bg-emerald-500/15 px-2 py-1 text-[10px] font-bold text-emerald-300 hover:bg-emerald-500/30"
+                                  title="Reinstate"
+                                >
+                                  Reinstate
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDiscipline(p.id, 'suspend')}
+                                  className="cursor-pointer rounded-md bg-orange-500/15 px-2 py-1 text-[10px] font-bold text-orange-300 hover:bg-orange-500/30"
+                                  title="Suspend"
+                                >
+                                  Suspend
+                                </button>
+                              )}
+                              {!isBanned && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDiscipline(p.id, 'ban')}
+                                  className="cursor-pointer rounded-md bg-red-600/20 px-2 py-1 text-[10px] font-bold text-red-300 hover:bg-red-600/40"
+                                  title="Permanently Ban (Cheating)"
+                                >
+                                  Ban
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => runAction({ type: 'REMOVE_PLAYER', playerId: p.id })}
+                                className="cursor-pointer rounded-md p-1 text-slate-400 hover:bg-red-600/20 hover:text-red-300"
+                                title="Remove player"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 2. LIVE PROCTOR CONSOLE */}
+      {subTab === 'proctor' && (
+        <div className="space-y-4">
+          {activeMatches.length === 0 ? (
+            <div className="surface-card p-10 text-center">
+              <Video className="mx-auto mb-2 h-8 w-8 text-slate-500" />
+              <div className="text-sm font-bold text-white">No active matches to proctor</div>
+              <p className="mt-1 text-xs text-slate-400">
+                Open Check-In on any match inside <strong>Matches &amp; Odds</strong> to monitor live Entire Screen + Webcam feeds.
+              </p>
             </div>
           ) : (
-            <div className="space-y-4">{activeMatches.map(renderMatchCardProctor)}</div>
+            activeMatches.map((m) => (
+              <div key={m.id} className="surface-card p-4">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`rounded px-2 py-0.5 text-[10px] font-extrabold uppercase ${
+                        m.status === 'live'
+                          ? 'bg-red-600 text-white'
+                          : m.status === 'paused'
+                          ? 'bg-amber-500 text-slate-950'
+                          : 'bg-sky-600 text-white'
+                      }`}
+                    >
+                      {m.status}
+                    </span>
+                    <span className="text-sm font-extrabold text-white">{m.roundName}</span>
+                    <span className="font-mono-tabular text-xs text-slate-400">{getMatchClockLabel(m)}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {m.status === 'waiting' && (
+                      <button type="button" onClick={() => runAction({ type: 'START_MATCH', matchId: m.id })} className="btn-chess-primary inline-flex items-center gap-1 px-2.5 py-1 text-xs">
+                        <Play className="h-3 w-3" /> Force Start
+                      </button>
+                    )}
+                    {m.status === 'live' && (
+                      <button type="button" onClick={() => runAction({ type: 'PAUSE_MATCH', matchId: m.id })} className="btn-chess-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs">
+                        <Pause className="h-3 w-3" /> Pause
+                      </button>
+                    )}
+                    {m.status === 'paused' && (
+                      <button type="button" onClick={() => runAction({ type: 'RESUME_MATCH', matchId: m.id })} className="btn-chess-primary inline-flex items-center gap-1 px-2.5 py-1 text-xs">
+                        <Play className="h-3 w-3" /> Resume
+                      </button>
+                    )}
+                    <button type="button" onClick={() => onOpenMatch(m.id)} className="btn-chess-secondary px-2.5 py-1 text-xs">
+                      Open Arena
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid gap-3 md:grid-cols-2">
+                  {[
+                    { id: m.whiteId, side: 'White' },
+                    { id: m.blackId, side: 'Black' },
+                  ].map(({ id: pid, side }) => {
+                    if (!pid) return null;
+                    const p = playerMap.get(pid);
+                    if (!p) return null;
+                    const key = `${m.id}:${pid}`;
+                    const st = tournament.proctorStatuses[key];
+                    const remote = remoteStreams[key];
+                    const trust = computePlayerTrust(p, allMatches, tournament.proctorStatuses || {});
+                    return (
+                      <div
+                        key={pid}
+                        className={`overflow-hidden rounded-xl border bg-[#0e1117] ${
+                          trust.level === 'red'
+                            ? 'border-red-500/70'
+                            : trust.level === 'yellow'
+                            ? 'border-amber-500/70'
+                            : 'border-emerald-500/35'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 px-3 py-2">
+                          <div className="flex items-center gap-2">
+                            <PlayerAvatar player={p} size="sm" />
+                            <div>
+                              <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                                {p.name} <span className="text-[10px] font-normal text-slate-400">({side})</span>
+                                <EntryTierBadge tier={p.entryTier} compact />
+                              </div>
+                              <div className="font-mono-tabular text-[10px] text-slate-400">
+                                Screen: {st?.screenActive ? st.displaySurface : 'OFF'} • Cam: {st?.cameraActive ? 'ON' : 'OFF'} • Tabs: {st?.tabSwitchCount || 0}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <TrustBadge trust={trust} showScore />
+                            <button
+                              type="button"
+                              onClick={() => receiverRef.current?.requestPlayerStream(m.id, pid)}
+                              className="cursor-pointer rounded bg-white/10 p-1 text-slate-300 hover:bg-white/20"
+                              title="Refresh WebRTC stream"
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                            </button>
+                            {remote?.screen && (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedFeed({ matchId: m.id, playerId: pid, playerName: p.name })}
+                                className="cursor-pointer rounded bg-white/10 p-1 text-slate-300 hover:bg-white/20"
+                              >
+                                <Maximize2 className="h-3 w-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="relative aspect-video bg-black">
+                          {remote?.screen ? (
+                            <StreamVideo stream={remote.screen} className="h-full w-full object-contain" />
+                          ) : (
+                            <div className="flex h-full flex-col items-center justify-center gap-1 text-[11px] text-slate-500">
+                              <MonitorUp className="h-5 w-5 opacity-50" />
+                              <span>{st?.screenActive ? 'Connecting WebRTC...' : 'Awaiting Entire Screen share'}</span>
+                            </div>
+                          )}
+                          {remote?.camera && (
+                            <div className="absolute bottom-2 right-2 w-24 overflow-hidden rounded-lg border-2 border-emerald-400/80 bg-black shadow-xl">
+                              <StreamVideo stream={remote.camera} className="aspect-video w-full object-cover" />
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5 p-2">
+                          <input
+                            type="text"
+                            value={warningDraft[key] || ''}
+                            onChange={(e) => setWarningDraft((d) => ({ ...d, [key]: e.target.value }))}
+                            placeholder="Warning message..."
+                            className="min-w-[120px] flex-1 rounded-lg bg-[#181d27] px-2.5 py-1 text-[11px] text-white placeholder-slate-500 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const msg = (warningDraft[key] || 'Keep Entire Screen shared and stay focused.').trim();
+                              runAction({ type: 'ISSUE_WARNING', matchId: m.id, playerId: pid, message: msg }, `Warned ${p.name}`);
+                              setWarningDraft((d) => ({ ...d, [key]: '' }));
+                            }}
+                            className="cursor-pointer rounded-lg bg-amber-500/20 px-2 py-1 text-[10px] font-bold text-amber-200 hover:bg-amber-500/35"
+                          >
+                            Warn
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDiscipline(pid, 'suspend', m.id)}
+                            className="cursor-pointer rounded-lg bg-orange-500/20 px-2 py-1 text-[10px] font-bold text-orange-200 hover:bg-orange-500/35"
+                          >
+                            <PauseCircle className="inline h-3 w-3" /> Suspend
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDiscipline(pid, 'ban', m.id)}
+                            className="cursor-pointer rounded-lg bg-red-600/25 px-2 py-1 text-[10px] font-bold text-red-200 hover:bg-red-600/45"
+                          >
+                            <Ban className="inline h-3 w-3" /> Ban
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))
           )}
 
-          {/* Global recent integrity alerts */}
-          <div className="rounded-2xl border border-white/10 bg-[#262421] p-4">
-            <div className="mb-2 flex items-center gap-2 text-sm font-extrabold text-white">
-              <AlertTriangle className="h-4 w-4 text-[#e58f2a]" />
+          {/* Global Integrity Feed */}
+          <div className="surface-card p-4">
+            <div className="mb-3 flex items-center gap-2 text-sm font-extrabold text-white">
+              <AlertTriangle className="h-4 w-4 text-amber-400" />
               Tournament Integrity Feed
             </div>
             {(() => {
               const allEvents = allMatches
-                .flatMap((m) =>
-                  (m.integrityEvents || []).map((ev) => ({ ...ev, roundName: m.roundName }))
-                )
+                .flatMap((m) => (m.integrityEvents || []).map((ev) => ({ ...ev, roundName: m.roundName })))
                 .sort((a, b) => b.timestamp - a.timestamp)
-                .slice(0, 20);
+                .slice(0, 30);
               if (!allEvents.length) {
-                return <div className="text-xs text-[#81b64c]">All quiet — zero suspicious events recorded!</div>;
+                return (
+                  <div className="flex items-center gap-2 text-xs text-emerald-400">
+                    <ShieldCheck className="h-4 w-4" />
+                    Clean tournament — zero Fair Play violations logged.
+                  </div>
+                );
               }
               return (
                 <div className="space-y-1.5">
                   {allEvents.map((ev) => (
                     <div
                       key={ev.id}
-                      className={`flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs ${
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs ${
                         ev.severity === 'critical'
-                          ? 'bg-[#ca3431]/20 text-[#ffb0ac]'
+                          ? 'bg-red-500/15 text-red-200'
                           : ev.severity === 'warn'
-                          ? 'bg-[#e58f2a]/15 text-[#ffdba8]'
-                          : 'bg-white/5 text-[#b9b5ad]'
+                          ? 'bg-amber-500/15 text-amber-200'
+                          : 'bg-white/5 text-slate-300'
                       }`}
                     >
                       <span>
-                        <strong>{playerMap.get(ev.playerId)?.name || 'Player'}</strong> ({ev.roundName}):{' '}
-                        {ev.message}
+                        <strong>{playerMap.get(ev.playerId)?.name || 'Player'}</strong> ({ev.roundName}): {ev.message}
                       </span>
-                      <span className="font-mono text-[10px] opacity-70">
+                      <span className="font-mono-tabular text-[10px] opacity-75">
                         {new Date(ev.timestamp).toLocaleTimeString()} • ply {ev.ply}
                       </span>
                     </div>
@@ -513,672 +901,417 @@ export const HostPanel: React.FC<HostPanelProps> = ({
         </div>
       )}
 
-      {/* 2. PLAYERS & DRAW */}
-      {subTab === 'roster' && (
-        <div className="grid gap-4 lg:grid-cols-[360px_1fr]">
-          <div className="space-y-4 rounded-2xl border border-white/10 bg-[#262421] p-4">
-            <h3 className="text-sm font-extrabold text-white">Add Friends</h3>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!newPlayerName.trim()) return;
-                runAction({ type: 'ADD_PLAYER', name: newPlayerName }, 'Player added');
-                setNewPlayerName('');
-              }}
-              className="flex gap-2"
-            >
-              <input
-                type="text"
-                value={newPlayerName}
-                onChange={(e) => setNewPlayerName(e.target.value)}
-                placeholder="Friend's name..."
-                disabled={tournament.started}
-                className="flex-1 rounded-lg border border-white/15 bg-[#1a1917] px-3 py-2 text-xs text-white focus:border-[#81b64c] focus:outline-none disabled:opacity-50"
-              />
-              <button
-                type="submit"
-                disabled={tournament.started}
-                className="btn-chess-primary flex items-center gap-1 px-3 py-2 text-xs"
-              >
-                <Plus className="h-3.5 w-3.5" /> Add
-              </button>
-            </form>
-
-            <div>
-              <button
-                type="button"
-                onClick={() => setShowBulk((b) => !b)}
-                className="cursor-pointer text-xs font-semibold text-[#a9da78] hover:underline"
-              >
-                {showBulk ? 'Hide bulk paste' : '+ Bulk paste names (one per line)'}
-              </button>
-              {showBulk && (
-                <div className="mt-2 space-y-2">
-                  <textarea
-                    rows={4}
-                    value={bulkNames}
-                    onChange={(e) => setBulkNames(e.target.value)}
-                    placeholder={`Arjun\nMaya\nSiddharth\nZoya`}
-                    className="w-full rounded-lg border border-white/15 bg-[#1a1917] p-2.5 text-xs text-white focus:border-[#81b64c] focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    disabled={tournament.started}
-                    onClick={() => {
-                      const list = bulkNames
-                        .split(/\r?\n|,/)
-                        .map((s) => s.trim())
-                        .filter(Boolean);
-                      if (!list.length) return;
-                      runAction({ type: 'BULK_ADD_PLAYERS', names: list }, `Added ${list.length} players`);
-                      setBulkNames('');
-                      setShowBulk(false);
-                    }}
-                    className="btn-chess-secondary w-full py-1.5 text-xs"
-                  >
-                    Add All Listed Friends
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-2 border-t border-white/10 pt-3">
-              <button
-                type="button"
-                onClick={() => runAction({ type: 'REBUILD_BRACKET', shuffle: true }, 'Draw shuffled!')}
-                className="btn-chess-secondary flex w-full items-center justify-center gap-2 py-2 text-xs"
-              >
-                <Shuffle className="h-4 w-4 text-[#f5b82e]" />
-                Shuffle Random Draw
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  runAction(
-                    {
-                      type: 'UPDATE_META',
-                      includeThirdPlace: !tournament.includeThirdPlace,
-                    },
-                    '3rd place setting updated'
-                  ).then(() => runAction({ type: 'REBUILD_BRACKET', shuffle: false }))
-                }
-                className="btn-chess-secondary w-full py-2 text-xs"
-              >
-                3rd Place Playoff: {tournament.includeThirdPlace ? 'ON ✓' : 'OFF'}
-              </button>
-              {!tournament.started ? (
-                <button
-                  type="button"
-                  onClick={() => runAction({ type: 'START_TOURNAMENT' }, 'Tournament locked & started!')}
-                  className="btn-chess-primary w-full py-2.5 text-sm"
-                >
-                  Lock Draw & Start Tournament
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (window.confirm('Reset all match results and rebuild a fresh bracket?')) {
-                      runAction({ type: 'REBUILD_BRACKET', shuffle: false }, 'Bracket reset');
-                    }
-                  }}
-                  className="btn-chess-danger flex w-full items-center justify-center gap-1.5 py-2 text-xs"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" /> Reset Entire Bracket
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="space-y-4">
-            {/* Seed list */}
-            <div className="rounded-2xl border border-white/10 bg-[#262421] p-4">
-              <h3 className="mb-3 text-sm font-extrabold text-white">
-                Seeded Roster ({tournament.players.length} Players)
-              </h3>
-              <div className="space-y-1.5">
-                {[...tournament.players]
-                  .sort((a, b) => a.seed - b.seed)
-                  .map((p, i, arr) => (
-                    <div
-                      key={p.id}
-                      className="flex items-center justify-between gap-2 rounded-lg bg-[#21201d] px-3 py-2"
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <span className="w-6 font-mono text-xs font-bold text-[#8b877f]">
-                          #{p.seed}
-                        </span>
-                        <div
-                          className="flex h-7 w-7 items-center justify-center rounded-full text-sm"
-                          style={{ backgroundColor: p.avatarColor }}
-                        >
-                          {p.emoji}
-                        </div>
-                        <span className="text-sm font-bold text-white">{p.name}</span>
-                        {p.eliminated && (
-                          <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-[#8b877f]">
-                            Out
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-1">
-                        {!tournament.started && (
-                          <>
-                            <button
-                              type="button"
-                              disabled={i === 0}
-                              onClick={() => runAction({ type: 'MOVE_SEED', playerId: p.id, direction: 'up' })}
-                              className="cursor-pointer rounded p-1 text-[#b9b5ad] hover:bg-white/10 disabled:opacity-25"
-                            >
-                              <ArrowUp className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={i === arr.length - 1}
-                              onClick={() => runAction({ type: 'MOVE_SEED', playerId: p.id, direction: 'down' })}
-                              className="cursor-pointer rounded p-1 text-[#b9b5ad] hover:bg-white/10 disabled:opacity-25"
-                            >
-                              <ArrowDown className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => runAction({ type: 'REMOVE_PLAYER', playerId: p.id })}
-                              className="cursor-pointer rounded p-1 text-[#ff8581] hover:bg-[#ca3431]/20"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => copyText(`inv-${p.id}`, buildInviteUrl('player', p.id))}
-                          className="cursor-pointer rounded bg-white/10 px-2 py-1 text-[10px] font-semibold text-white hover:bg-white/20"
-                          title="Copy player's personal invite link"
-                        >
-                          {copiedKey === `inv-${p.id}` ? 'Copied!' : 'Invite'}
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-              </div>
-            </div>
-
-            {/* Manual Draw Slot Swapper */}
-            <div className="rounded-2xl border border-white/10 bg-[#262421] p-4">
-              <div className="mb-2 flex items-center justify-between">
-                <h3 className="text-sm font-extrabold text-white">Manual Round 1 Draw Swapper</h3>
-                {swapPick && (
-                  <button
-                    type="button"
-                    onClick={() => setSwapPick(null)}
-                    className="cursor-pointer text-xs text-[#e58f2a] underline"
-                  >
-                    Cancel swap
-                  </button>
-                )}
-              </div>
-              <p className="mb-3 text-[11px] text-[#8b877f]">
-                Click any player slot, then click a second slot to swap their Round 1 matchup directly!
-              </p>
-              <div className="grid gap-2 sm:grid-cols-2">
-                {allMatches
-                  .filter((m) => m.round === 1)
-                  .map((m) => (
-                    <div key={m.id} className="space-y-1 rounded-xl border border-white/10 bg-[#21201d] p-2.5">
-                      <div className="text-[10px] font-bold uppercase text-[#8b877f]">
-                        Match {m.position + 1}
-                      </div>
-                      {(['white', 'black'] as const).map((slot) => {
-                        const pid = slot === 'white' ? m.whiteId : m.blackId;
-                        const p = pid ? playerMap.get(pid) : null;
-                        const selected = swapPick?.matchId === m.id && swapPick.slot === slot;
-                        return (
-                          <button
-                            key={slot}
-                            type="button"
-                            onClick={() => {
-                              if (!swapPick) {
-                                setSwapPick({ matchId: m.id, slot });
-                              } else {
-                                runAction(
-                                  {
-                                    type: 'SWAP_MATCH_PLAYERS',
-                                    matchAId: swapPick.matchId,
-                                    slotA: swapPick.slot,
-                                    matchBId: m.id,
-                                    slotB: slot,
-                                  },
-                                  'Swapped players!'
-                                );
-                                setSwapPick(null);
-                              }
-                            }}
-                            className={`flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-bold transition ${
-                              selected
-                                ? 'bg-[#81b64c] text-white'
-                                : 'bg-[#2a2825] text-white hover:bg-[#3a3733]'
-                            }`}
-                          >
-                            <span>
-                              {slot === 'white' ? '⬜' : '⬛'} {p ? p.name : 'BYE / Empty'}
-                            </span>
-                            <ArrowLeftRight className="h-3 w-3 opacity-50" />
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 3. MATCHES & CONTROL */}
+      {/* 3. MATCHES & ASYMMETRIC TIME ODDS */}
       {subTab === 'matches' && (
         <div className="space-y-3">
-          {allMatches
-            .filter((m) => m.endReason !== 'bye')
-            .map((m) => {
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/8 bg-[#181d27] p-3">
+            <div className="text-xs text-slate-300">
+              Independent White/Black clocks supported. Auto-suggest applies Elo Time Odds tiers (10+0, 8+0, 6+0, 5+0, 3+2).
+            </div>
+            <button
+              type="button"
+              onClick={() => runAction({ type: 'AUTO_APPLY_TIME_ODDS' }, 'Applied Elo-based Time Odds to all pending matches!')}
+              className="btn-chess-secondary px-3 py-1.5 text-xs"
+            >
+              Auto-Apply Elo Odds to Pending
+            </button>
+          </div>
+
+          {allMatches.length === 0 ? (
+            <div className="surface-card p-10 text-center text-xs text-slate-400">
+              No matches scheduled yet. Build the Round-Robin League inside <strong>Roster &amp; Sync</strong>.
+            </div>
+          ) : (
+            allMatches.map((m) => {
               const w = m.whiteId ? playerMap.get(m.whiteId) : null;
               const b = m.blackId ? playerMap.get(m.blackId) : null;
+              const draft = clockDrafts[m.id] || {
+                wMin: String(Math.round((m.whiteBaseMs || 600_000) / 60_000)),
+                wInc: String(Math.round((m.whiteIncrementMs || 0) / 1000)),
+                bMin: String(Math.round((m.blackBaseMs || 600_000) / 60_000)),
+                bInc: String(Math.round((m.blackIncrementMs || 0) / 1000)),
+              };
+
               return (
-                <div
-                  key={m.id}
-                  className="rounded-2xl border border-white/10 bg-[#262421] p-4"
-                >
+                <div key={m.id} className="surface-card p-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <div className="flex items-center gap-2 text-sm font-extrabold text-white">
                         <span>{m.roundName}</span>
-                        <span className="rounded bg-white/10 px-2 py-0.5 text-[10px] uppercase text-[#c7e09f]">
+                        <span className="rounded bg-white/10 px-2 py-0.5 text-[10px] uppercase text-emerald-300">
                           {m.status}
                         </span>
-                        {m.resultText && (
-                          <span className="font-mono text-xs text-[#f5b82e]">{m.resultText}</span>
-                        )}
+                        <span className="font-mono-tabular text-xs text-[#fcd34d]">
+                          {getMatchClockLabel(m)}
+                        </span>
+                        {m.resultText && <span className="font-mono-tabular text-xs text-emerald-300">• {m.resultText}</span>}
                       </div>
-                      <div className="mt-1 text-xs text-[#d6d2c9]">
-                        ⬜ <strong>{w?.name || 'TBD'}</strong> vs ⬛ <strong>{b?.name || 'TBD'}</strong>
+                      <div className="mt-1 text-xs text-slate-300">
+                        White: <strong className="text-white">{w?.name || 'TBD'}</strong> ({w?.elo ?? '-'}) vs Black:{' '}
+                        <strong className="text-white">{b?.name || 'TBD'}</strong> ({b?.elo ?? '-'})
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      {/* Time control override */}
-                      <select
-                        value={m.timeControl.id}
-                        disabled={m.status === 'live'}
-                        onChange={(e) => {
-                          const preset = TIME_CONTROL_PRESETS.find((tc) => tc.id === e.target.value);
-                          if (preset) {
-                            runAction({ type: 'CONFIGURE_MATCH', matchId: m.id, timeControl: preset }, `Set ${preset.label}`);
-                          }
-                        }}
-                        className="rounded-lg border border-white/15 bg-[#1d1b18] px-2.5 py-1.5 text-xs text-white disabled:opacity-50"
-                      >
-                        {TIME_CONTROL_PRESETS.map((tc) => (
-                          <option key={tc.id} value={tc.id}>
-                            {tc.label} ({tc.category})
-                          </option>
-                        ))}
-                      </select>
+                    <select
+                      value={m.proctorPolicy}
+                      onChange={(e) =>
+                        runAction(
+                          { type: 'CONFIGURE_MATCH', matchId: m.id, proctorPolicy: e.target.value as ProctorPolicy },
+                          'Proctor policy updated'
+                        )
+                      }
+                      className="rounded-lg border border-white/12 bg-[#0e1117] px-2.5 py-1.5 text-xs text-white"
+                    >
+                      <option value="strict">Strict (Entire Screen + Cam)</option>
+                      <option value="screen-only">Entire Screen Only</option>
+                      <option value="honor">Honor System</option>
+                    </select>
+                  </div>
 
-                      {/* Proctor override */}
-                      <select
-                        value={m.proctorPolicy}
-                        onChange={(e) =>
+                  {/* Independent Asymmetric Per-Player Clock Editor */}
+                  {m.status !== 'live' && m.status !== 'finished' && w && b && (
+                    <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl bg-[#131720] p-2.5 text-[11px]">
+                      <span className="font-bold text-slate-400">W:</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={120}
+                        value={draft.wMin}
+                        onChange={(e) => setClockDrafts((d) => ({ ...d, [m.id]: { ...draft, wMin: e.target.value } }))}
+                        className="font-mono-tabular w-12 rounded bg-[#0e1117] px-1.5 py-1 text-white"
+                      />
+                      <span className="text-slate-500">+</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={60}
+                        value={draft.wInc}
+                        onChange={(e) => setClockDrafts((d) => ({ ...d, [m.id]: { ...draft, wInc: e.target.value } }))}
+                        className="font-mono-tabular w-12 rounded bg-[#0e1117] px-1.5 py-1 text-white"
+                      />
+                      <span className="mx-1 text-slate-600">|</span>
+                      <span className="font-bold text-slate-400">B:</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={120}
+                        value={draft.bMin}
+                        onChange={(e) => setClockDrafts((d) => ({ ...d, [m.id]: { ...draft, bMin: e.target.value } }))}
+                        className="font-mono-tabular w-12 rounded bg-[#0e1117] px-1.5 py-1 text-white"
+                      />
+                      <span className="text-slate-500">+</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={60}
+                        value={draft.bInc}
+                        onChange={(e) => setClockDrafts((d) => ({ ...d, [m.id]: { ...draft, bInc: e.target.value } }))}
+                        className="font-mono-tabular w-12 rounded bg-[#0e1117] px-1.5 py-1 text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
                           runAction(
                             {
                               type: 'CONFIGURE_MATCH',
                               matchId: m.id,
-                              proctorPolicy: e.target.value as ProctorPolicy,
+                              whiteBaseMs: (Number(draft.wMin) || 10) * 60_000,
+                              whiteIncrementMs: (Number(draft.wInc) || 0) * 1000,
+                              blackBaseMs: (Number(draft.bMin) || 10) * 60_000,
+                              blackIncrementMs: (Number(draft.bInc) || 0) * 1000,
                             },
-                            'Proctor policy updated'
+                            'Asymmetric clocks saved'
                           )
                         }
-                        className="rounded-lg border border-white/15 bg-[#1d1b18] px-2.5 py-1.5 text-xs text-white"
+                        className="cursor-pointer rounded bg-emerald-500/20 px-2.5 py-1 font-bold text-emerald-300 hover:bg-emerald-500/35"
                       >
-                        <option value="strict">Strict (Screen + Cam)</option>
-                        <option value="screen-only">Screen Only</option>
-                        <option value="honor">Honor System</option>
-                      </select>
+                        Apply Clocks
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const sug = suggestTimeOdds(w.elo, b.elo);
+                          runAction(
+                            {
+                              type: 'CONFIGURE_MATCH',
+                              matchId: m.id,
+                              whiteBaseMs: sug.whiteBaseMs,
+                              whiteIncrementMs: sug.whiteIncrementMs,
+                              blackBaseMs: sug.blackBaseMs,
+                              blackIncrementMs: sug.blackIncrementMs,
+                            },
+                            `Suggested: ${sug.label}`
+                          );
+                        }}
+                        className="cursor-pointer rounded bg-white/10 px-2.5 py-1 font-semibold text-slate-200 hover:bg-white/20"
+                      >
+                        Auto-Suggest
+                      </button>
                     </div>
-                  </div>
+                  )}
 
                   <div className="mt-3 flex flex-wrap gap-2">
-                    {m.whiteId && m.blackId && m.status === 'pending' && (
-                      <button
-                        type="button"
-                        onClick={() => runAction({ type: 'OPEN_MATCH', matchId: m.id }, 'Match opened for check-in!')}
-                        className="btn-chess-primary px-3 py-1.5 text-xs"
-                      >
-                        Open Check-In (Prompt Screen/Cam)
+                    {w && b && m.status === 'pending' && (
+                      <button type="button" onClick={() => runAction({ type: 'OPEN_MATCH', matchId: m.id }, 'Check-in opened!')} className="btn-chess-primary px-3 py-1.5 text-xs">
+                        Open Check-In
                       </button>
                     )}
-                    {m.whiteId && m.blackId && (m.status === 'pending' || m.status === 'waiting') && (
-                      <button
-                        type="button"
-                        onClick={() => runAction({ type: 'START_MATCH', matchId: m.id }, 'Match live!')}
-                        className="btn-chess-secondary px-3 py-1.5 text-xs"
-                      >
-                        Force Start Now
+                    {w && b && (m.status === 'pending' || m.status === 'waiting') && (
+                      <button type="button" onClick={() => runAction({ type: 'START_MATCH', matchId: m.id }, 'Match live!')} className="btn-chess-secondary px-3 py-1.5 text-xs">
+                        Force Start
                       </button>
                     )}
                     {m.status === 'live' && (
-                      <button
-                        type="button"
-                        onClick={() => runAction({ type: 'PAUSE_MATCH', matchId: m.id })}
-                        className="btn-chess-secondary px-3 py-1.5 text-xs"
-                      >
+                      <button type="button" onClick={() => runAction({ type: 'PAUSE_MATCH', matchId: m.id })} className="btn-chess-secondary px-3 py-1.5 text-xs">
                         Pause
                       </button>
                     )}
                     {m.status === 'paused' && (
-                      <button
-                        type="button"
-                        onClick={() => runAction({ type: 'RESUME_MATCH', matchId: m.id })}
-                        className="btn-chess-primary px-3 py-1.5 text-xs"
-                      >
+                      <button type="button" onClick={() => runAction({ type: 'RESUME_MATCH', matchId: m.id })} className="btn-chess-primary px-3 py-1.5 text-xs">
                         Resume
                       </button>
                     )}
-                    {m.status !== 'live' && m.whiteId && m.blackId && (
-                      <button
-                        type="button"
-                        onClick={() => runAction({ type: 'SWAP_MATCH_COLORS', matchId: m.id }, 'Colors swapped')}
-                        className="btn-chess-secondary px-3 py-1.5 text-xs"
-                      >
-                        Swap Colors
-                      </button>
-                    )}
-                    {m.whiteId && m.blackId && (
+                    {w && b && m.status !== 'live' && (
                       <>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            runAction({
-                              type: 'HOST_OVERRIDE_RESULT',
-                              matchId: m.id,
-                              winnerId: m.whiteId,
-                              resultText: '1-0 (Host)',
-                            }, `${w?.name} advances!`)
-                          }
-                          className="cursor-pointer rounded-lg bg-white/10 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-white/20"
-                        >
-                          Award {w?.name}
+                        <button type="button" onClick={() => runAction({ type: 'SWAP_MATCH_COLORS', matchId: m.id })} className="btn-chess-secondary px-3 py-1.5 text-xs">
+                          Swap Colors
                         </button>
                         <button
                           type="button"
-                          onClick={() =>
-                            runAction({
-                              type: 'HOST_OVERRIDE_RESULT',
-                              matchId: m.id,
-                              winnerId: m.blackId,
-                              resultText: '0-1 (Host)',
-                            }, `${b?.name} advances!`)
-                          }
-                          className="cursor-pointer rounded-lg bg-white/10 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-white/20"
+                          onClick={() => runAction({ type: 'HOST_OVERRIDE_RESULT', matchId: m.id, winnerId: m.whiteId, resultText: '1-0 (Host)' })}
+                          className="cursor-pointer rounded-lg bg-white/8 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-white/15"
                         >
-                          Award {b?.name}
+                          Award {w.name}
                         </button>
                         <button
                           type="button"
-                          onClick={() =>
-                            runAction({ type: 'REMATCH_MATCH', matchId: m.id, armageddon: true }, 'Armageddon queued!')
-                          }
-                          className="cursor-pointer rounded-lg bg-[#e58f2a]/20 px-2.5 py-1.5 text-xs font-bold text-[#ffdba8] hover:bg-[#e58f2a]/35"
+                          onClick={() => runAction({ type: 'HOST_OVERRIDE_RESULT', matchId: m.id, winnerId: m.blackId, resultText: '0-1 (Host)' })}
+                          className="cursor-pointer rounded-lg bg-white/8 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-white/15"
                         >
-                          Armageddon 5|4
+                          Award {b.name}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => runAction({ type: 'HOST_OVERRIDE_RESULT', matchId: m.id, winnerId: null, resultText: '½-½ (Host)' })}
+                          className="cursor-pointer rounded-lg bg-white/8 px-2.5 py-1.5 text-xs font-semibold text-slate-300 hover:bg-white/15"
+                        >
+                          Draw
                         </button>
                       </>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => onOpenMatch(m.id)}
-                      className="btn-chess-secondary ml-auto px-3 py-1.5 text-xs"
-                    >
-                      View Arena
+                    {m.moves.length > 0 && (
+                      <button type="button" onClick={() => onReviewMatch(m.id)} className="btn-chess-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs text-teal-300">
+                        <Sparkles className="h-3.5 w-3.5" /> Review
+                      </button>
+                    )}
+                    <button type="button" onClick={() => onOpenMatch(m.id)} className="btn-chess-secondary ml-auto px-3 py-1.5 text-xs">
+                      Open Arena
                     </button>
                   </div>
                 </div>
               );
-            })}
+            })
+          )}
         </div>
       )}
 
-      {/* 4. PRIZES, SETTINGS & INVITE LINKS */}
+      {/* 4. PRIZES, BRILLIANT MOVE & GLOBAL TOURNAMENT CONFIG */}
       {subTab === 'prizes' && (
         <div className="grid gap-4 lg:grid-cols-2">
-          {/* Snack Prize Pool */}
-          <div className="space-y-3 rounded-2xl border border-white/10 bg-[#262421] p-4">
-            <h3 className="flex items-center gap-2 text-sm font-extrabold text-white">
-              <Gift className="h-4 w-4 text-[#f5b82e]" />
-              Snack Stakes / Prize Pool
-            </h3>
-            <div className="space-y-2">
-              {tournament.prizes.map((pr) => {
-                const winner = pr.winnerId ? playerMap.get(pr.winnerId) : null;
-                return (
-                  <div
-                    key={pr.id}
-                    className="flex items-center justify-between gap-2 rounded-xl bg-[#21201d] p-3"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <span className="text-2xl">{pr.emoji}</span>
-                      <div>
-                        <div className="text-xs font-bold text-[#f5b82e]">{pr.place}</div>
-                        <div className="text-sm font-bold text-white">{pr.reward}</div>
-                        {winner && (
-                          <div className="text-[11px] text-[#a9da78]">
-                            Winner: {winner.emoji} {winner.name}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          runAction({
-                            type: 'TOGGLE_PRIZE_PAID',
-                            prizeId: pr.id,
-                            paid: !pr.paid,
-                          })
-                        }
-                        className={`cursor-pointer rounded-lg px-2.5 py-1.5 text-[11px] font-bold ${
-                          pr.paid
-                            ? 'bg-[#81b64c]/25 text-[#a9da78]'
-                            : 'bg-white/10 text-[#b9b5ad] hover:bg-white/20'
+          <div className="space-y-4">
+            {/* Brilliant Move Nominations */}
+            <div className="surface-card space-y-3 p-4">
+              <div className="flex items-center justify-between">
+                <h3 className="flex items-center gap-2 text-sm font-extrabold text-white">
+                  <Sparkles className="h-4 w-4 text-teal-400" />
+                  {sym}{tournament.brilliancyPrizeAmount} Best Brilliant Move Award
+                </h3>
+                <span
+                  className={`rounded px-2 py-0.5 text-[10px] font-bold uppercase ${
+                    prizePool.brilliancyUnlocked
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : 'bg-slate-800 text-slate-400'
+                  }`}
+                >
+                  {prizePool.brilliancyUnlocked ? 'Unlocked' : `Needs ${prizePool.brilliancyPaidNeeded} more Paid`}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Open to BOTH Free &amp; Paid players. Inspect any completed match inside Game Review to award +1.0 pt and nominate a move here.
+              </p>
+
+              {nominatedAwards.length === 0 ? (
+                <div className="rounded-xl bg-[#131720] p-4 text-center text-xs text-slate-500">
+                  No Brilliant Moves nominated yet. Open a finished game in Game Review!
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {nominatedAwards.map((aw) => {
+                    const isWinner = tournament.brilliancyWinnerAwardId === aw.id;
+                    return (
+                      <div
+                        key={aw.id}
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3 text-xs ${
+                          isWinner ? 'border-teal-400 bg-teal-500/15' : 'border-white/8 bg-[#131720]'
                         }`}
                       >
-                        {pr.paid ? 'Paid ✓' : 'Mark Paid'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          runAction({
-                            type: 'SET_PRIZES',
-                            prizes: tournament.prizes.filter((x) => x.id !== pr.id),
-                          })
-                        }
-                        className="cursor-pointer rounded p-1 text-[#ff8581] hover:bg-[#ca3431]/20"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
+                        <div>
+                          <div className="font-bold text-white">
+                            {aw.playerName} — <span className="font-mono-tabular text-teal-300">{aw.san}</span>
+                          </div>
+                          <div className="text-[10px] text-slate-400">{aw.note}</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            runAction(
+                              {
+                                type: 'SET_BRILLIANCY_WINNER',
+                                awardId: isWinner ? null : aw.id,
+                                playerId: isWinner ? null : aw.playerId,
+                                paid: false,
+                              },
+                              isWinner ? 'Cleared Best Move winner' : `${aw.playerName} crowned Best Brilliant Move!`
+                            )
+                          }
+                          className={isWinner ? 'btn-chess-primary px-3 py-1 text-[11px]' : 'btn-chess-secondary px-3 py-1 text-[11px]'}
+                        >
+                          {isWinner ? 'Winner ✓' : `Crown ${sym}${tournament.brilliancyPrizeAmount} Winner`}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            <div className="flex flex-wrap gap-2 pt-2">
-              <input
-                type="text"
-                value={newPrizeEmoji}
-                onChange={(e) => setNewPrizeEmoji(e.target.value)}
-                className="w-12 rounded-lg border border-white/15 bg-[#1a1917] px-2 py-1.5 text-center text-sm"
-              />
-              <input
-                type="text"
-                value={newPrizePlace}
-                onChange={(e) => setNewPrizePlace(e.target.value)}
-                placeholder="Place (e.g. MVP)"
-                className="w-32 rounded-lg border border-white/15 bg-[#1a1917] px-2.5 py-1.5 text-xs text-white"
-              />
-              <input
-                type="text"
-                value={newPrizeReward}
-                onChange={(e) => setNewPrizeReward(e.target.value)}
-                placeholder="Reward (e.g. Oreos pack)"
-                className="flex-1 rounded-lg border border-white/15 bg-[#1a1917] px-2.5 py-1.5 text-xs text-white"
-              />
+            {/* Live Cash Pool Summary */}
+            <div className="surface-card space-y-2.5 p-4 text-xs">
+              <div className="flex items-center gap-2 text-sm font-extrabold text-white">
+                <Coins className="h-4 w-4 text-[#f5b82e]" />
+                Cash Roll-Down Summary
+              </div>
+              <div className="font-mono-tabular space-y-1.5 rounded-xl bg-[#131720] p-3">
+                <div className="flex justify-between">
+                  <span className="text-slate-400">Total Cash Pool ({prizePool.totalPaidCount} × {sym}{prizePool.entryFee})</span>
+                  <span className="font-bold text-[#fcd34d]">{sym}{prizePool.totalPool}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">Best Brilliant Move Reserve</span>
+                  <span>{sym}{prizePool.brilliancyPrize}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">Guaranteed Top 5 Paid Base</span>
+                  <span>{sym}{prizePool.guaranteedTop5Total}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">6th+ Paid 50% Refunds</span>
+                  <span>{sym}{prizePool.refund6PlusTotal}</span>
+                </div>
+                <div className="flex justify-between border-t border-white/10 pt-1.5 font-bold text-emerald-300">
+                  <span>Surplus Split (1st 50% / 2nd 30% / 3rd 20%)</span>
+                  <span>{sym}{prizePool.profitSurplus}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Central Config Editor */}
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const hostEmails = cfgHostEmails
+                .split(/[,;\s]+/)
+                .map(normalizeEmail)
+                .filter(Boolean);
+              const patch = {
+                name: cfgName.trim(),
+                datesLabel: cfgDates.trim(),
+                startIso: cfgStart.trim(),
+                endIso: cfgEnd.trim(),
+                googleFormUrl: cfgFormUrl.trim(),
+                appsScriptUrl: appsScriptDraft.trim(),
+                hostEmails,
+                entryFeePaid: Number(cfgFee) || 50,
+              };
+              await onSaveGlobalConfig(patch);
+              await runAction({ type: 'UPDATE_META', ...patch }, 'Tournament config saved & synced!');
+            }}
+            className="surface-card space-y-3 p-4"
+          >
+            <div className="flex items-center gap-2 text-sm font-extrabold text-white">
+              <Settings className="h-4 w-4 text-emerald-400" />
+              Tournament Config (Firestore + RTDB)
+            </div>
+            <div className="space-y-2.5 text-xs">
+              <div>
+                <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Tournament Name</label>
+                <input value={cfgName} onChange={(e) => setCfgName(e.target.value)} className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Dates Label</label>
+                  <input value={cfgDates} onChange={(e) => setCfgDates(e.target.value)} className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Paid Entry Fee ({sym})</label>
+                  <input type="number" value={cfgFee} onChange={(e) => setCfgFee(e.target.value)} className="font-mono-tabular w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Start ISO</label>
+                  <input value={cfgStart} onChange={(e) => setCfgStart(e.target.value)} className="font-mono-tabular w-full rounded-xl border border-white/12 bg-[#0e1117] px-2.5 py-2 text-[11px] text-white" />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">End ISO</label>
+                  <input value={cfgEnd} onChange={(e) => setCfgEnd(e.target.value)} className="font-mono-tabular w-full rounded-xl border border-white/12 bg-[#0e1117] px-2.5 py-2 text-[11px] text-white" />
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Google Form Registration URL</label>
+                <input type="url" value={cfgFormUrl} onChange={(e) => setCfgFormUrl(e.target.value)} placeholder="https://forms.gle/..." className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
+              </div>
+              <div>
+                <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Host Email Allowlist (comma-separated)</label>
+                <input value={cfgHostEmails} onChange={(e) => setCfgHostEmails(e.target.value)} placeholder="organizer@gmail.com" className="font-mono-tabular w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-3 border-t border-white/8 pt-3 text-xs">
               <button
                 type="button"
-                onClick={() => {
-                  if (!newPrizePlace.trim() || !newPrizeReward.trim()) return;
-                  runAction({
-                    type: 'SET_PRIZES',
-                    prizes: [
-                      ...tournament.prizes,
-                      {
-                        id: uid('pr'),
-                        place: newPrizePlace.trim(),
-                        reward: newPrizeReward.trim(),
-                        emoji: newPrizeEmoji || '🎁',
-                        winnerId: null,
-                        paid: false,
-                      },
-                    ],
-                  });
-                  setNewPrizePlace('');
-                  setNewPrizeReward('');
-                }}
-                className="btn-chess-primary px-3 py-1.5 text-xs"
+                onClick={() => runAction({ type: 'UPDATE_META', allowTakebacks: !tournament.allowTakebacks })}
+                className="btn-chess-secondary px-3 py-1.5 text-xs"
               >
-                Add
+                Takebacks: {tournament.allowTakebacks ? 'ON' : 'OFF'}
+              </button>
+              <button
+                type="button"
+                onClick={() => runAction({ type: 'UPDATE_META', allowSpectatorChat: !tournament.allowSpectatorChat })}
+                className="btn-chess-secondary px-3 py-1.5 text-xs"
+              >
+                Spectator Chat: {tournament.allowSpectatorChat ? 'ON' : 'OFF'}
               </button>
             </div>
-          </div>
 
-          {/* Defaults + Share Links */}
-          <div className="space-y-4">
-            <div className="space-y-3 rounded-2xl border border-white/10 bg-[#262421] p-4">
-              <h3 className="flex items-center gap-2 text-sm font-extrabold text-white">
-                <Link2 className="h-4 w-4 text-[#81b64c]" />
-                Share Tournament Links (Code: <span className="font-mono text-[#f5b82e]">{tournament.code}</span>)
-              </h3>
-              {[
-                { key: 'lnk-p', label: 'Player Join Link', url: buildInviteUrl('player') },
-                { key: 'lnk-s', label: 'Spectator Watch Link', url: buildInviteUrl('spectator') },
-                { key: 'lnk-h', label: 'Host Console Link', url: buildInviteUrl('host') },
-              ].map((lnk) => (
-                <div key={lnk.key} className="rounded-xl bg-[#21201d] p-2.5">
-                  <div className="mb-1 text-[10px] font-bold uppercase text-[#8b877f]">{lnk.label}</div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      readOnly
-                      value={lnk.url}
-                      className="flex-1 truncate rounded bg-[#161513] px-2.5 py-1.5 font-mono text-[11px] text-[#d6d2c9]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => copyText(lnk.key, lnk.url)}
-                      className="btn-chess-primary flex items-center gap-1 px-3 py-1.5 text-xs"
-                    >
-                      {copiedKey === lnk.key ? <CheckCircle2 className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                      {copiedKey === lnk.key ? 'Copied' : 'Copy'}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <div className="space-y-3 rounded-2xl border border-white/10 bg-[#262421] p-4">
-              <h3 className="text-sm font-extrabold text-white">Default Time Control & Policy</h3>
-              <div className="flex flex-wrap gap-2">
-                <input
-                  type="number"
-                  min={1}
-                  max={180}
-                  value={customMin}
-                  onChange={(e) => setCustomMin(Number(e.target.value))}
-                  className="w-20 rounded-lg border border-white/15 bg-[#1a1917] px-2.5 py-1.5 text-xs text-white"
-                />
-                <span className="self-center text-xs text-[#8b877f]">min +</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={60}
-                  value={customInc}
-                  onChange={(e) => setCustomInc(Number(e.target.value))}
-                  className="w-20 rounded-lg border border-white/15 bg-[#1a1917] px-2.5 py-1.5 text-xs text-white"
-                />
-                <span className="self-center text-xs text-[#8b877f]">sec</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const tc: TimeControl = {
-                      id: `custom-${customMin}+${customInc}`,
-                      label: `${customMin} | ${customInc}`,
-                      category: 'Custom',
-                      baseMs: customMin * 60_000,
-                      incrementMs: customInc * 1000,
-                    };
-                    runAction({ type: 'UPDATE_META', defaultTimeControl: tc }, `Default set to ${tc.label}`);
-                  }}
-                  className="btn-chess-secondary px-3 py-1.5 text-xs"
-                >
-                  Apply Custom
-                </button>
-              </div>
-              <div className="flex items-center justify-between text-xs text-[#b9b5ad]">
-                <span>Takeback Requests</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    runAction({
-                      type: 'UPDATE_META',
-                      allowTakebacks: tournament.allowTakebacks === false,
-                    })
-                  }
-                  className="btn-chess-secondary px-3 py-1 text-xs"
-                >
-                  {tournament.allowTakebacks === false ? 'Disabled' : 'Allowed ✓'}
-                </button>
-              </div>
-              <div className="flex items-center justify-between text-xs text-[#b9b5ad]">
-                <span>Spectator Chat</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    runAction({
-                      type: 'UPDATE_META',
-                      allowSpectatorChat: !tournament.allowSpectatorChat,
-                    })
-                  }
-                  className="btn-chess-secondary px-3 py-1 text-xs"
-                >
-                  {tournament.allowSpectatorChat ? 'Enabled' : 'Disabled'}
-                </button>
-              </div>
-            </div>
-          </div>
+            <button type="submit" className="btn-chess-primary flex w-full items-center justify-center gap-2 py-2.5 text-sm">
+              <Save className="h-4 w-4" />
+              Save Tournament Config
+            </button>
+          </form>
         </div>
       )}
 
-      {/* Expanded Fullscreen Proctor Feed Modal */}
+      {/* Expanded Host Video Modal */}
       {expandedFeed && (
         <div className="fixed inset-0 z-50 flex flex-col bg-black/95 p-4">
           <div className="mb-3 flex items-center justify-between">
             <div className="flex items-center gap-2 text-base font-extrabold text-white">
-              <Camera className="h-5 w-5 text-[#81b64c]" />
-              {expandedFeed.playerName} — Live Screen & Webcam
+              <Camera className="h-5 w-5 text-emerald-400" />
+              {expandedFeed.playerName} — Live Screen &amp; Webcam
             </div>
-            <button
-              type="button"
-              onClick={() => setExpandedFeed(null)}
-              className="btn-chess-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
-            >
+            <button type="button" onClick={() => setExpandedFeed(null)} className="btn-chess-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs">
               <X className="h-4 w-4" /> Close
             </button>
           </div>
@@ -1188,7 +1321,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               className="h-full w-full object-contain"
             />
             {remoteStreams[`${expandedFeed.matchId}:${expandedFeed.playerId}`]?.camera && (
-              <div className="absolute bottom-4 right-4 w-56 overflow-hidden rounded-xl border-2 border-[#81b64c] shadow-2xl">
+              <div className="absolute bottom-4 right-4 w-56 overflow-hidden rounded-xl border-2 border-emerald-400 shadow-2xl">
                 <StreamVideo
                   stream={remoteStreams[`${expandedFeed.matchId}:${expandedFeed.playerId}`]?.camera || null}
                   className="aspect-video w-full object-cover"

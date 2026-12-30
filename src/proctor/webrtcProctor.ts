@@ -6,45 +6,82 @@ const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun2.l.google.com:19302' },
 ];
 
-export interface MediaCaptureResult {
-  screenStream: MediaStream | null;
-  cameraStream: MediaStream | null;
-  displaySurface: 'monitor' | 'window' | 'browser' | 'unknown';
-  error?: string;
+export type DisplaySurfaceType = 'monitor' | 'window' | 'browser' | 'unknown';
+
+export function isDesktopProctorCapable(): boolean {
+  if (typeof navigator === 'undefined') return true;
+  const hasDisplayMedia = Boolean(navigator.mediaDevices?.getDisplayMedia);
+  const narrowScreen = typeof window !== 'undefined' && window.innerWidth < 820;
+  const isMobileUA = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+  return hasDisplayMedia && !isMobileUA && !narrowScreen;
 }
 
+/**
+ * STRICT Entire-Screen capture (capped to 854x480 @ 5-8fps to protect player laptops).
+ * Immediately rejects & stops any single-tab ('browser') or single-window ('window') share!
+ */
 export async function requestScreenCapture(): Promise<{
   stream: MediaStream | null;
-  displaySurface: 'monitor' | 'window' | 'browser' | 'unknown';
+  displaySurface: DisplaySurfaceType;
+  blockedNotMonitor: boolean;
   error?: string;
 }> {
   if (!navigator.mediaDevices?.getDisplayMedia) {
     return {
       stream: null,
       displaySurface: 'unknown',
-      error: 'Screen sharing is not supported in this browser (use desktop Chrome, Edge, or Firefox).',
+      blockedNotMonitor: false,
+      error: 'Screen sharing is not supported in this browser. Use desktop Chrome, Edge, or Brave.',
     };
   }
   try {
     const stream = await navigator.mediaDevices.getDisplayMedia({
       video: {
         displaySurface: 'monitor',
-        frameRate: { ideal: 8, max: 15 },
-        width: { max: 1280 },
-        height: { max: 720 },
+        width: { ideal: 854, max: 854 },
+        height: { ideal: 480, max: 480 },
+        frameRate: { ideal: 6, max: 8 },
       } as MediaTrackConstraints,
       audio: false,
     });
     const track = stream.getVideoTracks()[0];
-    const settings = track?.getSettings() as MediaTrackSettings & { displaySurface?: string };
-    const surface = (settings?.displaySurface || 'unknown') as 'monitor' | 'window' | 'browser' | 'unknown';
-    return { stream, displaySurface: surface };
+    const settings = track?.getSettings() as (MediaTrackSettings & { displaySurface?: string }) | undefined;
+    const rawSurface = settings?.displaySurface || 'unknown';
+    const surface: DisplaySurfaceType =
+      rawSurface === 'monitor' || rawSurface === 'window' || rawSurface === 'browser'
+        ? rawSurface
+        : 'unknown';
+
+    // STRICT ENFORCEMENT: Anything other than 'monitor' is immediately stopped and blocked!
+    if (surface !== 'monitor') {
+      stopStream(stream);
+      return {
+        stream: null,
+        displaySurface: surface,
+        blockedNotMonitor: true,
+        error: `ENTIRE SCREEN REQUIRED — Single ${
+          surface === 'browser' ? 'tab' : surface === 'window' ? 'window' : 'non-monitor source'
+        } sharing is blocked.`,
+      };
+    }
+
+    // Apply constraint cap defensively in case browser ignored initial max constraints
+    track.applyConstraints?.({
+      width: { max: 854 },
+      height: { max: 480 },
+      frameRate: { max: 8 },
+    }).catch(() => {});
+
+    return { stream, displaySurface: 'monitor', blockedNotMonitor: false };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Screen share permission denied.';
-    return { stream: null, displaySurface: 'unknown', error: msg };
+    return { stream: null, displaySurface: 'unknown', blockedNotMonitor: false, error: msg };
   }
 }
 
+/**
+ * Low-bandwidth webcam capture (capped to 320x240 @ 10fps).
+ */
 export async function requestCameraCapture(): Promise<{
   stream: MediaStream | null;
   error?: string;
@@ -55,9 +92,9 @@ export async function requestCameraCapture(): Promise<{
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
-        width: { ideal: 480, max: 640 },
-        height: { ideal: 360, max: 480 },
-        frameRate: { ideal: 12, max: 20 },
+        width: { ideal: 320, max: 320 },
+        height: { ideal: 240, max: 240 },
+        frameRate: { ideal: 10, max: 10 },
         facingMode: 'user',
       },
       audio: false,
@@ -81,10 +118,76 @@ export function stopStream(stream: MediaStream | null) {
 }
 
 /**
- * Manages outbound WebRTC stream from a Player -> Host Proctor console.
- * Sends screen & camera video tracks in a single PeerConnection, using labeled transceivers/order:
- *   track 0 = screen (if present), track 1 = camera (if present)
- * We also send a tiny metadata object inside the offer payload so the host knows which stream id is screen vs camera!
+ * Captures a lightweight compressed JPEG snapshot from a live MediaStream or HTMLVideoElement
+ * for bandwidth-safe Host-Relay / Player-Fallback spectator broadcasts.
+ */
+export function captureCompressedSnapshot(
+  stream: MediaStream | null,
+  maxWidth: number,
+  maxHeight: number,
+  quality = 0.5
+): Promise<string | null> {
+  if (!stream) return Promise.resolve(null);
+  const track = stream.getVideoTracks()[0];
+  if (!track || track.readyState !== 'live') return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = stream;
+    let settled = false;
+
+    const cleanup = (result: string | null) => {
+      if (settled) return;
+      settled = true;
+      video.srcObject = null;
+      resolve(result);
+    };
+
+    const guard = window.setTimeout(() => cleanup(null), 1200);
+
+    video.onloadedmetadata = () => {
+      video.play().then(() => {
+        try {
+          const vw = video.videoWidth || maxWidth;
+          const vh = video.videoHeight || maxHeight;
+          const scale = Math.min(maxWidth / vw, maxHeight / vh, 1);
+          const cw = Math.max(1, Math.round(vw * scale));
+          const ch = Math.max(1, Math.round(vh * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = cw;
+          canvas.height = ch;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            clearTimeout(guard);
+            cleanup(null);
+            return;
+          }
+          ctx.drawImage(video, 0, 0, cw, ch);
+          const dataUrl = canvas.toDataURL('image/jpeg', quality);
+          clearTimeout(guard);
+          cleanup(dataUrl);
+        } catch {
+          clearTimeout(guard);
+          cleanup(null);
+        }
+      }).catch(() => {
+        clearTimeout(guard);
+        cleanup(null);
+      });
+    };
+
+    video.onerror = () => {
+      clearTimeout(guard);
+      cleanup(null);
+    };
+  });
+}
+
+/**
+ * Player -> Host single WebRTC broadcaster (low upload load: player uploads 1 stream to Host).
+ * Host relays compressed snapshots to all spectators so 10–20+ viewers never lag player laptops!
  */
 export class PlayerProctorBroadcaster {
   private pcs = new Map<string, RTCPeerConnection>();
@@ -104,7 +207,6 @@ export class PlayerProctorBroadcaster {
   setStreams(screen: MediaStream | null, camera: MediaStream | null) {
     this.screenStream = screen;
     this.cameraStream = camera;
-    // Renegotiate with any host currently watching
     for (const hostPeerId of this.pcs.keys()) {
       this.startOfferToHost(hostPeerId);
     }
@@ -193,7 +295,7 @@ export interface RemotePlayerStreams {
 }
 
 /**
- * Manages inbound WebRTC feeds inside the Host Proctor panel.
+ * Inbound WebRTC feeds receiver inside the Host Proctor Console / Host Live Match relay.
  */
 export class HostProctorReceiver {
   private pcs = new Map<string, RTCPeerConnection>();

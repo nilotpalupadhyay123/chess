@@ -1,0 +1,66 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email != null;
+    }
+
+    function userEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isHost() {
+      return isSignedIn() && (
+        // Replace with your organizer email(s) OR maintain hostEmails in config/tournament:
+        // userEmail() in ['your-host-email@gmail.com']
+        exists(/databases/$(database)/documents/config/tournament) &&
+        userEmail() in get(/databases/$(database)/documents/config/tournament).data.hostEmails
+      );
+    }
+
+    // Dynamic tournament configuration (branding, dates, Google Form URL, Apps Script URL, hostEmails)
+    match /config/tournament {
+      allow read: if true;
+      allow create, update, delete: if isHost();
+    }
+
+    // Registered tournament roster mirrored from Google Sheets
+    match /roster/{emailKey} {
+      allow read: if true;
+      allow create, update, delete: if isHost();
+    }
+
+    // Fair Play ban & warning records (tied to normalized Email ID)
+    // Users can only read their own record; Host can read & manage all.
+    match /bans/{emailKey} {
+      allow read: if isHost() || (
+        isSignedIn() && (
+          resource.data.email == userEmail() ||
+          resource.data.uid == request.auth.uid
+        )
+      );
+      allow create, update, delete: if isHost();
+    }
+
+    // Secondary ban index keyed by Firebase Auth UID
+    match /bannedUids/{uid} {
+      allow read: if isHost() || (isSignedIn() && request.auth.uid == uid);
+      allow create, update, delete: if isHost();
+    }
+
+    // User profile docs
+    match /users/{uid} {
+      allow read: if isHost() || (isSignedIn() && request.auth.uid == uid);
+      allow create, update: if isSignedIn() && request.auth.uid == uid;
+      allow delete: if isHost();
+    }
+
+    // Verified Brilliant Move awards & ₹25 nominations
+    match /brilliancies/{awardId} {
+      allow read: if true;
+      allow create, update, delete: if isHost();
+    }
+  }
+}

@@ -27,10 +27,10 @@ jobs:
       - run: npm run copy-stockfish
       - run: npm run build
         env:
-          # Optional: add your Firebase config JSON as a GitHub repo secret named VITE_FIREBASE_CONFIG
           VITE_FIREBASE_CONFIG: ${{ secrets.VITE_FIREBASE_CONFIG }}
-          # Optional: if hosting server/index.js on Render/Fly, set VITE_WS_URL
-          VITE_WS_URL: ${{ secrets.VITE_WS_URL }}
+          VITE_HOST_EMAILS: ${{ secrets.VITE_HOST_EMAILS }}
+          VITE_APPS_SCRIPT_URL: ${{ secrets.VITE_APPS_SCRIPT_URL }}
+          VITE_GOOGLE_FORM_URL: ${{ secrets.VITE_GOOGLE_FORM_URL }}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: ./dist

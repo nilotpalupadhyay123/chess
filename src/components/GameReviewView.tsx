@@ -30,7 +30,8 @@ import {
 } from '../analysis/stockfishReview';
 import { START_FEN } from '../chess/bracket';
 import { playCaptureSound, playCheckSound, playMoveSound } from '../chess/sound';
-import { getQuickSamplePgn } from '../net/demoSeed';
+import { getClassicSamplePgn } from '../net/demoSeed';
+import { TournamentAction } from '../chess/actions';
 import {
   BoardThemeId,
   Color,
@@ -50,6 +51,8 @@ interface GameReviewViewProps {
   initialWhiteName?: string;
   initialBlackName?: string;
   themeId: BoardThemeId;
+  isHost?: boolean;
+  dispatch?: (action: TournamentAction) => Promise<{ ok: boolean; error?: string }>;
   onClose?: () => void;
 }
 
@@ -90,6 +93,8 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
   initialWhiteName,
   initialBlackName,
   themeId,
+  isHost = false,
+  dispatch,
 }) => {
   const availableMatches = useMemo(() => {
     if (!tournament) return [];
@@ -103,7 +108,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
       ? initialMatchId
       : availableMatches[0]?.id || 'custom'
   );
-  const [customPgn, setCustomPgn] = useState(initialPgn || getQuickSamplePgn());
+  const [customPgn, setCustomPgn] = useState(initialPgn || getClassicSamplePgn());
   const [showPasteModal, setShowPasteModal] = useState(false);
   const [depth, setDepth] = useState<number>(10);
   const [engineVariant, setEngineVariant] = useState<StockfishVariant>('lite');
@@ -750,7 +755,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                   const blob = new Blob([exportPgn()], { type: 'text/plain;charset=utf-8' });
                   const a = document.createElement('a');
                   a.href = URL.createObjectURL(blob);
-                  a.download = 'winter-arena-game.pgn';
+                  a.download = 'nyca27-game-review.pgn';
                   a.click();
                 }}
                 className="cursor-pointer rounded-lg p-1.5 text-[#b9b5ad] hover:bg-white/10 hover:text-white"
@@ -1041,6 +1046,41 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                               {san}
                             </button>
                           ))}
+                        </div>
+                      )}
+
+                      {isHost && activeMatch && dispatch && (
+                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2.5">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const moverId =
+                                currentMove.color === 'w' ? activeMatch.whiteId : activeMatch.blackId;
+                              if (!moverId) return;
+                              await dispatch({
+                                type: 'AWARD_BRILLIANT_MOVE',
+                                matchId: activeMatch.id,
+                                playerId: moverId,
+                                ply: currentMove.ply,
+                                san: currentMove.san,
+                                note: `${CLASSIFICATION_META[currentMove.classification].label}: ${currentMove.san}`,
+                                nominateForCash: true,
+                              });
+                            }}
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-teal-400/40 bg-teal-500/20 px-2.5 py-1.5 text-[11px] font-bold text-teal-200 hover:bg-teal-500/35"
+                          >
+                            <Sparkles className="h-3.5 w-3.5" />
+                            Award +1.0 Brilliant &amp; Nominate (₹{tournament?.brilliancyPrizeAmount || 25})
+                          </button>
+                          {activeMatch.brilliantAward && (
+                            <button
+                              type="button"
+                              onClick={() => dispatch({ type: 'REMOVE_BRILLIANT_AWARD', matchId: activeMatch.id })}
+                              className="cursor-pointer text-[10px] font-semibold text-red-300 hover:underline"
+                            >
+                              Clear Award ({activeMatch.brilliantAward.san})
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>

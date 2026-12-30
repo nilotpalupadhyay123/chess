@@ -1,58 +1,41 @@
-# ♟️ WinterArena — Knockout Chess Tournament & Live Proctor
+# New Year Chess Arena 2027
 
-A Chess.com-inspired knockout chess tournament web app built for friend groups (winter break tournaments, snack prizes like chips & chewing gum!), featuring:
+Production chess tournament web app for **New Year Chess Arena 2027 (Jan 1–5, 2027)** built with React 19, TypeScript, Tailwind CSS, Firebase (Auth + Cloud Firestore + Realtime Database), WebRTC proctoring, and local Stockfish WASM (`public/stockfish/`).
 
-- **Chess.com-style Live Board**: Pointer drag-and-drop & click-to-move, **premove queue**, right-click arrows & square highlights, promotion picker, clocks with tenths warning below 20s, procedural Web Audio sounds, captured pieces & material diff, and 4 board themes.
-- **Knockout Tournament Engine & Host Panel**: Seeded brackets for any player count (with automatic BYEs), optional 3rd-place playoff, shuffle draw & manual Round 1 swapper, per-match time control overrides (Bullet/Blitz/Rapid/Custom), Armageddon tiebreaker (5|4, Black draw odds), snack prize pool tracker with **Paid ✓** checkboxes, and personal invite links.
-- **Live Screen + Webcam Proctoring (WebRTC P2P)**: Automatically asks permission for **Entire Screen** (`displaySurface: 'monitor'` check) and **Webcam** before matches begin. Streams live video directly peer-to-peer to the Host Panel (zero video bandwidth on the server!). Also tracks tab switches, window blur, fullscreen exits, and suspiciously steady move timing.
-- **Client-Side Stockfish 19 Game Review**: Uses `stockfish-19-lite-single.wasm` (**1.76 MB!**) inside a Web Worker directly in the reviewer's browser — **works on GitHub Pages with no COOP/COEP headers** and puts **zero CPU load** on the backend! Supports **depths up to 20**, Accuracy %, Estimated Elo, Evaluation Bar, Advantage Chart, custom SVG Move Classification icons including Chess.com's **Tricky (`!?`, purple)** badge (`!!`, `!`, `★`, `✓`, `Book`, `!?`, `?!`, `?`, `??`), Best-Move Arrows, and PGN import/export.
-- **Play vs Bots (Local Stockfish 19)**: 6 fun bot personalities from ~550 to 3200 Elo (Chai, Rookie Rahul, Tactics Tara, Blitz Kabir, GM Yeti, Stockfish 19 Max) with instant Takeback, Hints, and 1-click Game Review.
-- **Takeback Requests**: Players can ask their opponent to take back their last move (Accept/Decline banner, restores exact FEN & clocks!). Host can enable or disable takebacks per tournament.
-- **Spectator Mode**: Watch live games, toggle an optional spectator-only Stockfish eval bar, send chat messages, and float live emoji reactions (`🔥`, `😱`, `👏`, `🧠`, `💀`, `🍿`).
+## Key Features
 
----
+- **Zero Placeholder Data**: All tournament metadata is driven from `src/config/tournamentConfig.ts` and Firestore `config/tournament`. Clean empty states until players register/sync.
+- **Role-Based Email Login (Firebase Auth)**: Supports Email + Password and Google Sign-In. Roles (`HOST`, `PLAYER`, `SPECTATOR`) are resolved strictly from authenticated email addresses. Host Panel is completely hidden from non-hosts.
+- **Fair Play Enforcement & Ban System**: Host controls to **Warn**, **Suspend**, or **Permanently Ban (Cheating)** tied to both Firebase UID and Email ID in Firestore (`bans` & `bannedUids`). Mid-match bans forfeit active and remaining matches, strip all payouts/refunds/brilliancies, and lock the user out. Built-in Stockfish **Bots**, **Game Review**, and live **Eval toggle** are automatically locked during active matches.
+- **Hybrid Entry (Free + Paid ₹50) & Google Sheet Live Sync**: Pulls registered players from a deployed Google Apps Script Web App (`google-apps-script/Code.gs`) — zero API keys on the frontend. Community-funded roll-down ₹ Prize Pool calculator (`Paid × ₹50`), 1-click `PAID`/`FREE` host toggle, `[All Players]` vs `[Cash Standings]` filter, and ₹25 Best Brilliant Move prize unlocked at 7+ Paid players (open to ALL players).
+- **Two-Stage Tournament Format**: Berger Round-Robin scheduler (1× or 2× with balanced White/Black colors) feeding Top 4 Playoffs (`#1 vs #4`, `#2 vs #3`, 3rd Place Match, Grand Final).
+- **Elo-Weighted Scoring (100-Elo Dead-Zone)**: Exact Win/Draw/Loss stakes shown before and during every match (`Tier 0/1/2/3`), plus Host `+1.0` Brilliant Move bonus right inside Game Review.
+- **Asymmetric Time Odds**: Independent White/Black starting clocks & increments auto-suggested from Elo difference (editable per match).
+- **Strict Entire-Screen Proctoring & Spectator Broadcast**: Blocks single-tab/window shares (`displaySurface !== 'monitor'`), caps webcam (`320×240 @ 10fps`) and screen (`854×480 @ 6–8fps`), runs WebRTC P2P to Host, and broadcasts compressed Host-Relay/Player-Fallback snapshots to ALL spectators with click-to-expand.
+- **Local Stockfish WASM Engine**: High-contrast locally bundled `cburnett` SVG pieces, Practice Bots, and Game Review (Depth up to 20, Tricky `!?` badge, Variation Sandbox, PGN export).
 
-## 1. Run Locally Right Now (Zero Setup)
+## Local Development
 
 ```bash
 npm install
 npm run copy-stockfish
-npm run build
-npm start
+npm run dev
 ```
 
-Open `http://localhost:3001` (or share your PC's Wi-Fi IP like `http://192.168.x.x:3001` on LAN).  
-For dev mode with hot reload:
-- Terminal 1: `npm run dev:server`
-- Terminal 2: `npm run dev` (opens `http://localhost:5173`)
+## Production Build
 
----
+```bash
+npm run build
+```
 
-## 2. Host 100% Free, 24/7 (Laptop OFF!)
+Deploy automatically to GitHub Pages via `.github/workflows/deploy.yml` with repository secrets:
+- `VITE_FIREBASE_CONFIG`
+- `VITE_HOST_EMAILS`
+- `VITE_APPS_SCRIPT_URL`
+- `VITE_GOOGLE_FORM_URL`
 
-### Recommended: GitHub Pages + Firebase Realtime Database (Never Sleeps, No Credit Card)
+## Go-Live Configuration Files
 
-1. **Create a free Firebase project** at [console.firebase.google.com](https://console.firebase.google.com/) (Spark Free Plan — 100 simultaneous connections, 1 GB storage, 10 GB/month download).
-2. Enable **Build → Realtime Database → Create Database**.
-3. Copy the rules from `database.rules.json` into the **Rules** tab and click **Publish**.
-4. In **Project Settings → General → Your Apps → Web (`</>`)**, copy your `firebaseConfig` JSON.
-5. Push this folder to a GitHub repository.
-6. In GitHub repo **Settings → Secrets and variables → Actions**, add a repository secret named `VITE_FIREBASE_CONFIG` with your JSON config (as valid JSON with double-quoted keys).
-7. In **Settings → Pages → Source**, select **GitHub Actions**.
-8. Wait ~60 seconds — your tournament site is live **24/7 for free**! (You can also paste the Firebase config directly inside the app via the **Cloud Setup** button without setting secrets.)
-
-### Alternative: Server-Authoritative Node + WebSocket Backend (Render Free Tier)
-
-If you want strict server-side clock & move validation (so nobody can tamper in DevTools):
-1. Push this repo to GitHub.
-2. Create a new **Blueprint** or **Web Service** on [render.com](https://render.com) pointing to this repo (`render.yaml` is already included!).
-3. Note: Free Render instances sleep after 15 minutes idle and wake in ~30s when opened — once players are connected during your tournament, it stays awake continuously.
-
----
-
-## 3. Honest Anti-Cheat Notes
-
-Browser-based screen sharing (`getDisplayMedia`) + webcam + tab-blur logs + Stockfish review catch ~95% of casual cheating (second browser tabs, desktop engines, Alt-Tabbing). However, **no website alone can completely prevent someone from using a separate phone out of camera frame**. For snack-stakes tournaments, pair this with:
-- Webcam angled slightly wide so hands/desk are visible,
-- Strict `Entire Screen` requirement (flagged automatically if they share only a tab/window),
-- Running Stockfish Game Review on suspicious games after they end!
+- Firestore rules: [`firestore.rules`](./firestore.rules)
+- Realtime Database rules: [`database.rules.json`](./database.rules.json)
+- Google Sheets Apps Script endpoint: [`google-apps-script/Code.gs`](./google-apps-script/Code.gs)

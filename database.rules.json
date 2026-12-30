@@ -2,23 +2,37 @@
   "rules": {
     "tournaments": {
       ".read": true,
-      ".write": true
+      "$code": {
+        ".write": "auth != null"
+      }
     },
     "index": {
       ".read": true,
-      ".write": true
+      ".write": "auth != null"
     },
     "chat": {
       ".read": true,
-      ".write": true
+      "$code": {
+        ".write": "auth != null"
+      }
     },
     "reactions": {
       ".read": true,
-      ".write": true
+      "$code": {
+        ".write": "auth != null"
+      }
     },
     "signals": {
+      "$code": {
+        ".read": "auth != null",
+        ".write": "auth != null"
+      }
+    },
+    "proctorSnapshots": {
       ".read": true,
-      ".write": true
+      "$code": {
+        ".write": "auth != null"
+      }
     }
   }
 }

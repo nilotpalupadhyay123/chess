@@ -494,6 +494,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             const isLight = (fileCode + rankNum) % 2 === 1;
 
             const isLast = lastMove && (lastMove.from === sq || lastMove.to === sq);
+            const isLastDest = lastMove && lastMove.to === sq;
             const isSelected = selected === sq;
             const isDrawOrigin = drawMode && drawTapOriginRef.current === sq;
             const isPremove = premoveSquares.has(sq);
@@ -521,7 +522,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                 data-square={sq}
                 className={`relative flex items-center justify-center ${
                   isChecked ? 'chess-square-check' : ''
-                }`}
+                } ${isLastDest && piece ? 'animate-capture-flash' : ''}`}
                 style={{ backgroundColor: bg }}
                 onPointerDown={(e) => handlePointerDown(e, sq)}
               >
@@ -565,7 +566,11 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
 
                 {/* Piece */}
                 {piece && !isDraggedOrigin && (
-                  <div className="pointer-events-none h-[84%] w-[84%] transition-transform duration-75">
+                  <div
+                    className={`pointer-events-none h-[84%] w-[84%] transition-transform duration-75 ${
+                      isLastDest ? 'animate-piece-settle' : ''
+                    }`}
+                  >
                     <ChessPiece piece={piece} className="h-full w-full" />
                   </div>
                 )}

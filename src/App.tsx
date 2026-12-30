@@ -1,70 +1,88 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bot,
   Cloud,
   Crown,
-  LogOut,
+  Home,
+  Lock,
+  LogIn,
   Shield,
-  UserCheck,
+  Sparkles,
+  Swords,
+  Trophy,
+  UserCircle,
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { TournamentAction } from './chess/actions';
-import { sha256Hex, uid } from './chess/bracket';
-import { BotsArena } from './components/BotsArena';
-import { BracketView } from './components/BracketView';
+import { ActionActor, TournamentAction } from './chess/actions';
+import { createEmptyTournament, uid } from './chess/bracket';
+import { getPlayerActiveMatch } from './chess/scoring';
 import {
-  NavBotIcon,
-  NavHostIcon,
-  NavPlayIcon,
-  NavReviewIcon,
-  NavTrophyIcon,
-} from './components/ClassificationIcon';
+  getEffectiveTournamentConfig,
+  isHostEmail,
+  normalizeEmail,
+  saveRuntimeConfigOverrides,
+} from './config/tournamentConfig';
+import { initializeTransport, TournamentTransport } from './net/transport';
+import { signOutUser, subscribeAuthState } from './services/authService';
+import {
+  deleteBrilliancyFromFirestore,
+  findUserBanRecord,
+  persistBanToFirestore,
+  persistBrilliancyToFirestore,
+  removeBanFromFirestore,
+  saveFirestoreConfig,
+  subscribeFirestoreBans,
+  subscribeFirestoreConfig,
+  syncRosterToFirestore,
+} from './services/firestoreService';
+import {
+  AuthenticatedUser,
+  BanRecord,
+  BoardThemeId,
+  ChatMessage,
+  ProctorSnapshotFrame,
+  ReactionBurst,
+  ResolvedIdentity,
+  Tournament,
+  TournamentRuntimeConfig,
+  WebRTCSignal,
+} from './types/tournament';
+import { AuthModal } from './components/AuthModal';
+import { BannedScreen } from './components/BannedScreen';
+import { BotsArena } from './components/BotsArena';
 import { CloudSetupModal } from './components/CloudSetupModal';
 import { GameReviewView } from './components/GameReviewView';
 import { HostPanel } from './components/HostPanel';
-import { LandingView } from './components/LandingView';
+import { HubView } from './components/HubView';
 import { MatchArena } from './components/MatchArena';
-import { initializeTransport, TournamentTransport } from './net/transport';
-import {
-  BoardThemeId,
-  ChatMessage,
-  ReactionBurst,
-  Tournament,
-  UserRole,
-  UserSession,
-  WebRTCSignal,
-} from './types/tournament';
+import { ProfileView } from './components/ProfileView';
+import { StandingsView } from './components/StandingsView';
 
-const LS_SESSION = 'wca_session_v1';
-const LS_THEME = 'wca_board_theme_v1';
+const LS_THEME = 'nyca27_board_theme_v1';
 
-type AppTab = 'bracket' | 'match' | 'bots' | 'host' | 'review';
+type AppTab = 'hub' | 'standings' | 'match' | 'bots' | 'review' | 'host' | 'profile';
 
 export function App() {
   const [transport, setTransport] = useState<TournamentTransport | null>(null);
   const [connected, setConnected] = useState(true);
-  const [recentList, setRecentList] = useState<Array<{ code: string; name: string; players: number; started: boolean }>>([]);
-
-  const [session, setSession] = useState<UserSession | null>(() => {
-    try {
-      const saved = localStorage.getItem(LS_SESSION);
-      return saved ? (JSON.parse(saved) as UserSession) : null;
-    } catch {
-      return null;
-    }
-  });
+  const [authUser, setAuthUser] = useState<AuthenticatedUser | null>(null);
+  const [remoteConfig, setRemoteConfig] = useState<Partial<TournamentRuntimeConfig> | null>(null);
+  const [firestoreBans, setFirestoreBans] = useState<Record<string, BanRecord>>({});
 
   const [tournament, setTournament] = useState<Tournament | null>(null);
-  const [tab, setTab] = useState<AppTab>('bracket');
+  const [tab, setTab] = useState<AppTab>('hub');
   const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
   const [reviewMatchId, setReviewMatchId] = useState<string | null>(null);
   const [reviewPgn, setReviewPgn] = useState<{ pgn: string; white: string; black: string } | null>(null);
-  const [standaloneMode, setStandaloneMode] = useState<'none' | 'review' | 'bots'>('none');
+  const [showAuthModal, setShowAuthModal] = useState(false);
   const [showCloudModal, setShowCloudModal] = useState(false);
 
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [reactions, setReactions] = useState<ReactionBurst[]>([]);
   const [incomingSignals, setIncomingSignals] = useState<WebRTCSignal[]>([]);
+  const [snapshots, setSnapshots] = useState<Record<string, ProctorSnapshotFrame>>({});
+
   const [themeId, setThemeId] = useState<BoardThemeId>(() => {
     try {
       return (localStorage.getItem(LS_THEME) as BoardThemeId) || 'green';
@@ -73,94 +91,66 @@ export function App() {
     }
   });
 
-  const [showPlayerPicker, setShowPlayerPicker] = useState(false);
-  const [hostPassPrompt, setHostPassPrompt] = useState('');
-  const [hostPassError, setHostPassError] = useState('');
   const hostClientIdRef = useRef(uid('h'));
+  const initAttemptedRef = useRef(false);
 
-  const saveSession = (next: UserSession | null) => {
-    setSession(next);
-    try {
-      if (next) localStorage.setItem(LS_SESSION, JSON.stringify(next));
-      else localStorage.removeItem(LS_SESSION);
-    } catch {
-      // ignore
-    }
-  };
+  const effectiveConfig = useMemo(
+    () => getEffectiveTournamentConfig(remoteConfig),
+    [remoteConfig]
+  );
 
-  const handleThemeChange = (id: BoardThemeId) => {
-    setThemeId(id);
-    try {
-      localStorage.setItem(LS_THEME, id);
-    } catch {
-      // ignore
-    }
-  };
-
+  // Boot transport, Auth listener, and Firestore listeners
   useEffect(() => {
     let active = true;
     initializeTransport().then((tr) => {
-      if (!active) return;
-      setTransport(tr);
-      tr.listTournamentCodes().then((list) => {
-        if (active) setRecentList(list);
-      });
+      if (active) setTransport(tr);
+    });
+    const unsubAuth = subscribeAuthState((u) => {
+      if (active) setAuthUser(u);
+    });
+    const unsubCfg = subscribeFirestoreConfig((cfg) => {
+      if (active) setRemoteConfig(cfg);
+    });
+    const unsubBans = subscribeFirestoreBans((bans) => {
+      if (active) setFirestoreBans(bans);
     });
     return () => {
       active = false;
+      unsubAuth();
+      unsubCfg();
+      unsubBans();
     };
   }, []);
 
-  useEffect(() => {
-    if (!transport) return;
-    const params = new URLSearchParams(window.location.search);
-    const code = params.get('code')?.toUpperCase();
-    const role = params.get('role') as UserRole | null;
-    const playerParam = params.get('player') || undefined;
-    if (code && role) {
-      saveSession({
-        tournamentCode: code,
-        role,
-        playerId: playerParam,
-        displayName: role === 'host' ? 'Host' : role === 'spectator' ? 'Spectator' : 'Player',
-        hostToken: session?.tournamentCode === code ? session.hostToken : undefined,
-      });
-      if (role === 'player' && !playerParam) setShowPlayerPicker(true);
-      if (role === 'host') setTab('host');
-      window.history.replaceState({}, '', window.location.pathname);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transport]);
-
+  // Local chat/reaction echoes
   useEffect(() => {
     const onEcho = (ev: Event) => {
-      const detail = (ev as CustomEvent).detail;
-      if (!detail || !session || detail.code !== session.tournamentCode) return;
-      if (detail.kind === 'chat') {
-        setChatMessages((prev) => (prev.some((m) => m.id === detail.payload.id) ? prev : [...prev.slice(-80), detail.payload]));
-      } else if (detail.kind === 'reaction') {
-        setReactions((prev) => [...prev.slice(-20), detail.payload]);
+      const d = (ev as CustomEvent).detail;
+      if (!d || d.code !== effectiveConfig.code) return;
+      if (d.kind === 'chat') {
+        setChatMessages((prev) => (prev.some((m) => m.id === d.payload.id) ? prev : [...prev.slice(-80), d.payload]));
+      } else if (d.kind === 'reaction') {
+        setReactions((prev) => [...prev.slice(-20), d.payload]);
       }
     };
-    window.addEventListener('wca-local-echo', onEcho);
-    return () => window.removeEventListener('wca-local-echo', onEcho);
-  }, [session]);
+    window.addEventListener('nyca-local-echo', onEcho);
+    return () => window.removeEventListener('nyca-local-echo', onEcho);
+  }, [effectiveConfig.code]);
 
+  // Subscribe to primary tournament document (NYCA27)
   useEffect(() => {
-    if (!transport || !session?.tournamentCode) {
-      setTournament(null);
-      return;
-    }
-    setChatMessages([]);
-    setReactions([]);
-    setIncomingSignals([]);
-
-    const unsub = transport.subscribeTournament(session.tournamentCode, {
+    if (!transport) return;
+    const code = effectiveConfig.code;
+    const unsub = transport.subscribeTournament(code, {
       onTournament: (t) => {
-        setTournament(t);
-        if (t && session.role === 'player' && !session.playerId) {
-          setShowPlayerPicker(true);
+        if (!t && !initAttemptedRef.current && transport.mode === 'local') {
+          initAttemptedRef.current = true;
+          const fresh = createEmptyTournament(effectiveConfig);
+          transport.createTournament(fresh).catch(() => {});
+          setTournament(fresh);
+          return;
         }
+        setTournament(t);
       },
       onChat: (msg) => {
         setChatMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-80), msg]));
@@ -173,90 +163,239 @@ export function App() {
       },
       onConnectedChange: setConnected,
     });
-
     return () => unsub();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transport, session?.tournamentCode]);
+  }, [transport, effectiveConfig.code]);
+
+  // Resolve verified Role & Ban status strictly from authenticated email + UID
+  const identity: ResolvedIdentity = useMemo(() => {
+    if (!authUser) {
+      return { user: null, role: 'spectator', player: null, banRecord: null, isBanned: false, isSuspended: false };
+    }
+    const email = normalizeEmail(authUser.email);
+    const banRecord = findUserBanRecord(email, authUser.uid, firestoreBans, tournament);
+    const isBanned = banRecord?.status === 'banned';
+    const isSuspended = !isBanned && banRecord?.status === 'suspended';
+
+    const mergedCfg = getEffectiveTournamentConfig({
+      ...remoteConfig,
+      hostEmails: [
+        ...(effectiveConfig.hostEmails || []),
+        ...(tournament?.hostEmails || []),
+      ],
+    });
+
+    if (isHostEmail(email, mergedCfg)) {
+      return { user: authUser, role: 'host', player: null, banRecord: null, isBanned: false, isSuspended: false };
+    }
+
+    const linkedPlayer =
+      tournament?.players.find((p) => normalizeEmail(p.email) === email) || null;
+
+    if (linkedPlayer) {
+      return {
+        user: authUser,
+        role: 'player',
+        player: linkedPlayer,
+        banRecord,
+        isBanned: isBanned || linkedPlayer.disciplineStatus === 'banned',
+        isSuspended: isSuspended || linkedPlayer.disciplineStatus === 'suspended',
+      };
+    }
+
+    return {
+      user: authUser,
+      role: 'spectator',
+      player: null,
+      banRecord,
+      isBanned,
+      isSuspended,
+    };
+  }, [authUser, firestoreBans, tournament, remoteConfig, effectiveConfig.hostEmails]);
+
+  // Bootstrap empty tournament document in Firebase when Host signs in for the very first time
+  useEffect(() => {
+    if (!transport || transport.mode !== 'firebase' || tournament || !authUser) return;
+    if (!isHostEmail(authUser.email, effectiveConfig)) return;
+    if (initAttemptedRef.current) return;
+    initAttemptedRef.current = true;
+    const fresh = createEmptyTournament(effectiveConfig);
+    transport.createTournament(fresh).catch(() => {});
+  }, [transport, tournament, authUser, effectiveConfig]);
+
+  // Automatically bind player's Firebase UID to their roster record on login
+  const linkedRef = useRef<string>('');
+  useEffect(() => {
+    if (!transport || !tournament || !authUser || !identity.player) return;
+    if (identity.isBanned) return;
+    const linkKey = `${identity.player.id}:${authUser.uid}`;
+    if (identity.player.uid === authUser.uid || linkedRef.current === linkKey) return;
+    linkedRef.current = linkKey;
+    transport.dispatchAction(
+      tournament.code,
+      { type: 'LINK_PLAYER_UID', playerId: identity.player.id, uid: authUser.uid, email: authUser.email },
+      { role: identity.role, email: authUser.email, uid: authUser.uid, playerId: identity.player.id }
+    ).catch(() => {});
+  }, [transport, tournament, authUser, identity]);
+
+  // Strict Engine Lockdown check: true when active player has a match in progress!
+  const activePlayerMatch = useMemo(
+    () =>
+      identity.role === 'player' && identity.player
+        ? getPlayerActiveMatch(tournament, identity.player.id)
+        : null,
+    [identity.role, identity.player, tournament]
+  );
+  const engineLocked = Boolean(activePlayerMatch);
+
+  // Resolve active match displayed inside Live Match tab
+  const resolvedMatch = useMemo(() => {
+    if (!tournament) return undefined;
+    if (activeMatchId && tournament.matches[activeMatchId]) return tournament.matches[activeMatchId];
+    if (activePlayerMatch) return activePlayerMatch;
+    const all = Object.values(tournament.matches || {});
+    return all.find((m) => m.status === 'live') || all.find((m) => m.status === 'waiting') || all[0];
+  }, [tournament, activeMatchId, activePlayerMatch]);
+
+  // Subscribe to bandwidth-safe proctor snapshots for the currently viewed match
+  useEffect(() => {
+    if (!transport || !tournament || !resolvedMatch || tab !== 'match') return;
+    const unsub = transport.subscribeProctorSnapshots(tournament.code, resolvedMatch.id, (frames) => {
+      setSnapshots(frames);
+    });
+    return () => unsub();
+  }, [transport, tournament, resolvedMatch?.id, tab]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleThemeChange = (id: BoardThemeId) => {
+    setThemeId(id);
+    try {
+      localStorage.setItem(LS_THEME, id);
+    } catch {
+      // ignore
+    }
+  };
 
   const dispatch = useCallback(
     async (action: TournamentAction) => {
-      if (!transport || !session?.tournamentCode) return { ok: false, error: 'Not connected' };
-      return transport.dispatchAction(session.tournamentCode, action, session.hostToken);
+      if (!transport) return { ok: false, error: 'Not connected.' };
+      const code = tournament?.code || effectiveConfig.code;
+      const actor: ActionActor = {
+        role: identity.role,
+        email: identity.user?.email,
+        uid: identity.user?.uid,
+        playerId: identity.player?.id,
+      };
+      const res = await transport.dispatchAction(code, action, actor);
+
+      // Mirror discipline/ban, roster, & brilliancy records to Firestore atomically!
+      if (res.ok && tournament) {
+        if (action.type === 'BAN_PLAYER' || action.type === 'SUSPEND_PLAYER' || action.type === 'ISSUE_WARNING') {
+          const p = tournament.players.find((x) => x.id === action.playerId);
+          if (p) {
+            const status =
+              action.type === 'BAN_PLAYER'
+                ? 'banned'
+                : action.type === 'SUSPEND_PLAYER'
+                ? 'suspended'
+                : 'warned';
+            persistBanToFirestore({
+              id: p.email.replace(/[^a-z0-9]/g, '_'),
+              email: p.email,
+              uid: p.uid || null,
+              playerId: p.id,
+              playerName: p.name,
+              status,
+              reason: action.type === 'ISSUE_WARNING' ? action.message : action.reason,
+              warningsCount: (p.warningsCount || 0) + (action.type === 'ISSUE_WARNING' ? 1 : 0),
+              issuedBy: identity.user?.email || 'host',
+              issuedAt: Date.now(),
+              updatedAt: Date.now(),
+            }).catch(() => {});
+          }
+        } else if (action.type === 'REINSTATE_PLAYER') {
+          const p = tournament.players.find((x) => x.id === action.playerId);
+          if (p) removeBanFromFirestore(p.email, p.uid).catch(() => {});
+        } else if (action.type === 'SYNC_SHEET_PLAYERS') {
+          syncRosterToFirestore(
+            action.rows.map((r, i) => ({
+              id: `p_${r.email.replace(/[^a-z0-9]/g, '_')}`,
+              name: r.name,
+              email: r.email,
+              className: r.className,
+              elo: r.elo,
+              entryTier: r.entryTier,
+              paymentRef: r.paymentRef,
+              seed: i + 1,
+              avatarColor: '#2563eb',
+              initials: r.name.slice(0, 2).toUpperCase(),
+            }))
+          ).catch(() => {});
+        } else if (action.type === 'AWARD_BRILLIANT_MOVE') {
+          const p = tournament.players.find((x) => x.id === action.playerId);
+          if (p) {
+            persistBrilliancyToFirestore({
+              id: `bril_${action.matchId}`,
+              matchId: action.matchId,
+              playerId: p.id,
+              playerName: p.name,
+              color: tournament.matches[action.matchId]?.whiteId === p.id ? 'w' : 'b',
+              ply: action.ply,
+              san: action.san,
+              note: action.note,
+              nominatedForCash: action.nominateForCash,
+              awardedBy: identity.user?.email || 'host',
+              awardedAt: Date.now(),
+            }).catch(() => {});
+          }
+        } else if (action.type === 'REMOVE_BRILLIANT_AWARD') {
+          deleteBrilliancyFromFirestore(`bril_${action.matchId}`).catch(() => {});
+        }
+      }
+      return res;
     },
-    [transport, session]
+    [transport, tournament, effectiveConfig.code, identity]
   );
 
-  const handleCreateTournament = async (t: Tournament, hostPassHash: string) => {
-    if (!transport) return;
-    await transport.createTournament(t);
-    saveSession({
-      tournamentCode: t.code,
-      role: 'host',
-      displayName: t.hostName,
-      hostToken: hostPassHash,
-    });
-    setTournament(t);
-    setStandaloneMode('none');
-    setTab('host');
-  };
-
-  const handleJoinTournament = async (
-    code: string,
-    role: UserRole,
-    displayName: string,
-    passcode?: string
-  ): Promise<string | null> => {
-    if (!transport) return 'Initializing connection...';
-    let hostToken: string | undefined;
-    if (role === 'host') {
-      if (!passcode) return 'Please enter the Host Passcode.';
-      hostToken = await sha256Hex(passcode);
-    }
-    saveSession({
-      tournamentCode: code,
-      role,
-      displayName,
-      hostToken,
-    });
-    setStandaloneMode('none');
-    setTab(role === 'host' ? 'host' : 'bracket');
-    if (role === 'player') setShowPlayerPicker(true);
-    return null;
+  const handleSaveGlobalConfig = async (patch: Partial<TournamentRuntimeConfig>) => {
+    saveRuntimeConfigOverrides(patch);
+    setRemoteConfig((prev) => ({ ...(prev || {}), ...patch }));
+    await saveFirestoreConfig(patch).catch(() => {});
   };
 
   const handleSendChat = (matchId: string, text: string) => {
-    if (!transport || !session) return;
-    const playerName =
-      session.playerId && tournament
-        ? tournament.players.find((p) => p.id === session.playerId)?.name || session.displayName
-        : session.displayName;
-    transport.sendChat(session.tournamentCode, {
+    if (!transport || !tournament) return;
+    transport.sendChat(tournament.code, {
       matchId,
-      senderName: playerName,
-      senderRole: session.role,
+      senderName: identity.player?.name || identity.user?.displayName || 'Guest',
+      senderEmail: identity.user?.email,
+      senderRole: identity.role,
       text,
     });
   };
 
   const handleSendReaction = (matchId: string, emoji: string) => {
-    if (!transport || !session) return;
-    const playerName =
-      session.playerId && tournament
-        ? tournament.players.find((p) => p.id === session.playerId)?.name || session.displayName
-        : session.displayName;
-    transport.sendReaction(session.tournamentCode, {
+    if (!transport || !tournament) return;
+    transport.sendReaction(tournament.code, {
       matchId,
       emoji,
-      senderName: playerName,
+      senderName: identity.player?.name || identity.user?.displayName || 'Guest',
     });
   };
 
   const handleSendSignal = useCallback(
     (sig: Omit<WebRTCSignal, 'id' | 'timestamp'>) => {
-      if (!transport || !session) return;
-      transport.sendSignal(session.tournamentCode, sig);
+      if (!transport || !tournament) return;
+      transport.sendSignal(tournament.code, sig);
     },
-    [transport, session]
+    [transport, tournament]
+  );
+
+  const handlePublishSnapshot = useCallback(
+    (frame: Omit<ProctorSnapshotFrame, 'updatedAt'>) => {
+      if (!transport || !tournament) return;
+      transport.publishProctorSnapshot(tournament.code, frame);
+    },
+    [transport, tournament]
   );
 
   const openMatch = (matchId: string) => {
@@ -265,6 +404,10 @@ export function App() {
   };
 
   const openReview = (matchId: string) => {
+    if (engineLocked) {
+      setTab('review');
+      return;
+    }
     setReviewPgn(null);
     setReviewMatchId(matchId);
     setTab('review');
@@ -273,437 +416,393 @@ export function App() {
   const openBotReview = (pgn: string, white: string, black: string) => {
     setReviewPgn({ pgn, white, black });
     setReviewMatchId(null);
-    if (session) setTab('review');
-    else setStandaloneMode('review');
-  };
-
-  const leaveTournament = () => {
-    saveSession(null);
-    setTournament(null);
-    setActiveMatchId(null);
-    setStandaloneMode('none');
-    setReviewPgn(null);
-    setTab('bracket');
-    transport?.listTournamentCodes().then(setRecentList);
+    setTab('review');
   };
 
   if (!transport) {
     return (
-      <div className="flex h-screen items-center justify-center bg-[#302e2b] text-white">
-        <div className="flex items-center gap-3 text-sm font-semibold text-[#b9b5ad]">
-          <div className="h-5 w-5 animate-spin rounded-full border-2 border-[#81b64c] border-t-transparent" />
-          Starting Winter Arena...
+      <div className="flex h-screen items-center justify-center bg-[#0e1117] text-slate-300">
+        <div className="flex items-center gap-3 text-sm font-semibold">
+          <div className="h-5 w-5 animate-spin rounded-full border-2 border-emerald-400 border-t-transparent" />
+          Loading {effectiveConfig.name}...
         </div>
       </div>
     );
   }
 
-  // Standalone Game Review OR Bots (accessible right from Home!)
-  if (standaloneMode !== 'none' && !session) {
+  // IMMEDIATE FULL-SCREEN BAN LOCKOUT (blocks login, check-ins, matches, review, bots!)
+  if (identity.isBanned && identity.user) {
+    const fallbackBan: BanRecord = identity.banRecord || {
+      id: identity.user.email,
+      email: identity.user.email,
+      uid: identity.user.uid,
+      status: 'banned',
+      reason: identity.player?.disciplineReason || 'Fair Play Violation — Disqualified by Host.',
+      warningsCount: identity.player?.warningsCount || 0,
+      issuedBy: 'host',
+      issuedAt: identity.player?.disciplineAt || Date.now(),
+      updatedAt: Date.now(),
+    };
     return (
-      <div className="min-h-screen bg-[#302e2b] p-4 sm:p-6">
-        <div className="mx-auto max-w-6xl space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#81b64c] text-xl shadow-[0_2px_0_#457526]">
-                ♟
-              </div>
-              <div>
-                <div className="text-base font-extrabold text-white">
-                  WinterArena • {standaloneMode === 'bots' ? 'Play Bots' : 'Game Review (Stockfish 19)'}
-                </div>
-                <div className="text-[11px] text-[#8b877f]">
-                  {standaloneMode === 'bots'
-                    ? 'Local Stockfish 19 opponents — 0 server load'
-                    : 'Depth up to 20 • Tricky (!?) detection • Paste any PGN'}
-                </div>
-              </div>
-            </div>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => setStandaloneMode(standaloneMode === 'bots' ? 'review' : 'bots')}
-                className="btn-chess-secondary px-3.5 py-2 text-xs"
-              >
-                {standaloneMode === 'bots' ? 'Game Review' : 'Play Bots'}
-              </button>
-              <button
-                type="button"
-                onClick={() => { setStandaloneMode('none'); setReviewPgn(null); }}
-                className="btn-chess-primary px-4 py-2 text-xs"
-              >
-                Back Home
-              </button>
-            </div>
-          </div>
+      <BannedScreen
+        banRecord={fallbackBan}
+        email={identity.user.email}
+        tournamentName={effectiveConfig.name}
+        onSignOut={() => signOutUser()}
+      />
+    );
+  }
 
-          {standaloneMode === 'review' ? (
-            <GameReviewView
-              key={reviewPgn ? reviewPgn.pgn.slice(0, 40) : 'default-review'}
-              tournament={null}
-              initialPgn={reviewPgn?.pgn}
-              initialWhiteName={reviewPgn?.white}
-              initialBlackName={reviewPgn?.black}
-              themeId={themeId}
-            />
-          ) : (
-            <BotsArena
-              themeId={themeId}
-              onThemeChange={handleThemeChange}
-              onReviewPgn={openBotReview}
-            />
-          )}
-        </div>
+  // Build role-gated nav items (Host Panel COMPLETELY hidden from players & spectators!)
+  const navItems: Array<{ id: AppTab; label: string; icon: React.ComponentType<{ className?: string }>; locked?: boolean }> = [
+    { id: 'hub', label: 'Tournament Hub', icon: Home },
+    { id: 'standings', label: 'Standings', icon: Trophy },
+    { id: 'match', label: 'Live Match', icon: Swords },
+    { id: 'bots', label: 'Bots', icon: Bot, locked: engineLocked },
+    { id: 'review', label: 'Game Review', icon: Sparkles, locked: engineLocked },
+    ...(identity.role === 'host' ? [{ id: 'host' as const, label: 'Host Panel', icon: Shield }] : []),
+    { id: 'profile', label: identity.user ? 'Profile' : 'Sign In', icon: identity.user ? UserCircle : LogIn },
+  ];
+
+  const renderEngineLocked = (featureName: string) => (
+    <div className="surface-card mx-auto max-w-lg p-10 text-center">
+      <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-red-500/35 bg-red-500/15 text-red-400">
+        <Lock className="h-8 w-8" />
       </div>
-    );
-  }
-
-  // Chess.com-style Landing Home
-  if (!session) {
-    return (
-      <>
-        <LandingView
-          mode={transport.mode}
-          recentTournaments={recentList}
-          onCreateTournament={handleCreateTournament}
-          onJoinTournament={handleJoinTournament}
-          onOpenQuickReview={() => { setReviewPgn(null); setStandaloneMode('review'); }}
-          onOpenBots={() => setStandaloneMode('bots')}
-          onOpenCloudSetup={() => setShowCloudModal(true)}
-        />
-        {showCloudModal && (
-          <CloudSetupModal activeMode={transport.mode} onClose={() => setShowCloudModal(false)} />
-        )}
-      </>
-    );
-  }
-
-  const hostVerified = Boolean(
-    session.role === 'host' && tournament && session.hostToken === tournament.hostPassHash
+      <h2 className="text-xl font-black text-white">{featureName} Locked During Active Match</h2>
+      <p className="mt-2 text-xs leading-relaxed text-slate-300">
+        To enforce Fair Play rules, all built-in Stockfish engine features (Bots &amp; Game Review) are automatically
+        blocked while your tournament match (<strong className="text-white">{activePlayerMatch?.roundName}</strong>) is
+        in progress.
+      </p>
+      <button
+        type="button"
+        onClick={() => activePlayerMatch && openMatch(activePlayerMatch.id)}
+        className="btn-chess-primary mt-5 inline-flex items-center gap-2 px-5 py-2.5 text-sm"
+      >
+        <Swords className="h-4 w-4" />
+        Return to Live Match
+      </button>
+    </div>
   );
 
-  const resolvedMatch =
-    activeMatchId && tournament?.matches[activeMatchId]
-      ? tournament.matches[activeMatchId]
-      : tournament && session.playerId
-      ? Object.values(tournament.matches).find(
-          (m) =>
-            (m.whiteId === session.playerId || m.blackId === session.playerId) &&
-            m.status !== 'finished'
-        ) || Object.values(tournament.matches)[0]
-      : tournament
-      ? Object.values(tournament.matches).find((m) => m.status === 'live') ||
-        Object.values(tournament.matches)[0]
-      : undefined;
-
-  const currentPlayer =
-    session.playerId && tournament
-      ? tournament.players.find((p) => p.id === session.playerId)
-      : undefined;
-
   return (
-    <div className="flex min-h-screen flex-col bg-[#302e2b] md:flex-row">
-      {/* Slim Chess.com Left Sidebar with Colorful Custom Icons */}
-      <aside className="flex w-full shrink-0 items-center justify-between border-b border-white/10 bg-[#262421] px-3 py-2 md:sticky md:top-0 md:h-screen md:w-[192px] md:flex-col md:items-stretch md:border-b-0 md:border-r md:px-3 md:py-4">
-        <div className="flex items-center gap-2.5 md:mb-5">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#81b64c] text-xl shadow-[0_3px_0_#457526]">
-            ♟
+    <div className="flex min-h-screen flex-col bg-[#0e1117] text-[#f8fafc] md:flex-row">
+      {/* Desktop Sidebar */}
+      <aside className="hidden md:sticky md:top-0 md:flex md:h-screen md:w-[228px] md:shrink-0 md:flex-col md:border-r md:border-white/8 md:bg-[#131720] md:px-3 md:py-4">
+        <button
+          type="button"
+          onClick={() => setTab('hub')}
+          className="mb-6 flex cursor-pointer items-center gap-3 rounded-xl px-2 py-1 text-left transition hover:bg-white/[0.04]"
+        >
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#f5b82e] to-[#c98b0e] text-[#0e1117] shadow-lg">
+            <Crown className="h-5 w-5" />
           </div>
-          <div className="hidden md:block">
-            <div className="text-sm font-extrabold tracking-tight text-white">
-              Winter<span className="text-[#81b64c]">Arena</span>
+          <div className="min-w-0">
+            <div className="truncate text-sm font-black tracking-tight text-white">
+              NY Chess <span className="text-emerald-400">2027</span>
             </div>
-            <div className="font-mono text-[10px] font-bold text-[#f5b82e]">
-              {session.tournamentCode}
+            <div className="font-mono-tabular text-[10px] font-bold text-[#fcd34d]">
+              {effectiveConfig.code} • {effectiveConfig.datesLabel}
             </div>
           </div>
-        </div>
+        </button>
 
-        <nav className="flex flex-1 items-center justify-center gap-1 md:flex-col md:items-stretch md:justify-start">
-          {[
-            { id: 'bracket' as const, icon: <NavTrophyIcon className="h-5 w-5 shrink-0" />, label: 'Bracket' },
-            { id: 'match' as const, icon: <NavPlayIcon className="h-5 w-5 shrink-0" />, label: 'Live Match' },
-            { id: 'bots' as const, icon: <NavBotIcon className="h-5 w-5 shrink-0" />, label: 'Bots' },
-            { id: 'review' as const, icon: <NavReviewIcon className="h-5 w-5 shrink-0" />, label: 'Game Review' },
-            ...(session.role === 'host'
-              ? [{ id: 'host' as const, icon: <NavHostIcon className="h-5 w-5 shrink-0" />, label: 'Host Panel' }]
-              : []),
-          ].map((item) => {
+        <nav className="flex flex-1 flex-col gap-1">
+          {navItems.map((item) => {
+            const Icon = item.icon;
             const active = tab === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setTab(item.id)}
-                className={`flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-bold transition md:px-3 md:py-2.5 md:text-sm ${
+                onClick={() => {
+                  if (item.id === 'profile' && !identity.user) setShowAuthModal(true);
+                  else setTab(item.id);
+                }}
+                className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-sm font-bold transition ${
                   active
-                    ? 'bg-[#36332f] text-white shadow-inner ring-1 ring-white/10'
-                    : 'text-[#d6d2c9] hover:bg-white/5 hover:text-white'
+                    ? 'bg-emerald-500/15 text-white ring-1 ring-emerald-500/35'
+                    : item.locked
+                    ? 'text-slate-500 hover:bg-white/[0.03]'
+                    : 'text-slate-300 hover:bg-white/[0.05] hover:text-white'
                 }`}
               >
-                {item.icon}
-                <span className="hidden sm:inline">{item.label}</span>
+                <span className="flex items-center gap-2.5">
+                  <Icon className={`h-4 w-4 ${active ? 'text-emerald-400' : item.id === 'host' ? 'text-[#fcd34d]' : ''}`} />
+                  {item.label}
+                </span>
+                {item.locked && <Lock className="h-3.5 w-3.5 text-red-400" />}
               </button>
             );
           })}
         </nav>
 
-        <div className="hidden space-y-2 border-t border-white/10 pt-3 md:block">
-          <div className="rounded-xl bg-[#21201d] p-2.5">
-            <div className="flex items-center gap-2">
-              {session.role === 'host' ? (
-                <Crown className="h-4 w-4 text-[#f5b82e]" />
-              ) : (
-                <UserCheck className="h-4 w-4 text-[#81b64c]" />
-              )}
+        <div className="space-y-2 border-t border-white/8 pt-3">
+          {identity.user ? (
+            <button
+              type="button"
+              onClick={() => setTab('profile')}
+              className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl bg-[#181d27] p-2.5 text-left transition hover:bg-[#202634]"
+            >
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/20 text-xs font-extrabold text-emerald-300">
+                {(identity.player?.initials || identity.user.displayName.slice(0, 2)).toUpperCase()}
+              </div>
               <div className="min-w-0">
                 <div className="truncate text-xs font-bold text-white">
-                  {currentPlayer ? `${currentPlayer.emoji} ${currentPlayer.name}` : session.displayName}
+                  {identity.player?.name || identity.user.displayName}
                 </div>
-                <div className="text-[10px] uppercase text-[#8b877f]">{session.role}</div>
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  {identity.role}
+                  {identity.player ? ` • ${identity.player.entryTier}` : ''}
+                </div>
               </div>
-            </div>
-            {session.role === 'player' && tournament && (
-              <button
-                type="button"
-                onClick={() => setShowPlayerPicker(true)}
-                className="mt-1.5 w-full cursor-pointer rounded bg-white/10 py-1 text-[10px] font-semibold text-[#d6d2c9] hover:bg-white/15"
-              >
-                Switch Player
-              </button>
-            )}
-          </div>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowAuthModal(true)}
+              className="btn-chess-primary flex w-full items-center justify-center gap-2 py-2.5 text-xs"
+            >
+              <LogIn className="h-4 w-4" />
+              Email / Google Sign In
+            </button>
+          )}
 
           <button
             type="button"
             onClick={() => setShowCloudModal(true)}
-            className="flex w-full cursor-pointer items-center justify-between rounded-lg bg-[#21201d] px-2.5 py-2 text-[11px] font-semibold text-[#b9b5ad] hover:text-white"
+            className="flex w-full cursor-pointer items-center justify-between rounded-xl bg-[#181d27] px-3 py-2 text-[11px] font-semibold text-slate-400 hover:text-white"
           >
             <span className="flex items-center gap-1.5">
               {connected ? (
-                <Wifi className="h-3.5 w-3.5 text-[#81b64c]" />
+                <Wifi className="h-3.5 w-3.5 text-emerald-400" />
               ) : (
-                <WifiOff className="h-3.5 w-3.5 text-[#ca3431]" />
+                <WifiOff className="h-3.5 w-3.5 text-red-400" />
               )}
-              {transport.mode === 'firebase'
-                ? 'Firebase'
-                : transport.mode === 'ws'
-                ? 'WS Server'
-                : 'Local Demo'}
+              {transport.mode === 'firebase' ? 'Firebase Live' : 'Local Sandbox'}
             </span>
             <Cloud className="h-3.5 w-3.5" />
           </button>
-
-          <button
-            type="button"
-            onClick={leaveTournament}
-            className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold text-[#8b877f] hover:bg-[#ca3431]/15 hover:text-[#ff9f9b]"
-          >
-            <LogOut className="h-3.5 w-3.5" /> Leave Cup
-          </button>
         </div>
-
-        <button
-          type="button"
-          onClick={leaveTournament}
-          className="cursor-pointer rounded-lg p-2 text-[#8b877f] hover:text-white md:hidden"
-          title="Leave tournament"
-        >
-          <LogOut className="h-4 w-4" />
-        </button>
       </aside>
 
-      {/* Main Content */}
-      <main className="min-w-0 flex-1 overflow-x-hidden p-3 sm:p-5 lg:p-6">
-        <div className="mx-auto min-w-0 max-w-6xl space-y-4">
-          {!tournament ? (
-            <div className="rounded-2xl border border-white/10 bg-[#262421] p-10 text-center">
-              <div className="mb-2 text-3xl">🔍</div>
-              <h2 className="text-lg font-extrabold text-white">
-                Looking for tournament <span className="font-mono text-[#f5b82e]">{session.tournamentCode}</span>...
-              </h2>
-              <p className="mt-2 text-xs text-[#b9b5ad]">
-                Make sure you are connected to the same backend mode where this tournament was created.
-              </p>
-              <div className="mt-4 flex justify-center gap-2">
-                <button type="button" onClick={() => setShowCloudModal(true)} className="btn-chess-secondary px-4 py-2 text-xs">
-                  Check Sync Mode
-                </button>
-                <button type="button" onClick={leaveTournament} className="btn-chess-primary px-4 py-2 text-xs">
-                  Back Home
-                </button>
-              </div>
-            </div>
+      {/* Mobile Top Header */}
+      <header className="sticky top-0 z-30 flex items-center justify-between border-b border-white/8 bg-[#131720]/95 px-3 py-2.5 backdrop-blur-md md:hidden">
+        <button type="button" onClick={() => setTab('hub')} className="flex cursor-pointer items-center gap-2">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#f5b82e] text-[#0e1117]">
+            <Crown className="h-4 w-4" />
+          </div>
+          <div className="text-left">
+            <div className="text-xs font-black leading-tight text-white">NY Chess Arena 2027</div>
+            <div className="font-mono-tabular text-[10px] text-[#fcd34d]">{effectiveConfig.datesLabel}</div>
+          </div>
+        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setShowCloudModal(true)}
+            className="cursor-pointer rounded-lg bg-white/8 p-2 text-slate-300"
+            title="Cloud Setup"
+          >
+            <Cloud className="h-4 w-4" />
+          </button>
+          {identity.user ? (
+            <button
+              type="button"
+              onClick={() => setTab('profile')}
+              className="cursor-pointer rounded-lg bg-emerald-500/20 px-2.5 py-1.5 text-[11px] font-bold text-emerald-300"
+            >
+              {identity.role.toUpperCase()}
+            </button>
           ) : (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h1 className="text-lg font-extrabold text-white sm:text-2xl">
-                    {tournament.name}
-                  </h1>
-                  <p className="text-xs text-[#b9b5ad]">
-                    Code: <span className="font-mono font-bold text-[#f5b82e]">{tournament.code}</span> •{' '}
-                    {tournament.players.length} Players • {tournament.defaultTimeControl.label}
-                  </p>
-                </div>
-                {session.role === 'host' && tab !== 'host' && (
-                  <button
-                    type="button"
-                    onClick={() => setTab('host')}
-                    className="btn-chess-primary flex items-center gap-1.5 px-3.5 py-2 text-xs"
-                  >
-                    <Shield className="h-3.5 w-3.5" /> Open Proctor Console
-                  </button>
-                )}
+            <button
+              type="button"
+              onClick={() => setShowAuthModal(true)}
+              className="btn-chess-primary px-3 py-1.5 text-[11px]"
+            >
+              Sign In
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="min-w-0 flex-1 overflow-x-hidden p-3 pb-20 sm:p-5 lg:p-6 md:pb-6">
+        <div className="mx-auto max-w-6xl space-y-4">
+          {identity.isSuspended && (
+            <div className="rounded-xl border border-amber-500/50 bg-amber-500/15 px-4 py-3 text-xs font-bold text-amber-200">
+              Your account is currently SUSPENDED by the Host pending Fair Play review. Reason:{' '}
+              {identity.banRecord?.reason || identity.player?.disciplineReason || 'Under review'}
+            </div>
+          )}
+
+          {tab === 'hub' && (
+            <HubView
+              config={effectiveConfig}
+              tournament={tournament}
+              identity={identity}
+              onOpenAuth={() => setShowAuthModal(true)}
+              onOpenStandings={() => setTab('standings')}
+              onOpenMatch={openMatch}
+              onOpenBots={() => setTab('bots')}
+              onOpenReview={() => setTab('review')}
+              onOpenHost={identity.role === 'host' ? () => setTab('host') : undefined}
+            />
+          )}
+
+          {tab === 'standings' && tournament && (
+            <StandingsView
+              tournament={tournament}
+              currentPlayerId={identity.player?.id}
+              isHost={identity.role === 'host'}
+              onOpenMatch={openMatch}
+              onReviewMatch={openReview}
+            />
+          )}
+
+          {tab === 'match' && (
+            tournament && resolvedMatch ? (
+              <MatchArena
+                tournament={tournament}
+                match={resolvedMatch}
+                role={identity.role}
+                currentPlayerId={identity.player?.id}
+                hostId={hostClientIdRef.current}
+                themeId={themeId}
+                onThemeChange={handleThemeChange}
+                getServerNow={() => transport.getServerNow()}
+                dispatch={dispatch}
+                chatMessages={chatMessages}
+                reactions={reactions}
+                onSendChat={handleSendChat}
+                onSendReaction={handleSendReaction}
+                onSendSignal={handleSendSignal}
+                incomingSignals={incomingSignals}
+                snapshots={snapshots}
+                onPublishSnapshot={handlePublishSnapshot}
+                onBack={() => setTab('standings')}
+                onReviewGame={openReview}
+              />
+            ) : (
+              <div className="surface-card p-12 text-center">
+                <Swords className="mx-auto mb-3 h-9 w-9 text-slate-500" />
+                <h2 className="text-base font-bold text-white">No matches scheduled yet</h2>
+                <p className="mt-1 text-xs text-slate-400">
+                  Waiting for players to register / sync from Google Sheet and for the Host to generate the Round-Robin schedule.
+                </p>
+                <button type="button" onClick={() => setTab('hub')} className="btn-chess-primary mt-4 px-5 py-2 text-xs">
+                  Back to Hub
+                </button>
               </div>
+            )
+          )}
 
-              {tab === 'bracket' && (
-                <BracketView
-                  tournament={tournament}
-                  currentPlayerId={session.playerId}
-                  isHost={hostVerified}
-                  onOpenMatch={openMatch}
-                  onReviewMatch={openReview}
-                />
-              )}
+          {tab === 'bots' && (
+            engineLocked ? (
+              renderEngineLocked('Bots')
+            ) : (
+              <BotsArena
+                themeId={themeId}
+                onThemeChange={handleThemeChange}
+                onReviewPgn={openBotReview}
+              />
+            )
+          )}
 
-              {tab === 'match' && resolvedMatch && (
-                <MatchArena
-                  tournament={tournament}
-                  match={resolvedMatch}
-                  role={session.role}
-                  currentPlayerId={session.playerId}
-                  displayName={session.displayName}
-                  themeId={themeId}
-                  onThemeChange={handleThemeChange}
-                  getServerNow={() => transport.getServerNow()}
-                  dispatch={dispatch}
-                  chatMessages={chatMessages}
-                  reactions={reactions}
-                  onSendChat={handleSendChat}
-                  onSendReaction={handleSendReaction}
-                  onSendSignal={handleSendSignal}
-                  incomingSignals={incomingSignals}
-                  onBackToBracket={() => setTab('bracket')}
-                  onReviewGame={openReview}
-                />
-              )}
+          {tab === 'review' && (
+            engineLocked ? (
+              renderEngineLocked('Game Review')
+            ) : (
+              <GameReviewView
+                key={reviewPgn ? `bot-${reviewPgn.pgn.length}` : `m-${reviewMatchId || 'auto'}`}
+                tournament={tournament}
+                initialMatchId={reviewMatchId}
+                initialPgn={reviewPgn?.pgn}
+                initialWhiteName={reviewPgn?.white}
+                initialBlackName={reviewPgn?.black}
+                themeId={themeId}
+                isHost={identity.role === 'host'}
+                dispatch={dispatch}
+              />
+            )
+          )}
 
-              {tab === 'bots' && (
-                <BotsArena
-                  themeId={themeId}
-                  onThemeChange={handleThemeChange}
-                  onReviewPgn={openBotReview}
-                />
-              )}
+          {tab === 'host' && identity.role === 'host' && (
+            tournament ? (
+              <HostPanel
+                tournament={tournament}
+                hostId={hostClientIdRef.current}
+                dispatch={dispatch}
+                onSaveGlobalConfig={handleSaveGlobalConfig}
+                onSendSignal={handleSendSignal}
+                incomingSignals={incomingSignals}
+                onPublishSnapshot={handlePublishSnapshot}
+                onOpenMatch={openMatch}
+                onReviewMatch={openReview}
+              />
+            ) : (
+              <div className="surface-card p-10 text-center">
+                <h2 className="text-base font-bold text-white">Initializing tournament document...</h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const fresh = createEmptyTournament(effectiveConfig);
+                    transport.createTournament(fresh).then(() => setTournament(fresh)).catch(() => {});
+                  }}
+                  className="btn-chess-primary mt-4 px-5 py-2 text-xs"
+                >
+                  Initialize {effectiveConfig.name}
+                </button>
+              </div>
+            )
+          )}
 
-              {tab === 'review' && (
-                <GameReviewView
-                  key={reviewPgn ? `bot-${reviewPgn.pgn.length}` : `m-${reviewMatchId || 'auto'}`}
-                  tournament={tournament}
-                  initialMatchId={reviewMatchId}
-                  initialPgn={reviewPgn?.pgn}
-                  initialWhiteName={reviewPgn?.white}
-                  initialBlackName={reviewPgn?.black}
-                  themeId={themeId}
-                />
-              )}
-
-              {tab === 'host' && session.role === 'host' && (
-                hostVerified ? (
-                  <HostPanel
-                    tournament={tournament}
-                    hostId={hostClientIdRef.current}
-                    dispatch={dispatch}
-                    onSendSignal={handleSendSignal}
-                    incomingSignals={incomingSignals}
-                    onOpenMatch={openMatch}
-                  />
-                ) : (
-                  <div className="mx-auto max-w-md rounded-2xl border border-white/10 bg-[#262421] p-6 text-center">
-                    <Crown className="mx-auto mb-2 h-8 w-8 text-[#f5b82e]" />
-                    <h3 className="text-base font-extrabold text-white">Enter Host Passcode</h3>
-                    <p className="mt-1 text-xs text-[#b9b5ad]">
-                      Unlock draws, match controls, snack payouts & the live proctor wall.
-                    </p>
-                    <form
-                      onSubmit={async (e) => {
-                        e.preventDefault();
-                        const hash = await sha256Hex(hostPassPrompt.trim());
-                        if (hash !== tournament.hostPassHash) {
-                          setHostPassError('Incorrect passcode.');
-                          return;
-                        }
-                        setHostPassError('');
-                        saveSession({ ...session, hostToken: hash });
-                      }}
-                      className="mt-4 space-y-2.5"
-                    >
-                      <input
-                        type="password"
-                        value={hostPassPrompt}
-                        onChange={(e) => setHostPassPrompt(e.target.value)}
-                        placeholder="Passcode"
-                        className="w-full rounded-lg border border-white/15 bg-[#1a1917] px-3 py-2 text-sm text-white focus:border-[#81b64c] focus:outline-none"
-                      />
-                      {hostPassError && <div className="text-xs text-[#ff9f9b]">{hostPassError}</div>}
-                      <button type="submit" className="btn-chess-primary w-full py-2 text-sm">
-                        Unlock Host Panel
-                      </button>
-                    </form>
-                  </div>
-                )
-              )}
-            </>
+          {tab === 'profile' && (
+            <ProfileView
+              identity={identity}
+              tournament={tournament}
+              onOpenAuth={() => setShowAuthModal(true)}
+              onSignOut={() => signOutUser()}
+              onOpenMatch={openMatch}
+            />
           )}
         </div>
       </main>
 
-      {showPlayerPicker && tournament && session.role === 'player' && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#262421] p-5 shadow-2xl">
-            <h3 className="text-lg font-extrabold text-white">Who are you playing as?</h3>
-            <p className="mt-1 text-xs text-[#b9b5ad]">
-              Select your name from the tournament bracket to join your match.
-            </p>
-            <div className="mt-4 grid max-h-72 grid-cols-2 gap-2 overflow-y-auto">
-              {tournament.players.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => {
-                    saveSession({ ...session, playerId: p.id, displayName: p.name });
-                    setShowPlayerPicker(false);
-                  }}
-                  className="flex cursor-pointer items-center gap-2 rounded-xl border border-white/10 bg-[#21201d] p-2.5 text-left hover:border-[#81b64c] hover:bg-[#81b64c]/15"
-                >
-                  <span
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-sm"
-                    style={{ backgroundColor: p.avatarColor }}
-                  >
-                    {p.emoji}
-                  </span>
-                  <div className="min-w-0">
-                    <div className="truncate text-xs font-bold text-white">{p.name}</div>
-                    <div className="text-[10px] text-[#8b877f]">Seed #{p.seed}</div>
-                  </div>
-                </button>
-              ))}
-            </div>
+      {/* Mobile Bottom Nav (Hub, Standings, Watch, Host if authorized, Profile) */}
+      <nav className="fixed inset-x-0 bottom-0 z-30 flex items-center justify-around border-t border-white/10 bg-[#131720]/95 px-2 py-2 backdrop-blur-md md:hidden">
+        {[
+          { id: 'hub' as const, label: 'Hub', icon: Home },
+          { id: 'standings' as const, label: 'Standings', icon: Trophy },
+          { id: 'match' as const, label: 'Watch', icon: Swords },
+          ...(identity.role === 'host' ? [{ id: 'host' as const, label: 'Host', icon: Shield }] : []),
+          { id: 'profile' as const, label: 'Account', icon: UserCircle },
+        ].map((item) => {
+          const Icon = item.icon;
+          const active = tab === item.id;
+          return (
             <button
+              key={item.id}
               type="button"
               onClick={() => {
-                saveSession({ ...session, role: 'spectator', playerId: undefined });
-                setShowPlayerPicker(false);
+                if (item.id === 'profile' && !identity.user) setShowAuthModal(true);
+                else setTab(item.id);
               }}
-              className="mt-3 w-full cursor-pointer text-xs text-[#b9b5ad] underline hover:text-white"
+              className={`flex cursor-pointer flex-col items-center gap-0.5 rounded-lg px-3 py-1 text-[10px] font-bold ${
+                active ? 'text-emerald-400' : 'text-slate-400'
+              }`}
             >
-              Just watch as a spectator instead
+              <Icon className="h-4 w-4" />
+              {item.label}
             </button>
-          </div>
-        </div>
-      )}
+          );
+        })}
+      </nav>
 
+      {showAuthModal && (
+        <AuthModal tournamentName={effectiveConfig.name} onClose={() => setShowAuthModal(false)} />
+      )}
       {showCloudModal && (
         <CloudSetupModal activeMode={transport.mode} onClose={() => setShowCloudModal(false)} />
       )}

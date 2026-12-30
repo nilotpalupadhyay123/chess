@@ -1,13 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
 import {
+  Bot,
+  Cpu,
   Flag,
   FlipVertical,
   Lightbulb,
   Palette,
   RefreshCw,
   Sparkles,
+  Trophy,
   Undo2,
+  User,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -41,31 +45,33 @@ interface BotsArenaProps {
   onReviewPgn: (pgn: string, whiteName: string, blackName: string) => void;
 }
 
-const BOT_QUIPS: Record<string, string[]> = {
+const BOT_STATUS_LINES: Record<string, string[]> = {
   start: [
-    'Good luck! Warm up before the chips cup!',
-    'Don’t hang your queen… or maybe do?',
-    'Let’s see your favorite opening!',
+    'Warm up before your official tournament match.',
+    'Ready to play — choose your opening carefully.',
+    'Practice sharp tactics with instant feedback.',
   ],
-  capture: ['Ooh, nice trade!', 'Yoink! I’ll take that.', 'Spicy exchange!'],
-  check: ['Watch your king!', 'Check! Hope you saw that.', 'Knock knock!'],
-  takeback: ['Sure, pretend I didn’t see that slip!', 'Misclick forgiven 😄', 'Takeback granted!'],
+  capture: ['Exchange accepted.', 'Material imbalance created.', 'Tactical capture played.'],
+  check: ['Check on the king.', 'Defend carefully.', 'King under pressure.'],
+  takeback: ['Move undone — try another candidate.', 'Position restored.'],
 };
 
 export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, onReviewPgn }) => {
-  const [selectedBot, setSelectedBot] = useState<BotProfile>(BOT_PROFILES[2]); // Tactics Tara default
+  const [selectedBot, setSelectedBot] = useState<BotProfile>(BOT_PROFILES[2]);
   const [playAsChoice, setPlayAsChoice] = useState<'w' | 'b' | 'random'>('w');
   const [playerColor, setPlayerColor] = useState<Color>('w');
   const [started, setStarted] = useState(false);
 
   const [fen, setFen] = useState(START_FEN);
-  const [moves, setMoves] = useState<Array<{ ply: number; san: string; from: string; to: string; promotion?: string; fen: string; color: Color }>>([]);
+  const [moves, setMoves] = useState<
+    Array<{ ply: number; san: string; from: string; to: string; promotion?: string; fen: string; color: Color }>
+  >([]);
   const [botThinking, setBotThinking] = useState(false);
   const [gameOverText, setGameOverText] = useState<{ title: string; sub: string } | null>(null);
   const [orientation, setOrientation] = useState<Color>('w');
   const [hintArrow, setHintArrow] = useState<BoardArrow[]>([]);
   const [premoves, setPremoves] = useState<QueuedPremove[]>([]);
-  const [botQuip, setBotQuip] = useState(BOT_QUIPS.start[0]);
+  const [botLine, setBotLine] = useState(BOT_STATUS_LINES.start[0]);
   const [muted, setMuted] = useState(isSoundMuted());
   const [showThemes, setShowThemes] = useState(false);
 
@@ -105,8 +111,8 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
       const winner: Color = c.turn() === 'w' ? 'b' : 'w';
       setGameOverText(
         winner === pColor
-          ? { title: `You Beat ${selectedBot.name}!`, sub: 'Checkmate — ready for the tournament!' }
-          : { title: `${selectedBot.name} Won`, sub: 'Checkmate — hit Review Game to spot the tactics.' }
+          ? { title: `Victory vs ${selectedBot.name}`, sub: 'Checkmate — launch Game Review to inspect accuracy.' }
+          : { title: `${selectedBot.name} Wins`, sub: 'Checkmate — run Game Review to spot key moments.' }
       );
     } else {
       setGameOverText({ title: 'Game Drawn', sub: 'Stalemate / Repetition / Insufficient material' });
@@ -127,7 +133,7 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
     setGameOverText(null);
     setBotThinking(false);
     setStarted(true);
-    setBotQuip(BOT_QUIPS.start[Math.floor(Math.random() * BOT_QUIPS.start.length)]);
+    setBotLine(BOT_STATUS_LINES.start[Math.floor(Math.random() * BOT_STATUS_LINES.start.length)]);
     playGameStartSound();
   };
 
@@ -153,9 +159,9 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
       ]);
       playMoveAudio(moved.san);
       if (moved.san.includes('+')) {
-        setBotQuip(BOT_QUIPS.check[Math.floor(Math.random() * BOT_QUIPS.check.length)]);
+        setBotLine(BOT_STATUS_LINES.check[Math.floor(Math.random() * BOT_STATUS_LINES.check.length)]);
       } else if (moved.captured) {
-        setBotQuip(BOT_QUIPS.capture[Math.floor(Math.random() * BOT_QUIPS.capture.length)]);
+        setBotLine(BOT_STATUS_LINES.capture[Math.floor(Math.random() * BOT_STATUS_LINES.capture.length)]);
       }
       evaluateGameEnd(c, playerColor);
       return true;
@@ -164,7 +170,6 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
     }
   };
 
-  // Bot turn runner (local Stockfish 19 WASM!)
   useEffect(() => {
     if (!started || gameOverText) return;
     if (chess.turn() === playerColor || chess.isGameOver()) return;
@@ -174,8 +179,7 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
 
     const think = async () => {
       if (!engineRef.current) engineRef.current = new StockfishClient();
-      // Natural short pause so the bot feels alive
-      await new Promise((r) => setTimeout(r, 320 + Math.random() * 300));
+      await new Promise((r) => setTimeout(r, 260 + Math.random() * 240));
       if (cancelled) return;
       const pick = await engineRef.current.pickBotMove(fen, selectedBot);
       if (cancelled || !pick) return;
@@ -193,7 +197,6 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fen, started, gameOverText, playerColor, selectedBot]);
 
-  // Execute queued premove immediately after bot moves
   useEffect(() => {
     if (!started || gameOverText || botThinking) return;
     if (chess.turn() !== playerColor || premoves.length === 0) return;
@@ -214,7 +217,7 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
     setHintArrow([]);
     setPremoves([]);
     setGameOverText(null);
-    setBotQuip(BOT_QUIPS.takeback[Math.floor(Math.random() * BOT_QUIPS.takeback.length)]);
+    setBotLine(BOT_STATUS_LINES.takeback[Math.floor(Math.random() * BOT_STATUS_LINES.takeback.length)]);
   };
 
   const handleShowHint = async () => {
@@ -226,7 +229,7 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
         {
           from: res.bestMoveUci.slice(0, 2),
           to: res.bestMoveUci.slice(2, 4),
-          color: 'rgba(129, 182, 76, 0.9)',
+          color: 'rgba(16, 185, 129, 0.92)',
         },
       ]);
     }
@@ -234,55 +237,50 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
 
   const buildPgn = () => {
     const c = new Chess();
-    for (const m of moves) c.move({ from: m.from, to: m.to, promotion: m.promotion as 'q' | 'r' | 'b' | 'n' | undefined });
-    c.setHeader('Event', `Warmup vs ${selectedBot.name}`);
-    c.setHeader('White', playerColor === 'w' ? 'You' : `${selectedBot.name} (${selectedBot.rating})`);
-    c.setHeader('Black', playerColor === 'b' ? 'You' : `${selectedBot.name} (${selectedBot.rating})`);
+    for (const m of moves) {
+      c.move({ from: m.from, to: m.to, promotion: m.promotion as 'q' | 'r' | 'b' | 'n' | undefined });
+    }
+    c.setHeader('Event', `Practice vs ${selectedBot.name}`);
+    c.setHeader('White', playerColor === 'w' ? 'Player' : `${selectedBot.name} (${selectedBot.rating})`);
+    c.setHeader('Black', playerColor === 'b' ? 'Player' : `${selectedBot.name} (${selectedBot.rating})`);
     return c.pgn();
   };
 
   const lastMove = moves.length ? { from: moves[moves.length - 1].from, to: moves[moves.length - 1].to } : null;
-
-  const moveRows: Array<{ num: number; w?: typeof moves[0]; b?: typeof moves[0] }> = [];
+  const moveRows: Array<{ num: number; w?: (typeof moves)[0]; b?: (typeof moves)[0] }> = [];
   for (let i = 0; i < moves.length; i += 2) {
     moveRows.push({ num: Math.floor(i / 2) + 1, w: moves[i], b: moves[i + 1] });
   }
 
   return (
     <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_390px]">
-      {/* Left: Interactive Board */}
       <div className="mx-auto flex w-full max-w-[650px] flex-col gap-2">
-        {/* Top strip: Bot */}
-        <div className="flex items-center justify-between rounded-lg bg-[#262421] px-3 py-2">
+        <div className="flex items-center justify-between rounded-xl border border-white/8 bg-[#181d27] px-3 py-2.5">
           <div className="flex items-center gap-2.5">
             <div
-              className="relative flex h-10 w-10 items-center justify-center rounded-lg text-xl shadow-inner"
+              className="relative flex h-10 w-10 items-center justify-center rounded-xl font-mono-tabular text-xs font-black text-white shadow-inner ring-1 ring-white/15"
               style={{ backgroundColor: selectedBot.avatarBg }}
             >
-              {selectedBot.emoji}
+              {selectedBot.shortCode}
               {botThinking && (
-                <span className="absolute -bottom-1 -right-1 h-3 w-3 animate-ping rounded-full bg-[#81b64c]" />
+                <span className="absolute -bottom-1 -right-1 h-3 w-3 animate-ping rounded-full bg-emerald-400" />
               )}
             </div>
             <div>
               <div className="flex items-center gap-1.5">
                 <span className="text-sm font-extrabold text-white">{selectedBot.name}</span>
-                <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#f5b82e]">
+                <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold text-[#fcd34d]">
                   {selectedBot.rating}
                 </span>
                 <span
-                  className="rounded px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#1f1e1c]"
+                  className="rounded px-1.5 py-0.5 text-[9px] font-bold uppercase text-slate-950"
                   style={{ backgroundColor: selectedBot.accent }}
                 >
                   {selectedBot.badge}
                 </span>
               </div>
-              <div className="flex items-center gap-1 text-[11px] text-[#b9b5ad]">
-                {botThinking ? (
-                  <span className="text-[#a9da78]">Thinking...</span>
-                ) : (
-                  <span>“{botQuip}”</span>
-                )}
+              <div className="text-[11px] text-slate-400">
+                {botThinking ? <span className="text-emerald-400">Calculating...</span> : botLine}
               </div>
             </div>
           </div>
@@ -309,46 +307,51 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
           />
 
           {!started && (
-            <div className="absolute inset-0 z-20 flex items-center justify-center rounded-md bg-black/50 p-4 backdrop-blur-[2px]">
-              <div className="rounded-2xl border border-white/15 bg-[#262421] p-6 text-center shadow-2xl">
-                <div className="mx-auto mb-2 flex h-14 w-14 items-center justify-center rounded-2xl text-3xl" style={{ backgroundColor: selectedBot.avatarBg }}>
-                  {selectedBot.emoji}
+            <div className="absolute inset-0 z-20 flex items-center justify-center rounded-md bg-black/55 p-4 backdrop-blur-[2px]">
+              <div className="surface-card p-6 text-center">
+                <div
+                  className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-2xl font-mono-tabular text-lg font-black text-white ring-1 ring-white/20"
+                  style={{ backgroundColor: selectedBot.avatarBg }}
+                >
+                  {selectedBot.shortCode}
                 </div>
                 <div className="text-xl font-extrabold text-white">
                   {selectedBot.name} ({selectedBot.rating})
                 </div>
-                <div className="mt-1 text-xs text-[#b9b5ad]">{selectedBot.tagline}</div>
+                <div className="mt-1 text-xs text-slate-400">{selectedBot.tagline}</div>
                 <button
                   type="button"
                   onClick={() => startNewGame(selectedBot)}
                   className="btn-chess-primary mt-4 w-full px-8 py-2.5 text-sm"
                 >
-                  Play {selectedBot.name}
+                  Start Practice Game
                 </button>
               </div>
             </div>
           )}
 
           {gameOverText && (
-            <div className="absolute inset-0 z-20 flex items-center justify-center rounded-md bg-black/60 p-4 backdrop-blur-[2px]">
-              <div className="animate-pop-in w-full max-w-sm rounded-2xl border border-white/15 bg-[#262421] p-5 text-center shadow-2xl">
-                <div className="text-3xl">🏆</div>
-                <h3 className="mt-1 text-xl font-extrabold text-white">{gameOverText.title}</h3>
-                <p className="mt-1 text-xs text-[#b9b5ad]">{gameOverText.sub}</p>
+            <div className="absolute inset-0 z-20 flex items-center justify-center rounded-md bg-black/65 p-4 backdrop-blur-[2px]">
+              <div className="animate-pop-in surface-card w-full max-w-sm p-5 text-center">
+                <div className="mx-auto mb-2 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#f5b82e]/15 text-[#fcd34d]">
+                  <Trophy className="h-6 w-6" />
+                </div>
+                <h3 className="text-xl font-extrabold text-white">{gameOverText.title}</h3>
+                <p className="mt-1 text-xs text-slate-400">{gameOverText.sub}</p>
                 <div className="mt-4 flex flex-col gap-2">
                   <button
                     type="button"
                     onClick={() =>
                       onReviewPgn(
                         buildPgn(),
-                        playerColor === 'w' ? 'You' : selectedBot.name,
-                        playerColor === 'b' ? 'You' : selectedBot.name
+                        playerColor === 'w' ? 'Player' : selectedBot.name,
+                        playerColor === 'b' ? 'Player' : selectedBot.name
                       )
                     }
                     className="btn-chess-primary flex items-center justify-center gap-2 py-2.5 text-sm"
                   >
                     <Sparkles className="h-4 w-4" />
-                    Game Review (Stockfish 19)
+                    Analyze Game Review
                   </button>
                   <button
                     type="button"
@@ -363,18 +366,17 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
           )}
         </div>
 
-        {/* Bottom strip: You */}
-        <div className="flex items-center justify-between rounded-lg bg-[#262421] px-3 py-2">
+        <div className="flex items-center justify-between rounded-xl border border-white/8 bg-[#181d27] px-3 py-2.5">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#81b64c]/25 text-lg">
-              😎
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-300">
+              <User className="h-5 w-5" />
             </div>
             <div>
               <div className="text-sm font-extrabold text-white">
-                You <span className="text-xs font-normal text-[#8b877f]">({playerColor === 'w' ? 'White' : 'Black'})</span>
+                You <span className="text-xs font-normal text-slate-400">({playerColor === 'w' ? 'White' : 'Black'})</span>
               </div>
-              <div className="text-[11px] text-[#8b877f]">
-                {opening ? opening.name : 'Powered locally by Stockfish 19 WASM'}
+              <div className="text-[11px] text-slate-400">
+                {opening ? opening.name : 'Local Stockfish WASM Engine'}
               </div>
             </div>
           </div>
@@ -386,19 +388,22 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
         </div>
       </div>
 
-      {/* Right: Bot Selector & Controls */}
-      <div className="flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#262421]">
-        <div className="border-b border-white/10 bg-[#21201d] px-4 py-3">
+      <div className="surface-card flex flex-col overflow-hidden">
+        <div className="border-b border-white/8 bg-[#131720] px-4 py-3">
           <div className="flex items-center justify-between">
-            <h2 className="text-base font-extrabold text-white">Play Bots</h2>
-            <span className="rounded bg-[#81b64c]/20 px-2 py-0.5 text-[10px] font-bold text-[#a9da78]">
-              Stockfish 19 Local
+            <h2 className="flex items-center gap-2 text-base font-extrabold text-white">
+              <Bot className="h-4 w-4 text-emerald-400" />
+              Practice Engines
+            </h2>
+            <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+              <Cpu className="h-3 w-3" /> Local WASM
             </span>
           </div>
-          <p className="text-[11px] text-[#8b877f]">Warm up between tournament rounds — zero server load!</p>
+          <p className="mt-0.5 text-[11px] text-slate-400">
+            Zero server load. Automatically locked during active official matches.
+          </p>
         </div>
 
-        {/* Bot roster */}
         <div className="grid grid-cols-2 gap-2 p-3">
           {BOT_PROFILES.map((bot) => {
             const active = selectedBot.id === bot.id;
@@ -412,35 +417,36 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
                 }}
                 className={`flex cursor-pointer items-center gap-2 rounded-xl border p-2 text-left transition ${
                   active
-                    ? 'border-[#81b64c] bg-[#81b64c]/15'
-                    : 'border-white/10 bg-[#21201d] hover:border-white/20'
+                    ? 'border-emerald-500 bg-emerald-500/12'
+                    : 'border-white/8 bg-[#131720] hover:border-white/20'
                 }`}
               >
                 <div
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-lg"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg font-mono-tabular text-[11px] font-black text-white"
                   style={{ backgroundColor: bot.avatarBg }}
                 >
-                  {bot.emoji}
+                  {bot.shortCode}
                 </div>
                 <div className="min-w-0">
                   <div className="truncate text-xs font-extrabold text-white">{bot.name}</div>
-                  <div className="font-mono text-[10px] font-bold text-[#f5b82e]">{bot.rating}</div>
+                  <div className="font-mono-tabular text-[10px] font-bold text-[#fcd34d]">{bot.rating}</div>
                 </div>
               </button>
             );
           })}
         </div>
 
-        {/* Side selector */}
         <div className="flex items-center gap-2 px-3 pb-3">
-          <span className="text-[11px] font-bold text-[#b9b5ad]">I play as:</span>
+          <span className="text-[11px] font-bold text-slate-400">Side:</span>
           {(['w', 'random', 'b'] as const).map((side) => (
             <button
               key={side}
               type="button"
               onClick={() => setPlayAsChoice(side)}
               className={`flex-1 cursor-pointer rounded-lg py-1.5 text-xs font-bold transition ${
-                playAsChoice === side ? 'bg-[#3d3a36] text-white ring-1 ring-[#81b64c]' : 'bg-[#21201d] text-[#8b877f]'
+                playAsChoice === side
+                  ? 'bg-[#202634] text-white ring-1 ring-emerald-500'
+                  : 'bg-[#131720] text-slate-400'
               }`}
             >
               {side === 'w' ? 'White' : side === 'b' ? 'Black' : 'Random'}
@@ -448,32 +454,29 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
           ))}
         </div>
 
-        {/* Move list */}
-        <div className="mx-3 flex-1 overflow-y-auto rounded-xl bg-[#1d1b18] p-2.5 min-h-[160px] max-h-[240px]">
+        <div className="mx-3 min-h-[160px] max-h-[240px] flex-1 overflow-y-auto rounded-xl border border-white/6 bg-[#0e1117] p-2.5">
           {moveRows.length === 0 ? (
-            <div className="py-8 text-center text-xs text-[#6f6b64]">No moves yet. Make your opening!</div>
+            <div className="py-8 text-center text-xs text-slate-500">No moves yet. Start the game to begin.</div>
           ) : (
-            <div className="space-y-0.5 font-mono text-xs">
+            <div className="font-mono-tabular space-y-0.5 text-xs">
               {moveRows.map((r) => (
                 <div key={r.num} className="grid grid-cols-[28px_1fr_1fr] rounded px-1 py-0.5 even:bg-white/[0.03]">
-                  <span className="text-[#8b877f]">{r.num}.</span>
+                  <span className="text-slate-500">{r.num}.</span>
                   <span className="font-bold text-white">{r.w?.san || ''}</span>
-                  <span className="font-bold text-[#d6d2c9]">{r.b?.san || ''}</span>
+                  <span className="font-bold text-slate-300">{r.b?.san || ''}</span>
                 </div>
               ))}
             </div>
           )}
         </div>
 
-        {/* Action controls */}
-        <div className="mt-3 space-y-2 border-t border-white/10 bg-[#21201d] p-3">
+        <div className="mt-3 space-y-2 border-t border-white/8 bg-[#131720] p-3">
           <div className="grid grid-cols-3 gap-1.5">
             <button
               type="button"
               onClick={handleInstantTakeback}
               disabled={!moves.length || botThinking}
               className="btn-chess-secondary flex items-center justify-center gap-1 py-2 text-xs"
-              title="Instant Takeback"
             >
               <Undo2 className="h-3.5 w-3.5" /> Undo
             </button>
@@ -481,7 +484,7 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
               type="button"
               onClick={handleShowHint}
               disabled={!started || Boolean(gameOverText) || botThinking}
-              className="btn-chess-secondary flex items-center justify-center gap-1 py-2 text-xs text-[#f5b82e]"
+              className="btn-chess-secondary flex items-center justify-center gap-1 py-2 text-xs text-[#fcd34d]"
             >
               <Lightbulb className="h-3.5 w-3.5" /> Hint
             </button>
@@ -506,9 +509,9 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
                 type="button"
                 onClick={() => {
                   playGameEndSound();
-                  setGameOverText({ title: 'You Resigned', sub: `${selectedBot.name} wins this round.` });
+                  setGameOverText({ title: 'You Resigned', sub: `${selectedBot.name} wins this practice game.` });
                 }}
-                className="btn-chess-secondary px-3 py-2 text-xs hover:text-[#ff8581]"
+                className="btn-chess-secondary px-3 py-2 text-xs hover:text-red-400"
                 title="Resign"
               >
                 <Flag className="h-3.5 w-3.5" />
@@ -534,7 +537,7 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
                 <Palette className="h-3.5 w-3.5" />
               </button>
               {showThemes && (
-                <div className="absolute bottom-11 right-0 z-30 w-36 rounded-xl border border-white/10 bg-[#262421] p-1 shadow-2xl">
+                <div className="absolute bottom-11 right-0 z-30 w-44 rounded-xl border border-white/10 bg-[#181d27] p-1.5 shadow-2xl">
                   {(Object.keys(BOARD_THEMES) as BoardThemeId[]).map((id) => (
                     <button
                       key={id}

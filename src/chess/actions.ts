@@ -3,41 +3,91 @@ import {
   START_FEN,
   advanceMatchWinner,
   createPlayer,
-  generateKnockoutBracket,
+  generateBergerRoundRobin,
+  generateTop4Playoffs,
   recomputeTournamentStandings,
   uid,
 } from './bracket';
 import {
+  computeStandingsAndPrizePool,
+  formatTimeOddsLabel,
+  getSuspicionDeltaForEvent,
+  isPlayerBannedOrDQ,
+  suggestTimeOdds,
+} from './scoring';
+import { emailToDocKey, isHostEmail, normalizeEmail } from '../config/tournamentConfig';
+import {
+  BanRecord,
   Color,
   EndReason,
+  EntryTier,
   IntegrityEvent,
   MatchGame,
+  Player,
   ProctorPolicy,
   ProctorStatus,
+  SheetPlayerRow,
   TimeControl,
   Tournament,
+  UserRole,
 } from '../types/tournament';
 
+export interface ActionActor {
+  role: UserRole;
+  email?: string;
+  uid?: string;
+  playerId?: string;
+}
+
 export type TournamentAction =
-  | { type: 'UPDATE_META'; name?: string; subtitle?: string; defaultTimeControl?: TimeControl; proctorPolicy?: ProctorPolicy; includeThirdPlace?: boolean; allowSpectatorChat?: boolean; allowTakebacks?: boolean }
-  | { type: 'SET_PRIZES'; prizes: Tournament['prizes'] }
-  | { type: 'TOGGLE_PRIZE_PAID'; prizeId: string; paid: boolean }
-  | { type: 'ADD_PLAYER'; name: string }
-  | { type: 'BULK_ADD_PLAYERS'; names: string[] }
+  | {
+      type: 'UPDATE_META';
+      name?: string;
+      subtitle?: string;
+      datesLabel?: string;
+      startIso?: string;
+      endIso?: string;
+      googleFormUrl?: string;
+      appsScriptUrl?: string;
+      hostEmails?: string[];
+      entryFeePaid?: number;
+      roundRobinLegs?: 1 | 2;
+      defaultTimeControl?: TimeControl;
+      proctorPolicy?: ProctorPolicy;
+      includeThirdPlace?: boolean;
+      allowSpectatorChat?: boolean;
+      allowTakebacks?: boolean;
+    }
+  | { type: 'ADD_PLAYER'; name: string; email: string; className?: string; elo?: number; entryTier?: EntryTier; paymentRef?: string }
+  | { type: 'SYNC_SHEET_PLAYERS'; rows: SheetPlayerRow[]; overwriteExistingTier?: boolean }
   | { type: 'REMOVE_PLAYER'; playerId: string }
-  | { type: 'UPDATE_PLAYER'; playerId: string; name?: string; emoji?: string; avatarColor?: string }
-  | { type: 'MOVE_SEED'; playerId: string; direction: 'up' | 'down' }
-  | { type: 'REBUILD_BRACKET'; shuffle: boolean }
-  | { type: 'SWAP_MATCH_PLAYERS'; matchAId: string; slotA: 'white' | 'black'; matchBId: string; slotB: 'white' | 'black' }
+  | { type: 'UPDATE_PLAYER'; playerId: string; name?: string; email?: string; className?: string; elo?: number; entryTier?: EntryTier; paymentRef?: string }
+  | { type: 'TOGGLE_PLAYER_PAID'; playerId: string; entryTier: EntryTier }
+  | { type: 'LINK_PLAYER_UID'; playerId: string; uid: string; email: string }
+  | { type: 'BUILD_LEAGUE_SCHEDULE'; legs: 1 | 2; shuffle?: boolean; autoOdds?: boolean }
+  | { type: 'AUTO_APPLY_TIME_ODDS' }
+  | { type: 'SEED_PLAYOFFS'; includeThirdPlace?: boolean; autoOdds?: boolean }
+  | { type: 'RESET_ALL_MATCHES' }
   | { type: 'START_TOURNAMENT' }
-  | { type: 'CONFIGURE_MATCH'; matchId: string; timeControl?: TimeControl; proctorPolicy?: ProctorPolicy; whiteId?: string | null; blackId?: string | null; isArmageddon?: boolean }
+  | {
+      type: 'CONFIGURE_MATCH';
+      matchId: string;
+      whiteBaseMs?: number;
+      whiteIncrementMs?: number;
+      blackBaseMs?: number;
+      blackIncrementMs?: number;
+      proctorPolicy?: ProctorPolicy;
+      whiteId?: string | null;
+      blackId?: string | null;
+      isArmageddon?: boolean;
+    }
   | { type: 'SWAP_MATCH_COLORS'; matchId: string }
   | { type: 'OPEN_MATCH'; matchId: string }
   | { type: 'PLAYER_READY'; matchId: string; playerId: string; ready: boolean }
   | { type: 'START_MATCH'; matchId: string }
-  | { type: 'PAUSE_MATCH'; matchId: string }
+  | { type: 'PAUSE_MATCH'; matchId: string; reason?: string }
   | { type: 'RESUME_MATCH'; matchId: string }
-  | { type: 'MAKE_MOVE'; matchId: string; playerId: string; from: string; to: string; promotion?: string; clientNow?: number }
+  | { type: 'MAKE_MOVE'; matchId: string; playerId: string; from: string; to: string; promotion?: string }
   | { type: 'OFFER_DRAW'; matchId: string; playerId: string }
   | { type: 'RESPOND_DRAW'; matchId: string; playerId: string; accept: boolean }
   | { type: 'REQUEST_TAKEBACK'; matchId: string; playerId: string }
@@ -49,30 +99,41 @@ export type TournamentAction =
   | { type: 'RESET_MATCH'; matchId: string }
   | { type: 'UPDATE_PROCTOR_STATUS'; status: ProctorStatus }
   | { type: 'ADD_INTEGRITY_EVENT'; event: IntegrityEvent }
-  | { type: 'HOST_SEND_WARNING'; matchId: string; playerId: string; message: string };
+  | { type: 'ISSUE_WARNING'; matchId?: string; playerId: string; message: string }
+  | { type: 'SUSPEND_PLAYER'; playerId: string; reason: string }
+  | { type: 'BAN_PLAYER'; playerId: string; reason: string }
+  | { type: 'REINSTATE_PLAYER'; playerId: string; reason?: string }
+  | { type: 'AWARD_BRILLIANT_MOVE'; matchId: string; playerId: string; ply: number; san: string; note: string; nominateForCash: boolean }
+  | { type: 'REMOVE_BRILLIANT_AWARD'; matchId: string }
+  | { type: 'SET_BRILLIANCY_WINNER'; awardId: string | null; playerId: string | null; paid?: boolean };
 
 export const HOST_ONLY_ACTIONS = new Set<TournamentAction['type']>([
   'UPDATE_META',
-  'SET_PRIZES',
-  'TOGGLE_PRIZE_PAID',
   'ADD_PLAYER',
-  'BULK_ADD_PLAYERS',
+  'SYNC_SHEET_PLAYERS',
   'REMOVE_PLAYER',
   'UPDATE_PLAYER',
-  'MOVE_SEED',
-  'REBUILD_BRACKET',
-  'SWAP_MATCH_PLAYERS',
+  'TOGGLE_PLAYER_PAID',
+  'BUILD_LEAGUE_SCHEDULE',
+  'AUTO_APPLY_TIME_ODDS',
+  'SEED_PLAYOFFS',
+  'RESET_ALL_MATCHES',
   'START_TOURNAMENT',
   'CONFIGURE_MATCH',
   'SWAP_MATCH_COLORS',
   'OPEN_MATCH',
   'START_MATCH',
-  'PAUSE_MATCH',
   'RESUME_MATCH',
   'HOST_OVERRIDE_RESULT',
   'REMATCH_MATCH',
   'RESET_MATCH',
-  'HOST_SEND_WARNING',
+  'ISSUE_WARNING',
+  'SUSPEND_PLAYER',
+  'BAN_PLAYER',
+  'REINSTATE_PLAYER',
+  'AWARD_BRILLIANT_MOVE',
+  'REMOVE_BRILLIANT_AWARD',
+  'SET_BRILLIANCY_WINNER',
 ]);
 
 function cloneTournament(t: Tournament): Tournament {
@@ -82,7 +143,8 @@ function cloneTournament(t: Tournament): Tournament {
 function finalizeMatchFromChess(
   matches: Record<string, MatchGame>,
   match: MatchGame,
-  chess: Chess
+  chess: Chess,
+  playersMap: Map<string, Player>
 ): boolean {
   if (!chess.isGameOver()) return false;
 
@@ -96,7 +158,8 @@ function finalizeMatchFromChess(
       winnerId,
       winnerColor,
       'checkmate',
-      winnerColor === 'w' ? '1-0' : '0-1'
+      winnerColor === 'w' ? '1-0' : '0-1',
+      playersMap
     );
     return true;
   }
@@ -107,8 +170,7 @@ function finalizeMatchFromChess(
   else if (chess.isDraw()) reason = 'fifty_move';
 
   if (match.isArmageddon && match.blackId) {
-    // Black wins draws in Armageddon!
-    advanceMatchWinner(matches, match.id, match.blackId, 'b', 'armageddon_draw', '0-1 (Armageddon Draw Odds)');
+    advanceMatchWinner(matches, match.id, match.blackId, 'b', 'armageddon_draw', '0-1 (Armageddon Draw)', playersMap);
   } else {
     match.status = 'finished';
     match.winnerId = null;
@@ -118,6 +180,7 @@ function finalizeMatchFromChess(
     match.endedAt = Date.now();
     match.lastMoveAt = null;
     match.drawOfferFrom = null;
+    match.takebackOfferFrom = null;
   }
   return true;
 }
@@ -127,23 +190,46 @@ function resetGameBoard(match: MatchGame, swapColors: boolean, armageddon?: bool
     const tmp = match.whiteId;
     match.whiteId = match.blackId;
     match.blackId = tmp;
+    const tmpB = match.whiteBaseMs;
+    const tmpI = match.whiteIncrementMs;
+    match.whiteBaseMs = match.blackBaseMs;
+    match.whiteIncrementMs = match.blackIncrementMs;
+    match.blackBaseMs = tmpB;
+    match.blackIncrementMs = tmpI;
   }
   if (armageddon) {
     match.isArmageddon = true;
+    match.whiteBaseMs = 300_000;
+    match.whiteIncrementMs = 0;
+    match.blackBaseMs = 240_000;
+    match.blackIncrementMs = 0;
+    match.oddsLabel = 'Armageddon 5+0 vs 4+0';
     match.timeControl = {
       id: 'armageddon',
-      label: 'Armageddon 5 | 4',
+      label: 'Armageddon 5+0 vs 4+0',
       category: 'Custom',
       baseMs: 300_000,
       incrementMs: 0,
     };
-    match.whiteClockMs = 300_000;
-    match.blackClockMs = 240_000;
   } else {
     match.isArmageddon = false;
-    match.whiteClockMs = match.timeControl.baseMs;
-    match.blackClockMs = match.timeControl.baseMs;
+    match.oddsLabel = formatTimeOddsLabel(
+      match.whiteBaseMs,
+      match.whiteIncrementMs,
+      match.blackBaseMs,
+      match.blackIncrementMs
+    );
+    match.timeControl = {
+      id: `${Math.round(match.whiteBaseMs / 60000)}+${Math.round(match.whiteIncrementMs / 1000)}_vs_${Math.round(match.blackBaseMs / 60000)}+${Math.round(match.blackIncrementMs / 1000)}`,
+      label: match.oddsLabel,
+      category: 'Custom',
+      baseMs: match.whiteBaseMs,
+      incrementMs: match.whiteIncrementMs,
+    };
   }
+
+  match.whiteClockMs = match.whiteBaseMs;
+  match.blackClockMs = match.blackBaseMs;
   match.fen = START_FEN;
   match.moves = [];
   match.pgn = '';
@@ -163,7 +249,7 @@ function resetGameBoard(match: MatchGame, swapColors: boolean, armageddon?: bool
   match.status = match.whiteId && match.blackId ? 'waiting' : 'pending';
 }
 
-function checkSuspiciousTiming(match: MatchGame, playerId: string, color: Color) {
+function checkSuspiciousTiming(match: MatchGame, playerId: string, color: Color, player: Player | undefined) {
   const playerMoves = match.moves.filter((m) => m.color === color && m.ply > 8 && m.thinkMs > 500);
   if (playerMoves.length < 8) return;
   const recent = playerMoves.slice(-8).map((m) => m.thinkMs);
@@ -171,8 +257,7 @@ function checkSuspiciousTiming(match: MatchGame, playerId: string, color: Color)
   if (mean < 2000) return;
   const variance = recent.reduce((s, v) => s + (v - mean) ** 2, 0) / recent.length;
   const stdDev = Math.sqrt(variance);
-  const cv = stdDev / mean; // coefficient of variation
-  // Suspiciously metronomic pace (very low variance over 8 non-trivial moves)
+  const cv = stdDev / mean;
   if (cv < 0.14) {
     const alreadyFlagged = match.integrityEvents.some(
       (e) => e.playerId === playerId && e.type === 'suspicious_timing' && match.moves.length - e.ply < 12
@@ -185,9 +270,11 @@ function checkSuspiciousTiming(match: MatchGame, playerId: string, color: Color)
         type: 'suspicious_timing',
         severity: 'warn',
         message: `Unusually steady move timing (~${(mean / 1000).toFixed(1)}s/move over last 8 moves)`,
+        suspicionDelta: 15,
         timestamp: Date.now(),
         ply: match.moves.length,
       });
+      if (player) player.suspicionScore = (player.suspicionScore || 0) + 15;
     }
   }
 }
@@ -195,14 +282,71 @@ function checkSuspiciousTiming(match: MatchGame, playerId: string, color: Color)
 export function applyTournamentAction(
   current: Tournament,
   action: TournamentAction,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  actor?: ActionActor
 ): { tournament: Tournament; error?: string } {
+  // Strictly validate role permissions when actor is provided
+  if (actor) {
+    const actorEmail = normalizeEmail(actor.email);
+    const isAuthorizedHost =
+      actor.role === 'host' || (actorEmail && isHostEmail(actorEmail, current));
+
+    if (HOST_ONLY_ACTIONS.has(action.type) && !isAuthorizedHost) {
+      return { tournament: current, error: 'Host authorization required for this action.' };
+    }
+
+    // Block banned / suspended players from any player action
+    if (actor.playerId) {
+      const actingPlayer = current.players.find((p) => p.id === actor.playerId);
+      if (isPlayerBannedOrDQ(actingPlayer, current)) {
+        return { tournament: current, error: 'Account permanently banned for Fair Play violation.' };
+      }
+      if (
+        actingPlayer?.disciplineStatus === 'suspended' &&
+        (action.type === 'PLAYER_READY' || action.type === 'MAKE_MOVE')
+      ) {
+        return { tournament: current, error: 'Your account is currently suspended by the Host.' };
+      }
+    }
+
+    // Prevent impersonation on player-scoped actions
+    if (
+      action.type === 'MAKE_MOVE' ||
+      action.type === 'PLAYER_READY' ||
+      action.type === 'RESIGN' ||
+      action.type === 'OFFER_DRAW' ||
+      action.type === 'RESPOND_DRAW' ||
+      action.type === 'REQUEST_TAKEBACK' ||
+      action.type === 'RESPOND_TAKEBACK'
+    ) {
+      if (!isAuthorizedHost && action.playerId !== actor.playerId) {
+        return { tournament: current, error: 'You can only act in matches assigned to your own email.' };
+      }
+    }
+  }
+
   const t = cloneTournament(current);
+  t.bans = t.bans || {};
+  const playersMap = new Map(t.players.map((p) => [p.id, p]));
 
   switch (action.type) {
     case 'UPDATE_META': {
       if (action.name !== undefined) t.name = action.name.trim() || t.name;
       if (action.subtitle !== undefined) t.subtitle = action.subtitle.trim();
+      if (action.datesLabel !== undefined) t.datesLabel = action.datesLabel.trim();
+      if (action.startIso !== undefined) t.startIso = action.startIso;
+      if (action.endIso !== undefined) t.endIso = action.endIso;
+      if (action.googleFormUrl !== undefined) t.googleFormUrl = action.googleFormUrl.trim();
+      if (action.appsScriptUrl !== undefined) t.appsScriptUrl = action.appsScriptUrl.trim();
+      if (action.hostEmails) {
+        t.hostEmails = Array.from(new Set(action.hostEmails.map(normalizeEmail).filter(Boolean)));
+      }
+      if (action.entryFeePaid !== undefined && action.entryFeePaid > 0) {
+        t.entryFeePaid = Math.round(action.entryFeePaid);
+      }
+      if (action.roundRobinLegs === 1 || action.roundRobinLegs === 2) {
+        t.roundRobinLegs = action.roundRobinLegs;
+      }
       if (action.defaultTimeControl) t.defaultTimeControl = action.defaultTimeControl;
       if (action.proctorPolicy) t.proctorPolicy = action.proctorPolicy;
       if (action.includeThirdPlace !== undefined) t.includeThirdPlace = action.includeThirdPlace;
@@ -211,69 +355,92 @@ export function applyTournamentAction(
       break;
     }
 
-    case 'SET_PRIZES': {
-      t.prizes = action.prizes;
-      break;
-    }
-
-    case 'TOGGLE_PRIZE_PAID': {
-      t.prizes = t.prizes.map((p) => (p.id === action.prizeId ? { ...p, paid: action.paid } : p));
-      break;
-    }
-
     case 'ADD_PLAYER': {
       const name = action.name.trim();
-      if (!name) return { tournament: current, error: 'Player name cannot be empty.' };
-      if (t.started) return { tournament: current, error: 'Cannot add players after tournament starts.' };
-      t.players.push(createPlayer(name, t.players.length + 1));
-      const b = generateKnockoutBracket({
-        tournamentId: t.id,
-        players: t.players,
-        defaultTimeControl: t.defaultTimeControl,
-        proctorPolicy: t.proctorPolicy,
-        includeThirdPlace: t.includeThirdPlace,
+      const email = normalizeEmail(action.email);
+      if (!name || !email) return { tournament: current, error: 'Name and registered Email ID are required.' };
+      if (t.players.some((p) => normalizeEmail(p.email) === email)) {
+        return { tournament: current, error: `Player with email ${email} already exists.` };
+      }
+      const p = createPlayer({
+        name,
+        email,
+        className: action.className,
+        elo: action.elo,
+        entryTier: action.entryTier,
+        paymentRef: action.paymentRef,
+        seed: t.players.length + 1,
       });
-      t.matches = b.matches;
-      t.totalRounds = b.totalRounds;
-      t.players = b.players;
+      // Re-apply ban if previously banned by email
+      const banKey = emailToDocKey(email);
+      if (t.bans[banKey]) {
+        p.disciplineStatus = t.bans[banKey].status;
+        p.disciplineReason = t.bans[banKey].reason;
+        p.disciplineAt = t.bans[banKey].issuedAt;
+      }
+      t.players.push(p);
       break;
     }
 
-    case 'BULK_ADD_PLAYERS': {
-      if (t.started) return { tournament: current, error: 'Cannot edit roster after tournament starts.' };
-      const cleaned = action.names.map((n) => n.trim()).filter(Boolean);
-      for (const name of cleaned) {
-        t.players.push(createPlayer(name, t.players.length + 1));
+    case 'SYNC_SHEET_PLAYERS': {
+      if (!Array.isArray(action.rows)) break;
+      const byEmail = new Map(t.players.map((p) => [normalizeEmail(p.email), p]));
+      for (const row of action.rows) {
+        const email = normalizeEmail(row.email);
+        if (!email || !row.name?.trim()) continue;
+        const existing = byEmail.get(email);
+        if (existing) {
+          existing.name = row.name.trim();
+          if (row.className) existing.className = row.className.trim();
+          if (Number.isFinite(row.elo) && row.elo >= 100) existing.elo = Math.round(row.elo);
+          if (action.overwriteExistingTier !== false && row.entryTier) {
+            existing.entryTier = row.entryTier;
+          }
+          if (row.paymentRef) existing.paymentRef = row.paymentRef;
+          existing.syncedFromSheet = true;
+        } else {
+          const created = createPlayer({
+            name: row.name.trim(),
+            email,
+            className: row.className,
+            elo: row.elo,
+            entryTier: row.entryTier,
+            paymentRef: row.paymentRef,
+            seed: t.players.length + 1,
+            syncedFromSheet: true,
+          });
+          const banKey = emailToDocKey(email);
+          if (t.bans[banKey]) {
+            created.disciplineStatus = t.bans[banKey].status;
+            created.disciplineReason = t.bans[banKey].reason;
+            created.disciplineAt = t.bans[banKey].issuedAt;
+          }
+          t.players.push(created);
+          byEmail.set(email, created);
+        }
       }
-      const b = generateKnockoutBracket({
-        tournamentId: t.id,
-        players: t.players,
-        defaultTimeControl: t.defaultTimeControl,
-        proctorPolicy: t.proctorPolicy,
-        includeThirdPlace: t.includeThirdPlace,
-      });
-      t.matches = b.matches;
-      t.totalRounds = b.totalRounds;
-      t.players = b.players;
+      // Re-seed by Elo desc
+      t.players.sort((a, b) => b.elo - a.elo || a.name.localeCompare(b.name));
+      t.players.forEach((p, idx) => { p.seed = idx + 1; });
       break;
     }
 
     case 'REMOVE_PLAYER': {
-      if (t.started) return { tournament: current, error: 'Cannot remove players after tournament starts.' };
-      if (t.players.length <= 2) return { tournament: current, error: 'Need at least 2 players.' };
+      const hasPlayed = Object.values(t.matches).some(
+        (m) => (m.whiteId === action.playerId || m.blackId === action.playerId) && m.moves.length > 0
+      );
+      if (hasPlayed) {
+        return { tournament: current, error: 'Player already has played games. Ban/Disqualify instead of deleting.' };
+      }
       t.players = t.players
         .filter((p) => p.id !== action.playerId)
         .map((p, i) => ({ ...p, seed: i + 1 }));
-      const b = generateKnockoutBracket({
-        tournamentId: t.id,
-        players: t.players,
-        defaultTimeControl: t.defaultTimeControl,
-        proctorPolicy: t.proctorPolicy,
-        includeThirdPlace: t.includeThirdPlace,
-      });
-      t.matches = b.matches;
-      t.totalRounds = b.totalRounds;
-      t.players = b.players;
+      // Remove any unplayed league matches involving removed player
+      for (const [mid, m] of Object.entries(t.matches)) {
+        if ((m.whiteId === action.playerId || m.blackId === action.playerId) && m.status === 'pending') {
+          delete t.matches[mid];
+        }
+      }
       break;
     }
 
@@ -283,90 +450,190 @@ export function applyTournamentAction(
         return {
           ...p,
           name: action.name !== undefined ? action.name.trim() || p.name : p.name,
-          emoji: action.emoji !== undefined ? action.emoji : p.emoji,
-          avatarColor: action.avatarColor !== undefined ? action.avatarColor : p.avatarColor,
+          email: action.email !== undefined ? normalizeEmail(action.email) || p.email : p.email,
+          className: action.className !== undefined ? action.className.trim() || p.className : p.className,
+          elo: action.elo !== undefined && Number.isFinite(action.elo) ? Math.max(100, Math.min(3500, Math.round(action.elo))) : p.elo,
+          entryTier: action.entryTier !== undefined ? action.entryTier : p.entryTier,
+          paymentRef: action.paymentRef !== undefined ? action.paymentRef.trim() : p.paymentRef,
         };
       });
       break;
     }
 
-    case 'MOVE_SEED': {
-      if (t.started) return { tournament: current, error: 'Bracket is locked while tournament is live.' };
-      const sorted = [...t.players].sort((a, b) => a.seed - b.seed);
-      const idx = sorted.findIndex((p) => p.id === action.playerId);
-      if (idx === -1) break;
-      const targetIdx = action.direction === 'up' ? idx - 1 : idx + 1;
-      if (targetIdx < 0 || targetIdx >= sorted.length) break;
-      [sorted[idx], sorted[targetIdx]] = [sorted[targetIdx], sorted[idx]];
-      const reseeded = sorted.map((p, i) => ({ ...p, seed: i + 1 }));
-      const b = generateKnockoutBracket({
-        tournamentId: t.id,
-        players: reseeded,
-        defaultTimeControl: t.defaultTimeControl,
-        proctorPolicy: t.proctorPolicy,
-        includeThirdPlace: t.includeThirdPlace,
-      });
-      t.matches = b.matches;
-      t.totalRounds = b.totalRounds;
-      t.players = b.players;
+    case 'TOGGLE_PLAYER_PAID': {
+      const p = playersMap.get(action.playerId);
+      if (!p) return { tournament: current, error: 'Player not found.' };
+      p.entryTier = action.entryTier;
       break;
     }
 
-    case 'REBUILD_BRACKET': {
-      const b = generateKnockoutBracket({
+    case 'LINK_PLAYER_UID': {
+      const email = normalizeEmail(action.email);
+      const p = t.players.find((x) => x.id === action.playerId || normalizeEmail(x.email) === email);
+      if (p) {
+        p.uid = action.uid;
+        const banKey = emailToDocKey(email);
+        if (t.bans[banKey] && !t.bans[banKey].uid) {
+          t.bans[banKey].uid = action.uid;
+        }
+      }
+      break;
+    }
+
+    case 'BUILD_LEAGUE_SCHEDULE': {
+      const activePlayers = t.players.filter((p) => !isPlayerBannedOrDQ(p, t));
+      if (activePlayers.length < 2) {
+        return { tournament: current, error: 'Need at least 2 active players to build a Round-Robin schedule.' };
+      }
+      const sched = generateBergerRoundRobin({
         tournamentId: t.id,
-        players: t.players,
+        players: activePlayers,
+        legs: action.legs,
         defaultTimeControl: t.defaultTimeControl,
         proctorPolicy: t.proctorPolicy,
-        includeThirdPlace: t.includeThirdPlace,
-        shuffle: action.shuffle,
+        autoOdds: action.autoOdds !== false,
+        shuffle: Boolean(action.shuffle),
       });
-      t.matches = b.matches;
-      t.totalRounds = b.totalRounds;
-      t.players = b.players;
-      t.started = false;
+      // Keep banned players in roster for records
+      const bannedPlayers = t.players.filter((p) => isPlayerBannedOrDQ(p, t));
+      t.players = [...sched.players, ...bannedPlayers.map((p, idx) => ({ ...p, seed: sched.players.length + idx + 1 }))];
+      t.matches = sched.matches;
+      t.totalRounds = sched.totalRounds;
+      t.roundRobinLegs = action.legs;
+      t.playoffsSeeded = false;
       t.completed = false;
       t.championId = null;
       t.runnerUpId = null;
       t.thirdPlaceId = null;
       t.proctorStatuses = {};
+      t.stage = 'league';
+      t.started = false;
       break;
     }
 
-    case 'SWAP_MATCH_PLAYERS': {
-      const mA = t.matches[action.matchAId];
-      const mB = t.matches[action.matchBId];
-      if (!mA || !mB) return { tournament: current, error: 'Match not found.' };
-      if (mA.status === 'live' || mB.status === 'live') {
-        return { tournament: current, error: 'Cannot swap players in a live game.' };
+    case 'AUTO_APPLY_TIME_ODDS': {
+      for (const m of Object.values(t.matches)) {
+        if (m.status === 'live' || m.status === 'finished') continue;
+        if (!m.whiteId || !m.blackId) continue;
+        const wp = playersMap.get(m.whiteId);
+        const bp = playersMap.get(m.blackId);
+        if (!wp || !bp) continue;
+        const sug = suggestTimeOdds(wp.elo, bp.elo);
+        m.whiteBaseMs = sug.whiteBaseMs;
+        m.whiteIncrementMs = sug.whiteIncrementMs;
+        m.blackBaseMs = sug.blackBaseMs;
+        m.blackIncrementMs = sug.blackIncrementMs;
+        m.whiteClockMs = sug.whiteBaseMs;
+        m.blackClockMs = sug.blackBaseMs;
+        m.oddsLabel = sug.label;
+        m.timeControl = {
+          id: `${Math.round(sug.whiteBaseMs / 60000)}+${Math.round(sug.whiteIncrementMs / 1000)}_vs_${Math.round(sug.blackBaseMs / 60000)}+${Math.round(sug.blackIncrementMs / 1000)}`,
+          label: sug.label,
+          category: 'Custom',
+          baseMs: sug.whiteBaseMs,
+          incrementMs: sug.whiteIncrementMs,
+        };
       }
-      const pA = action.slotA === 'white' ? mA.whiteId : mA.blackId;
-      const pB = action.slotB === 'white' ? mB.whiteId : mB.blackId;
-      if (action.slotA === 'white') mA.whiteId = pB;
-      else mA.blackId = pB;
-      if (action.slotB === 'white') mB.whiteId = pA;
-      else mB.blackId = pA;
+      break;
+    }
+
+    case 'SEED_PLAYOFFS': {
+      const { top4PlayoffSeeds } = computeStandingsAndPrizePool(t);
+      if (top4PlayoffSeeds.length < 2) {
+        return { tournament: current, error: 'Need at least 2 eligible (non-DQ) players to seed Playoffs.' };
+      }
+      // Remove any previous unstarted playoffs before re-seeding
+      for (const [mid, m] of Object.entries(t.matches)) {
+        if (m.stage === 'playoffs') {
+          if (m.status === 'live') return { tournament: current, error: 'Cannot re-seed while a playoff match is live.' };
+          delete t.matches[mid];
+        }
+      }
+      const leagueRounds = Object.values(t.matches)
+        .filter((m) => m.stage === 'league')
+        .reduce((max, m) => Math.max(max, m.round), 0);
+      const pfMatches = generateTop4Playoffs({
+        tournamentId: t.id,
+        topSeeds: top4PlayoffSeeds,
+        baseRoundOffset: leagueRounds,
+        defaultTimeControl: t.defaultTimeControl,
+        proctorPolicy: t.proctorPolicy,
+        includeThirdPlace: action.includeThirdPlace ?? t.includeThirdPlace,
+        autoOdds: action.autoOdds !== false,
+      });
+      t.matches = { ...t.matches, ...pfMatches };
+      t.totalRounds = leagueRounds + (top4PlayoffSeeds.length >= 4 ? 2 : 1);
+      t.playoffsSeeded = true;
+      t.stage = 'playoffs';
+      t.started = true;
+      break;
+    }
+
+    case 'RESET_ALL_MATCHES': {
+      t.matches = {};
+      t.totalRounds = 0;
+      t.started = false;
+      t.playoffsSeeded = false;
+      t.completed = false;
+      t.championId = null;
+      t.runnerUpId = null;
+      t.thirdPlaceId = null;
+      t.brilliancyWinnerId = null;
+      t.brilliancyWinnerAwardId = null;
+      t.brilliancyPaid = false;
+      t.proctorStatuses = {};
+      t.stage = 'registration';
       break;
     }
 
     case 'START_TOURNAMENT': {
-      if (t.players.length < 2) return { tournament: current, error: 'Add at least 2 players to start.' };
+      if (t.players.length < 2) return { tournament: current, error: 'Add or sync at least 2 players first.' };
+      if (Object.keys(t.matches).length === 0) {
+        const sched = generateBergerRoundRobin({
+          tournamentId: t.id,
+          players: t.players.filter((p) => !isPlayerBannedOrDQ(p, t)),
+          legs: t.roundRobinLegs,
+          defaultTimeControl: t.defaultTimeControl,
+          proctorPolicy: t.proctorPolicy,
+          autoOdds: true,
+        });
+        t.matches = sched.matches;
+        t.totalRounds = sched.totalRounds;
+      }
       t.started = true;
+      t.stage = t.playoffsSeeded ? 'playoffs' : 'league';
       break;
     }
 
     case 'CONFIGURE_MATCH': {
       const m = t.matches[action.matchId];
       if (!m) return { tournament: current, error: 'Match not found.' };
-      if (action.timeControl && m.status !== 'live') {
-        m.timeControl = action.timeControl;
-        m.whiteClockMs = action.timeControl.baseMs;
-        m.blackClockMs = action.timeControl.baseMs;
-      }
-      if (action.isArmageddon && m.status !== 'live') {
-        m.isArmageddon = true;
-        m.whiteClockMs = 300_000;
-        m.blackClockMs = 240_000;
+      if (m.status !== 'live') {
+        if (action.whiteBaseMs !== undefined) {
+          m.whiteBaseMs = Math.max(30_000, action.whiteBaseMs);
+          m.whiteClockMs = m.whiteBaseMs;
+        }
+        if (action.whiteIncrementMs !== undefined) {
+          m.whiteIncrementMs = Math.max(0, action.whiteIncrementMs);
+        }
+        if (action.blackBaseMs !== undefined) {
+          m.blackBaseMs = Math.max(30_000, action.blackBaseMs);
+          m.blackClockMs = m.blackBaseMs;
+        }
+        if (action.blackIncrementMs !== undefined) {
+          m.blackIncrementMs = Math.max(0, action.blackIncrementMs);
+        }
+        m.isArmageddon = Boolean(action.isArmageddon);
+        m.oddsLabel = m.isArmageddon
+          ? 'Armageddon 5+0 vs 4+0'
+          : formatTimeOddsLabel(m.whiteBaseMs, m.whiteIncrementMs, m.blackBaseMs, m.blackIncrementMs);
+        m.timeControl = {
+          id: `${Math.round(m.whiteBaseMs / 60000)}+${Math.round(m.whiteIncrementMs / 1000)}_vs_${Math.round(m.blackBaseMs / 60000)}+${Math.round(m.blackIncrementMs / 1000)}`,
+          label: m.oddsLabel,
+          category: 'Custom',
+          baseMs: m.whiteBaseMs,
+          incrementMs: m.whiteIncrementMs,
+        };
       }
       if (action.proctorPolicy) m.proctorPolicy = action.proctorPolicy;
       if (action.whiteId !== undefined) m.whiteId = action.whiteId;
@@ -381,6 +648,15 @@ export function applyTournamentAction(
       const tmp = m.whiteId;
       m.whiteId = m.blackId;
       m.blackId = tmp;
+      const tmpB = m.whiteBaseMs;
+      const tmpI = m.whiteIncrementMs;
+      m.whiteBaseMs = m.blackBaseMs;
+      m.whiteIncrementMs = m.blackIncrementMs;
+      m.blackBaseMs = tmpB;
+      m.blackIncrementMs = tmpI;
+      m.whiteClockMs = m.whiteBaseMs;
+      m.blackClockMs = m.blackBaseMs;
+      m.oddsLabel = formatTimeOddsLabel(m.whiteBaseMs, m.whiteIncrementMs, m.blackBaseMs, m.blackIncrementMs);
       break;
     }
 
@@ -388,6 +664,9 @@ export function applyTournamentAction(
       const m = t.matches[action.matchId];
       if (!m) return { tournament: current, error: 'Match not found.' };
       if (!m.whiteId || !m.blackId) return { tournament: current, error: 'Both players must be assigned first.' };
+      if (isPlayerBannedOrDQ(playersMap.get(m.whiteId), t) || isPlayerBannedOrDQ(playersMap.get(m.blackId), t)) {
+        return { tournament: current, error: 'Cannot open a match with a disqualified player.' };
+      }
       if (m.status === 'pending') {
         m.status = 'waiting';
         m.whiteReady = false;
@@ -400,13 +679,17 @@ export function applyTournamentAction(
     case 'PLAYER_READY': {
       const m = t.matches[action.matchId];
       if (!m || m.status === 'finished') break;
+      const p = playersMap.get(action.playerId);
+      if (isPlayerBannedOrDQ(p, t)) return { tournament: current, error: 'Banned player cannot check in.' };
+      if (p?.disciplineStatus === 'suspended') return { tournament: current, error: 'Suspended player cannot check in.' };
+
       if (m.whiteId === action.playerId) m.whiteReady = action.ready;
       if (m.blackId === action.playerId) m.blackReady = action.ready;
       if (m.status === 'pending') m.status = 'waiting';
       if (m.status === 'waiting' && m.whiteReady && m.blackReady && m.whiteId && m.blackId) {
         m.status = 'live';
         m.startedAt = nowMs;
-        m.lastMoveAt = null; // clock begins ticking after first move (or immediately on move 1!)
+        m.lastMoveAt = null;
       }
       break;
     }
@@ -426,6 +709,10 @@ export function applyTournamentAction(
     case 'PAUSE_MATCH': {
       const m = t.matches[action.matchId];
       if (!m || m.status !== 'live') break;
+      // Allow Host OR active participant triggering anti-cheat monitor block pause
+      if (actor && actor.role === 'player' && m.whiteId !== actor.playerId && m.blackId !== actor.playerId) {
+        return { tournament: current, error: 'Not authorized to pause this match.' };
+      }
       if (m.lastMoveAt && m.moves.length > 0) {
         const elapsed = Math.max(0, nowMs - m.lastMoveAt);
         if (m.turn === 'w') m.whiteClockMs = Math.max(0, m.whiteClockMs - elapsed);
@@ -434,6 +721,19 @@ export function applyTournamentAction(
       m.pausedRemainingMs = { w: m.whiteClockMs, b: m.blackClockMs };
       m.lastMoveAt = null;
       m.status = 'paused';
+      if (action.reason && actor?.playerId) {
+        m.integrityEvents.push({
+          id: uid('ev'),
+          matchId: m.id,
+          playerId: actor.playerId,
+          type: 'screen_not_monitor',
+          severity: 'critical',
+          message: action.reason,
+          suspicionDelta: 0,
+          timestamp: nowMs,
+          ply: m.moves.length,
+        });
+      }
       break;
     }
 
@@ -459,15 +759,14 @@ export function applyTournamentAction(
       const chess = new Chess(m.fen);
       const elapsed = m.lastMoveAt && m.moves.length > 0 ? Math.max(0, nowMs - m.lastMoveAt) : 0;
 
-      // Check timeout before applying move
       if (m.turn === 'w' && m.whiteClockMs - elapsed <= 0) {
         m.whiteClockMs = 0;
-        advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'timeout', '0-1');
+        advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'timeout', '0-1', playersMap);
         break;
       }
       if (m.turn === 'b' && m.blackClockMs - elapsed <= 0) {
         m.blackClockMs = 0;
-        advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'timeout', '1-0');
+        advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'timeout', '1-0', playersMap);
         break;
       }
 
@@ -484,10 +783,12 @@ export function applyTournamentAction(
       if (!moved) return { tournament: current, error: 'Illegal move.' };
 
       const moverColor: Color = moved.color;
+      const whiteInc = m.whiteIncrementMs ?? m.timeControl.incrementMs ?? 0;
+      const blackInc = m.blackIncrementMs ?? m.timeControl.incrementMs ?? 0;
       if (moverColor === 'w') {
-        m.whiteClockMs = Math.max(0, m.whiteClockMs - elapsed) + (m.moves.length > 0 ? m.timeControl.incrementMs : 0);
+        m.whiteClockMs = Math.max(0, m.whiteClockMs - elapsed) + (m.moves.length > 0 ? whiteInc : 0);
       } else {
-        m.blackClockMs = Math.max(0, m.blackClockMs - elapsed) + m.timeControl.incrementMs;
+        m.blackClockMs = Math.max(0, m.blackClockMs - elapsed) + blackInc;
       }
 
       m.fen = chess.fen();
@@ -511,20 +812,21 @@ export function applyTournamentAction(
         blackClockMs: m.blackClockMs,
       });
 
-      // Build clean PGN with headers
       const pgnChess = new Chess();
-      for (const mv of m.moves) pgnChess.move({ from: mv.from, to: mv.to, promotion: mv.promotion as 'q' | 'r' | 'b' | 'n' | undefined });
-      const wName = t.players.find((p) => p.id === m.whiteId)?.name || 'White';
-      const bName = t.players.find((p) => p.id === m.blackId)?.name || 'Black';
+      for (const mv of m.moves) {
+        pgnChess.move({ from: mv.from, to: mv.to, promotion: mv.promotion as 'q' | 'r' | 'b' | 'n' | undefined });
+      }
+      const wName = playersMap.get(m.whiteId || '')?.name || 'White';
+      const bName = playersMap.get(m.blackId || '')?.name || 'Black';
       pgnChess.setHeader('Event', t.name);
       pgnChess.setHeader('Round', m.roundName);
       pgnChess.setHeader('White', wName);
       pgnChess.setHeader('Black', bName);
-      pgnChess.setHeader('TimeControl', `${m.timeControl.baseMs / 1000}+${m.timeControl.incrementMs / 1000}`);
+      pgnChess.setHeader('TimeControl', m.oddsLabel || m.timeControl.label);
       m.pgn = pgnChess.pgn();
 
-      checkSuspiciousTiming(m, action.playerId, moverColor);
-      finalizeMatchFromChess(t.matches, m, chess);
+      checkSuspiciousTiming(m, action.playerId, moverColor, playersMap.get(action.playerId));
+      finalizeMatchFromChess(t.matches, m, chess, playersMap);
       break;
     }
 
@@ -542,10 +844,9 @@ export function applyTournamentAction(
       const responderColor: Color | null =
         m.whiteId === action.playerId ? 'w' : m.blackId === action.playerId ? 'b' : null;
       if (!responderColor || responderColor === m.drawOfferFrom) break;
-
       if (action.accept) {
         if (m.isArmageddon && m.blackId) {
-          advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'armageddon_draw', '0-1 (Draw Odds)');
+          advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'armageddon_draw', '0-1 (Draw Odds)', playersMap);
         } else {
           m.status = 'finished';
           m.winnerId = null;
@@ -563,18 +864,12 @@ export function applyTournamentAction(
     }
 
     case 'REQUEST_TAKEBACK': {
-      if (t.allowTakebacks === false) {
-        return { tournament: current, error: 'Takebacks are disabled by the host.' };
-      }
+      if (!t.allowTakebacks) return { tournament: current, error: 'Takebacks are disabled by the host.' };
       const m = t.matches[action.matchId];
       if (!m || m.status !== 'live' || m.moves.length === 0) break;
       const color: Color | null =
         m.whiteId === action.playerId ? 'w' : m.blackId === action.playerId ? 'b' : null;
-      if (!color) break;
-      const hasMoved = m.moves.some((mv) => mv.color === color);
-      if (!hasMoved) {
-        return { tournament: current, error: 'You have not made a move to take back yet.' };
-      }
+      if (!color || !m.moves.some((mv) => mv.color === color)) break;
       m.takebackOfferFrom = color;
       break;
     }
@@ -585,36 +880,24 @@ export function applyTournamentAction(
       const responderColor: Color | null =
         m.whiteId === action.playerId ? 'w' : m.blackId === action.playerId ? 'b' : null;
       if (!responderColor || responderColor === m.takebackOfferFrom) break;
-
       const requester = m.takebackOfferFrom;
       m.takebackOfferFrom = null;
       if (!action.accept) break;
-
-      // Pop back until the requester's last move is undone (1 ply if it's responder's turn, 2 plies if responder already replied)
       const lastMove = m.moves[m.moves.length - 1];
       if (!lastMove) break;
       const popCount = lastMove.color === requester ? 1 : m.moves.length >= 2 ? 2 : 1;
       m.moves = m.moves.slice(0, Math.max(0, m.moves.length - popCount));
-
       const replay = new Chess();
       for (const mv of m.moves) {
         replay.move({ from: mv.from, to: mv.to, promotion: mv.promotion as 'q' | 'r' | 'b' | 'n' | undefined });
       }
-      const wName = t.players.find((p) => p.id === m.whiteId)?.name || 'White';
-      const bName = t.players.find((p) => p.id === m.blackId)?.name || 'Black';
-      replay.setHeader('Event', t.name);
-      replay.setHeader('Round', m.roundName);
-      replay.setHeader('White', wName);
-      replay.setHeader('Black', bName);
-
       m.fen = replay.fen();
       m.turn = replay.turn();
       m.pgn = m.moves.length ? replay.pgn() : '';
       m.drawOfferFrom = null;
-
       if (m.moves.length === 0) {
-        m.whiteClockMs = m.isArmageddon ? 300_000 : m.timeControl.baseMs;
-        m.blackClockMs = m.isArmageddon ? 240_000 : m.timeControl.baseMs;
+        m.whiteClockMs = m.whiteBaseMs;
+        m.blackClockMs = m.blackBaseMs;
         m.lastMoveAt = null;
       } else {
         const prev = m.moves[m.moves.length - 1];
@@ -629,9 +912,9 @@ export function applyTournamentAction(
       const m = t.matches[action.matchId];
       if (!m || (m.status !== 'live' && m.status !== 'paused')) break;
       if (m.whiteId === action.playerId) {
-        advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'resignation', '0-1');
+        advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'resignation', '0-1', playersMap);
       } else if (m.blackId === action.playerId) {
-        advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'resignation', '1-0');
+        advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'resignation', '1-0', playersMap);
       }
       break;
     }
@@ -642,10 +925,10 @@ export function applyTournamentAction(
       const elapsed = Math.max(0, nowMs - m.lastMoveAt);
       if (m.turn === 'w' && m.whiteClockMs - elapsed <= 0) {
         m.whiteClockMs = 0;
-        advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'timeout', '0-1');
+        advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'timeout', '0-1', playersMap);
       } else if (m.turn === 'b' && m.blackClockMs - elapsed <= 0) {
         m.blackClockMs = 0;
-        advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'timeout', '1-0');
+        advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'timeout', '1-0', playersMap);
       }
       break;
     }
@@ -670,7 +953,8 @@ export function applyTournamentAction(
           action.winnerId,
           wc,
           action.reason || 'host_decision',
-          action.resultText || (wc === 'w' ? '1-0 (Host)' : '0-1 (Host)')
+          action.resultText || (wc === 'w' ? '1-0 (Host)' : '0-1 (Host)'),
+          playersMap
         );
       }
       break;
@@ -690,7 +974,7 @@ export function applyTournamentAction(
           winnerId: m.winnerId,
           resultText: m.resultText || '½-½',
           endReason: m.endReason,
-          timeControlLabel: m.timeControl.label,
+          timeControlLabel: m.oddsLabel || m.timeControl.label,
         });
       }
       m.gameNumber += 1;
@@ -708,38 +992,273 @@ export function applyTournamentAction(
 
     case 'UPDATE_PROCTOR_STATUS': {
       const key = `${action.status.matchId}:${action.status.playerId}`;
-      t.proctorStatuses[key] = { ...action.status, updatedAt: nowMs };
+      const prev = t.proctorStatuses[key];
+      t.proctorStatuses[key] = {
+        ...action.status,
+        warningMessage: action.status.warningMessage ?? prev?.warningMessage ?? null,
+        updatedAt: nowMs,
+      };
       break;
     }
 
     case 'ADD_INTEGRITY_EVENT': {
       const m = t.matches[action.event.matchId];
       if (!m) break;
-      m.integrityEvents = [...m.integrityEvents.slice(-80), action.event];
+      const delta = action.event.suspicionDelta ?? getSuspicionDeltaForEvent(action.event.type);
+      const ev: IntegrityEvent = { ...action.event, suspicionDelta: delta, timestamp: nowMs };
+      m.integrityEvents = [...m.integrityEvents.slice(-100), ev];
+      const p = playersMap.get(ev.playerId);
+      if (p && delta > 0) {
+        p.suspicionScore = (p.suspicionScore || 0) + delta;
+      }
       break;
     }
 
-    case 'HOST_SEND_WARNING': {
-      const m = t.matches[action.matchId];
-      if (!m) break;
-      m.integrityEvents = [
-        ...m.integrityEvents.slice(-80),
-        {
-          id: uid('ev'),
-          matchId: m.id,
-          playerId: action.playerId,
-          type: 'host_warning',
-          severity: 'critical',
-          message: action.message,
-          timestamp: nowMs,
-          ply: m.moves.length,
-        },
-      ];
-      const key = `${action.matchId}:${action.playerId}`;
-      if (t.proctorStatuses[key]) {
-        t.proctorStatuses[key].warningMessage = action.message;
-        t.proctorStatuses[key].updatedAt = nowMs;
+    case 'ISSUE_WARNING': {
+      const p = playersMap.get(action.playerId);
+      if (!p) return { tournament: current, error: 'Player not found.' };
+      const msg = action.message.trim() || 'Fair Play Warning issued by Host.';
+      p.warningsCount = (p.warningsCount || 0) + 1;
+      p.suspicionScore = (p.suspicionScore || 0) + 15;
+      if (p.disciplineStatus === 'active') p.disciplineStatus = 'warned';
+      p.disciplineReason = msg;
+      p.disciplineAt = nowMs;
+
+      const banKey = emailToDocKey(p.email || p.id);
+      t.bans[banKey] = {
+        id: banKey,
+        email: p.email,
+        uid: p.uid || null,
+        playerId: p.id,
+        playerName: p.name,
+        status: p.disciplineStatus || 'warned',
+        reason: msg,
+        warningsCount: p.warningsCount,
+        issuedBy: normalizeEmail(actor?.email) || 'host',
+        issuedAt: nowMs,
+        updatedAt: nowMs,
+      };
+
+      const targetMatch = action.matchId
+        ? t.matches[action.matchId]
+        : Object.values(t.matches).find(
+            (m) => (m.whiteId === p.id || m.blackId === p.id) && m.status !== 'finished'
+          );
+      if (targetMatch) {
+        targetMatch.integrityEvents = [
+          ...targetMatch.integrityEvents.slice(-100),
+          {
+            id: uid('ev'),
+            matchId: targetMatch.id,
+            playerId: p.id,
+            type: 'host_warning',
+            severity: 'critical',
+            message: `HOST WARNING: ${msg}`,
+            suspicionDelta: 15,
+            timestamp: nowMs,
+            ply: targetMatch.moves.length,
+          },
+        ];
+        const key = `${targetMatch.id}:${p.id}`;
+        if (t.proctorStatuses[key]) {
+          t.proctorStatuses[key].warningMessage = msg;
+          t.proctorStatuses[key].updatedAt = nowMs;
+        }
       }
+      break;
+    }
+
+    case 'SUSPEND_PLAYER': {
+      const p = playersMap.get(action.playerId);
+      if (!p) return { tournament: current, error: 'Player not found.' };
+      const reason = action.reason.trim() || 'Suspended pending Fair Play review.';
+      p.disciplineStatus = 'suspended';
+      p.disciplineReason = reason;
+      p.disciplineAt = nowMs;
+      p.suspicionScore = Math.max(p.suspicionScore || 0, 80);
+
+      const banKey = emailToDocKey(p.email || p.id);
+      t.bans[banKey] = {
+        id: banKey,
+        email: p.email,
+        uid: p.uid || null,
+        playerId: p.id,
+        playerName: p.name,
+        status: 'suspended',
+        reason,
+        warningsCount: p.warningsCount || 0,
+        issuedBy: normalizeEmail(actor?.email) || 'host',
+        issuedAt: nowMs,
+        updatedAt: nowMs,
+      };
+
+      // Pause any live match involving the suspended player immediately
+      for (const m of Object.values(t.matches)) {
+        if ((m.whiteId === p.id || m.blackId === p.id) && m.status === 'live') {
+          if (m.lastMoveAt && m.moves.length > 0) {
+            const elapsed = Math.max(0, nowMs - m.lastMoveAt);
+            if (m.turn === 'w') m.whiteClockMs = Math.max(0, m.whiteClockMs - elapsed);
+            else m.blackClockMs = Math.max(0, m.blackClockMs - elapsed);
+          }
+          m.lastMoveAt = null;
+          m.status = 'paused';
+          m.integrityEvents.push({
+            id: uid('ev'),
+            matchId: m.id,
+            playerId: p.id,
+            type: 'player_suspended',
+            severity: 'critical',
+            message: `Player suspended by Host: ${reason}`,
+            suspicionDelta: 50,
+            timestamp: nowMs,
+            ply: m.moves.length,
+          });
+        }
+      }
+      break;
+    }
+
+    case 'BAN_PLAYER': {
+      const p = playersMap.get(action.playerId);
+      if (!p) return { tournament: current, error: 'Player not found.' };
+      const reason = action.reason.trim() || 'Fair Play Violation — Cheating detected.';
+      p.disciplineStatus = 'banned';
+      p.disciplineReason = reason;
+      p.disciplineAt = nowMs;
+      p.eliminated = true;
+      p.suspicionScore = 100;
+
+      const banRec: BanRecord = {
+        id: emailToDocKey(p.email || p.id),
+        email: normalizeEmail(p.email),
+        uid: p.uid || null,
+        playerId: p.id,
+        playerName: p.name,
+        status: 'banned',
+        reason,
+        warningsCount: p.warningsCount || 0,
+        issuedBy: normalizeEmail(actor?.email) || 'host',
+        issuedAt: nowMs,
+        updatedAt: nowMs,
+      };
+      t.bans[banRec.id] = banRec;
+
+      // Immediately forfeit active match & ALL remaining scheduled matches, and strip Brilliant Move awards!
+      for (const m of Object.values(t.matches)) {
+        if (m.brilliantAward?.playerId === p.id) {
+          m.brilliantAward = null;
+        }
+        const inMatch = m.whiteId === p.id || m.blackId === p.id;
+        if (!inMatch) continue;
+        if (m.status !== 'finished') {
+          const oppId = m.whiteId === p.id ? m.blackId : m.whiteId;
+          const oppColor: Color | null = oppId ? (oppId === m.whiteId ? 'w' : 'b') : null;
+          m.integrityEvents.push({
+            id: uid('ev'),
+            matchId: m.id,
+            playerId: p.id,
+            type: 'player_banned',
+            severity: 'critical',
+            message: `DISQUALIFIED & BANNED: ${reason}`,
+            suspicionDelta: 100,
+            timestamp: nowMs,
+            ply: m.moves.length,
+          });
+          advanceMatchWinner(
+            t.matches,
+            m.id,
+            oppId,
+            oppColor,
+            'disqualification',
+            oppColor === 'w' ? '1-0 (DQ)' : oppColor === 'b' ? '0-1 (DQ)' : 'DQ',
+            playersMap
+          );
+        }
+      }
+
+      if (t.brilliancyWinnerId === p.id) {
+        t.brilliancyWinnerId = null;
+        t.brilliancyWinnerAwardId = null;
+      }
+      break;
+    }
+
+    case 'REINSTATE_PLAYER': {
+      const p = playersMap.get(action.playerId);
+      if (!p) return { tournament: current, error: 'Player not found.' };
+      p.disciplineStatus = 'active';
+      p.disciplineReason = '';
+      p.eliminated = false;
+      const banKey = emailToDocKey(p.email || p.id);
+      delete t.bans[banKey];
+      const activeMatch = Object.values(t.matches).find(
+        (m) => (m.whiteId === p.id || m.blackId === p.id) && m.status !== 'finished'
+      );
+      if (activeMatch) {
+        activeMatch.integrityEvents.push({
+          id: uid('ev'),
+          matchId: activeMatch.id,
+          playerId: p.id,
+          type: 'player_reinstated',
+          severity: 'info',
+          message: action.reason?.trim() || 'Player reinstated by Host.',
+          timestamp: nowMs,
+          ply: activeMatch.moves.length,
+        });
+      }
+      break;
+    }
+
+    case 'AWARD_BRILLIANT_MOVE': {
+      const m = t.matches[action.matchId];
+      if (!m) return { tournament: current, error: 'Match not found.' };
+      const p = playersMap.get(action.playerId);
+      if (!p) return { tournament: current, error: 'Player not found.' };
+      if (isPlayerBannedOrDQ(p, t)) {
+        return { tournament: current, error: 'Disqualified players are not eligible for Brilliant Move awards.' };
+      }
+      const color: Color = m.whiteId === p.id ? 'w' : 'b';
+      m.brilliantAward = {
+        id: uid('bril'),
+        matchId: m.id,
+        playerId: p.id,
+        playerName: p.name,
+        color,
+        ply: action.ply,
+        san: action.san,
+        note: action.note.trim() || 'Verified Brilliant Move',
+        nominatedForCash: action.nominateForCash,
+        awardedBy: normalizeEmail(actor?.email) || 'host',
+        awardedAt: nowMs,
+      };
+      break;
+    }
+
+    case 'REMOVE_BRILLIANT_AWARD': {
+      const m = t.matches[action.matchId];
+      if (!m) return { tournament: current, error: 'Match not found.' };
+      if (m.brilliantAward && t.brilliancyWinnerAwardId === m.brilliantAward.id) {
+        t.brilliancyWinnerAwardId = null;
+        t.brilliancyWinnerId = null;
+      }
+      m.brilliantAward = null;
+      break;
+    }
+
+    case 'SET_BRILLIANCY_WINNER': {
+      if (!action.playerId || !action.awardId) {
+        t.brilliancyWinnerId = null;
+        t.brilliancyWinnerAwardId = null;
+        t.brilliancyPaid = false;
+        break;
+      }
+      const p = playersMap.get(action.playerId);
+      if (!p || isPlayerBannedOrDQ(p, t)) {
+        return { tournament: current, error: 'Selected player is disqualified or not eligible.' };
+      }
+      t.brilliancyWinnerId = action.playerId;
+      t.brilliancyWinnerAwardId = action.awardId;
+      t.brilliancyPaid = Boolean(action.paid);
       break;
     }
   }
