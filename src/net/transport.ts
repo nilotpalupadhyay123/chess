@@ -46,12 +46,13 @@ export interface TournamentTransport {
   mode: TransportMode;
   getServerNow: () => number;
   createTournament: (t: Tournament) => Promise<void>;
+  ensureTournamentExists: (t: Tournament) => Promise<{ created: boolean; error?: string }>;
   subscribeTournament: (code: string, cb: TransportCallbacks) => () => void;
   dispatchAction: (
     code: string,
     action: TournamentAction,
     actor?: ActionActor
-  ) => Promise<{ ok: boolean; error?: string }>;
+  ) => Promise<{ ok: boolean; error?: string; tournament?: Tournament }>;
   sendChat: (code: string, msg: Omit<ChatMessage, 'id' | 'timestamp'>) => void;
   sendReaction: (code: string, rx: Omit<ReactionBurst, 'id' | 'timestamp'>) => void;
   sendSignal: (code: string, sig: Omit<WebRTCSignal, 'id' | 'timestamp'>) => void;
@@ -85,6 +86,14 @@ function normalizeTournamentArrays(val: Tournament): Tournament {
   }
   val.proctorStatuses = val.proctorStatuses || {};
   val.bans = val.bans || {};
+  val.removedEmails = val.removedEmails || {};
+  val.defaultTimeControl = val.defaultTimeControl || {
+    id: '10+0',
+    label: '10 | 0',
+    category: 'Rapid',
+    baseMs: 600_000,
+    incrementMs: 0,
+  };
   return val;
 }
 
@@ -128,6 +137,16 @@ function createLocalTransport(): TournamentTransport {
       store[t.code.toUpperCase()] = t;
       writeLocalStore(store);
       bc?.postMessage({ kind: 'tournament', code: t.code.toUpperCase(), tournament: t });
+    },
+
+    async ensureTournamentExists(t) {
+      const code = t.code.toUpperCase();
+      const store = readLocalStore();
+      if (store[code]) return { created: false };
+      store[code] = t;
+      writeLocalStore(store);
+      bc?.postMessage({ kind: 'tournament', code, tournament: t });
+      return { created: true };
     },
 
     subscribeTournament(rawCode, cb) {
@@ -178,7 +197,7 @@ function createLocalTransport(): TournamentTransport {
       store[code] = res.tournament;
       writeLocalStore(store);
       bc?.postMessage({ kind: 'tournament', code, tournament: res.tournament });
-      return { ok: true };
+      return { ok: true, tournament: res.tournament };
     },
 
     sendChat(rawCode, msg) {
@@ -284,6 +303,35 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
       }).catch(() => {});
     },
 
+    async ensureTournamentExists(t) {
+      const code = t.code.toUpperCase();
+      try {
+        // Atomic create-only-if-missing: NEVER overwrites an existing tournament document!
+        const tx = await runTransaction(ref(db, `tournaments/${code}`), (currentRaw: Tournament | null) => {
+          if (currentRaw !== null) {
+            return undefined; // Already exists on server — abort safely!
+          }
+          return t;
+        });
+        if (tx.committed) {
+          await set(ref(db, `index/${code}`), {
+            code,
+            name: t.name,
+            players: t.players.length,
+            started: t.started,
+            updatedAt: t.updatedAt,
+          }).catch(() => {});
+          return { created: true };
+        }
+        return { created: false };
+      } catch (err) {
+        return {
+          created: false,
+          error: err instanceof Error ? err.message : 'Failed to initialize tournament in Firebase.',
+        };
+      }
+    },
+
     subscribeTournament(rawCode, cb) {
       const code = rawCode.toUpperCase();
       const unsubConn = onValue(ref(db, '.info/connected'), (snap) => {
@@ -336,22 +384,25 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
         const tx = await runTransaction(ref(db, `tournaments/${code}`), (currentRaw: Tournament | null) => {
           if (!currentRaw) {
             errorMsg = 'Tournament document not initialized yet.';
-            return currentRaw;
+            committed = false;
+            return null;
           }
           const normalized = normalizeTournamentArrays(currentRaw);
           const res = applyTournamentAction(normalized, action, Date.now() + serverOffsetMs, actor);
           if (res.error) {
             errorMsg = res.error;
+            committed = false;
             return undefined;
           }
           committed = true;
           return res.tournament;
         });
 
-        if (!committed && !tx.committed) {
+        if (!committed || !tx.committed) {
           return { ok: false, error: errorMsg || 'Update rejected by database rules or validation.' };
         }
-        return { ok: true };
+        const rawAfter = tx.snapshot.val() as Tournament | null;
+        return { ok: true, tournament: rawAfter ? normalizeTournamentArrays(rawAfter) : undefined };
       } catch (err) {
         return {
           ok: false,

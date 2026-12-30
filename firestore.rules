@@ -13,10 +13,11 @@ service cloud.firestore {
 
     function isHost() {
       return isSignedIn() && (
-        // Replace with your organizer email(s) OR maintain hostEmails in config/tournament:
-        // userEmail() in ['your-host-email@gmail.com']
-        exists(/databases/$(database)/documents/config/tournament) &&
-        userEmail() in get(/databases/$(database)/documents/config/tournament).data.hostEmails
+        userEmail() in ['nilotpalupadhyay123@gmail.com'] ||
+        (
+          exists(/databases/$(database)/documents/config/tournament) &&
+          userEmail() in get(/databases/$(database)/documents/config/tournament).data.hostEmails
+        )
       );
     }
 

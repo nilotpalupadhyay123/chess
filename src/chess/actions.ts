@@ -59,7 +59,8 @@ export type TournamentAction =
       allowTakebacks?: boolean;
     }
   | { type: 'ADD_PLAYER'; name: string; email: string; className?: string; elo?: number; entryTier?: EntryTier; paymentRef?: string }
-  | { type: 'SYNC_SHEET_PLAYERS'; rows: SheetPlayerRow[]; overwriteExistingTier?: boolean }
+  | { type: 'SYNC_SHEET_PLAYERS'; rows: SheetPlayerRow[]; overwriteExistingTier?: boolean; onlyAddNew?: boolean }
+  | { type: 'CLEAR_REMOVED_EMAILS' }
   | { type: 'REMOVE_PLAYER'; playerId: string }
   | { type: 'UPDATE_PLAYER'; playerId: string; name?: string; email?: string; className?: string; elo?: number; entryTier?: EntryTier; paymentRef?: string }
   | { type: 'TOGGLE_PLAYER_PAID'; playerId: string; entryTier: EntryTier }
@@ -111,6 +112,7 @@ export const HOST_ONLY_ACTIONS = new Set<TournamentAction['type']>([
   'UPDATE_META',
   'ADD_PLAYER',
   'SYNC_SHEET_PLAYERS',
+  'CLEAR_REMOVED_EMAILS',
   'REMOVE_PLAYER',
   'UPDATE_PLAYER',
   'TOGGLE_PLAYER_PAID',
@@ -327,6 +329,7 @@ export function applyTournamentAction(
 
   const t = cloneTournament(current);
   t.bans = t.bans || {};
+  t.removedEmails = t.removedEmails || {};
   const playersMap = new Map(t.players.map((p) => [p.id, p]));
 
   switch (action.type) {
@@ -371,8 +374,9 @@ export function applyTournamentAction(
         paymentRef: action.paymentRef,
         seed: t.players.length + 1,
       });
-      // Re-apply ban if previously banned by email
+      // Re-apply ban if previously banned by email, and allow re-adding previously removed emails
       const banKey = emailToDocKey(email);
+      delete t.removedEmails[banKey];
       if (t.bans[banKey]) {
         p.disciplineStatus = t.bans[banKey].status;
         p.disciplineReason = t.bans[banKey].reason;
@@ -385,11 +389,16 @@ export function applyTournamentAction(
     case 'SYNC_SHEET_PLAYERS': {
       if (!Array.isArray(action.rows)) break;
       const byEmail = new Map(t.players.map((p) => [normalizeEmail(p.email), p]));
+      let addedCount = 0;
+      let updatedCount = 0;
       for (const row of action.rows) {
         const email = normalizeEmail(row.email);
         if (!email || !row.name?.trim()) continue;
+        const emailKey = emailToDocKey(email);
+        if (t.removedEmails[emailKey]) continue;
         const existing = byEmail.get(email);
         if (existing) {
+          if (action.onlyAddNew) continue;
           existing.name = row.name.trim();
           if (row.className) existing.className = row.className.trim();
           if (Number.isFinite(row.elo) && row.elo >= 100) existing.elo = Math.round(row.elo);
@@ -398,6 +407,7 @@ export function applyTournamentAction(
           }
           if (row.paymentRef) existing.paymentRef = row.paymentRef;
           existing.syncedFromSheet = true;
+          updatedCount += 1;
         } else {
           const created = createPlayer({
             name: row.name.trim(),
@@ -409,28 +419,42 @@ export function applyTournamentAction(
             seed: t.players.length + 1,
             syncedFromSheet: true,
           });
-          const banKey = emailToDocKey(email);
-          if (t.bans[banKey]) {
-            created.disciplineStatus = t.bans[banKey].status;
-            created.disciplineReason = t.bans[banKey].reason;
-            created.disciplineAt = t.bans[banKey].issuedAt;
+          if (t.bans[emailKey]) {
+            created.disciplineStatus = t.bans[emailKey].status;
+            created.disciplineReason = t.bans[emailKey].reason;
+            created.disciplineAt = t.bans[emailKey].issuedAt;
           }
           t.players.push(created);
           byEmail.set(email, created);
+          addedCount += 1;
         }
       }
-      // Re-seed by Elo desc
-      t.players.sort((a, b) => b.elo - a.elo || a.name.localeCompare(b.name));
-      t.players.forEach((p, idx) => { p.seed = idx + 1; });
+      if (addedCount === 0 && updatedCount === 0) {
+        return { tournament: current };
+      }
+      // Only re-seed by Elo desc before matches are generated so active brackets/fixtures never shift
+      if (Object.keys(t.matches).length === 0) {
+        t.players.sort((a, b) => b.elo - a.elo || a.name.localeCompare(b.name));
+        t.players.forEach((p, idx) => { p.seed = idx + 1; });
+      }
+      break;
+    }
+
+    case 'CLEAR_REMOVED_EMAILS': {
+      t.removedEmails = {};
       break;
     }
 
     case 'REMOVE_PLAYER': {
+      const removed = t.players.find((p) => p.id === action.playerId);
       const hasPlayed = Object.values(t.matches).some(
         (m) => (m.whiteId === action.playerId || m.blackId === action.playerId) && m.moves.length > 0
       );
       if (hasPlayed) {
         return { tournament: current, error: 'Player already has played games. Ban/Disqualify instead of deleting.' };
+      }
+      if (removed?.email) {
+        t.removedEmails[emailToDocKey(removed.email)] = nowMs;
       }
       t.players = t.players
         .filter((p) => p.id !== action.playerId)

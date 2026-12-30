@@ -371,6 +371,7 @@ export interface Tournament {
   totalRounds: number;
   proctorStatuses: Record<string, ProctorStatus>;
   bans: Record<string, BanRecord>; // keyed by normalized email doc key
+  removedEmails?: Record<string, number>; // emails explicitly removed by Host (skipped on auto-sync)
 }
 
 export interface WebRTCSignal {

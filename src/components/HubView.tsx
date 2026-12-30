@@ -5,6 +5,7 @@ import {
   ExternalLink,
   LogIn,
   Play,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Swords,
@@ -25,6 +26,10 @@ interface HubViewProps {
   config: TournamentRuntimeConfig;
   tournament: Tournament | null;
   identity: ResolvedIdentity;
+  sheetSyncing?: boolean;
+  sheetLastSyncedAt?: number | null;
+  sheetSyncError?: string | null;
+  onRefreshSheet?: () => void;
   onOpenAuth: () => void;
   onOpenStandings: () => void;
   onOpenMatch: (matchId: string) => void;
@@ -57,6 +62,10 @@ export const HubView: React.FC<HubViewProps> = ({
   config,
   tournament,
   identity,
+  sheetSyncing,
+  sheetLastSyncedAt,
+  sheetSyncError,
+  onRefreshSheet,
   onOpenAuth,
   onOpenStandings,
   onOpenMatch,
@@ -434,10 +443,31 @@ export const HubView: React.FC<HubViewProps> = ({
               Registered Player Roster
             </h2>
             <p className="text-xs text-slate-400">
-              Synced live from Google Form / Google Sheet. Ranked by Elo seed.
+              Auto-synced live from Google Form / Google Sheet every 30s. Ranked by Elo seed.
+              {sheetSyncing ? (
+                <span className="ml-2 font-semibold text-emerald-400">Syncing...</span>
+              ) : sheetLastSyncedAt ? (
+                <span className="ml-2 font-mono-tabular text-emerald-400/90">
+                  Live • {new Date(sheetLastSyncedAt).toLocaleTimeString()}
+                </span>
+              ) : sheetSyncError ? (
+                <span className="ml-2 text-amber-300">Sheet offline</span>
+              ) : null}
             </p>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
+            {onRefreshSheet && (
+              <button
+                type="button"
+                disabled={sheetSyncing}
+                onClick={onRefreshSheet}
+                className="btn-chess-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs disabled:opacity-60"
+                title="Refresh live registrations from Google Sheet"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${sheetSyncing ? 'animate-spin text-emerald-400' : ''}`} />
+                Refresh
+              </button>
+            )}
             <button type="button" onClick={onOpenBots} className="btn-chess-secondary px-3 py-1.5 text-xs">
               Practice vs Bots
             </button>
@@ -450,15 +480,36 @@ export const HubView: React.FC<HubViewProps> = ({
         {standings.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
             <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl border border-white/10 bg-[#131720] text-slate-400">
-              <Users className="h-7 w-7" />
+              {sheetSyncing ? (
+                <RefreshCw className="h-7 w-7 animate-spin text-emerald-400" />
+              ) : (
+                <Users className="h-7 w-7" />
+              )}
             </div>
             <h3 className="text-base font-bold text-white">
-              Waiting for players to register / sync from Google Sheet
+              {sheetSyncing
+                ? 'Loading live registrations from Google Sheet...'
+                : sheetSyncError
+                ? 'Could not load live registrations right now'
+                : 'Waiting for players to register / sync from Google Sheet'}
             </h3>
             <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-400">
-              No players have been synced yet. Players can register using the Google Form button above, and the
-              Host can import the live roster in one click from the Host Panel.
+              {sheetSyncing
+                ? 'Checking the registration sheet for players.'
+                : sheetSyncError
+                ? sheetSyncError
+                : 'No players have registered yet. Register using the Google Form button above and the roster will update here automatically.'}
             </p>
+            {!sheetSyncing && sheetSyncError && onRefreshSheet && (
+              <button
+                type="button"
+                onClick={onRefreshSheet}
+                className="btn-chess-primary mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Retry Live Sync
+              </button>
+            )}
           </div>
         ) : (
           <div className="overflow-x-auto">

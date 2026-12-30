@@ -97,8 +97,54 @@ export async function removeBanFromFirestore(email: string, uid?: string | null)
 }
 
 /**
- * Mirror verified tournament roster to Firestore `roster/{emailKey}` so Firestore security rules
- * and external tools stay synchronized with RTDB.
+ * Subscribe to Firestore `roster` collection (publicly readable backup/mirror of tournament players).
+ */
+export function subscribeFirestoreRoster(
+  cb: (players: Player[]) => void
+): () => void {
+  const bundle = getFirebaseBundle();
+  if (!bundle?.firestore) return () => {};
+  return onSnapshot(
+    collection(bundle.firestore, 'roster'),
+    (snap) => {
+      const out: Player[] = [];
+      snap.forEach((d) => {
+        const data = d.data() as Partial<Player>;
+        const email = normalizeEmail(data.email);
+        const name = String(data.name || '').trim();
+        if (!email || !name) return;
+        const eloNum = Number(data.elo);
+        out.push({
+          id: String(data.id || `p_${emailToDocKey(email)}`.slice(0, 48)),
+          name,
+          email,
+          uid: data.uid || null,
+          className: String(data.className || 'Open').trim(),
+          elo: Number.isFinite(eloNum) && eloNum >= 100 ? Math.min(3500, Math.round(eloNum)) : 1000,
+          entryTier: data.entryTier === 'PAID' ? 'PAID' : 'FREE',
+          paymentRef: String(data.paymentRef || '').trim(),
+          seed: Number(data.seed) || 0,
+          avatarColor: String(data.avatarColor || '#2563eb'),
+          initials: String(data.initials || name.slice(0, 2).toUpperCase()),
+          disciplineStatus: data.disciplineStatus || 'active',
+          disciplineReason: data.disciplineReason,
+          disciplineAt: data.disciplineAt,
+          warningsCount: Number(data.warningsCount) || 0,
+          suspicionScore: Number(data.suspicionScore) || 0,
+          eliminated: Boolean(data.eliminated),
+          registeredAt: Number(data.registeredAt) || undefined,
+          syncedFromSheet: Boolean(data.syncedFromSheet),
+        });
+      });
+      cb(out);
+    },
+    () => {}
+  );
+}
+
+/**
+ * Mirror verified tournament roster to Firestore `roster/{emailKey}` so Firestore security rules,
+ * public visitors, and external tools stay synchronized with RTDB.
  */
 export async function syncRosterToFirestore(players: Player[]): Promise<void> {
   const bundle = getFirebaseBundle();
@@ -118,13 +164,27 @@ export async function syncRosterToFirestore(players: Player[]): Promise<void> {
         entryTier: p.entryTier,
         paymentRef: p.paymentRef || '',
         seed: p.seed,
+        avatarColor: p.avatarColor || '#2563eb',
+        initials: p.initials || p.name.slice(0, 2).toUpperCase(),
         disciplineStatus: p.disciplineStatus || 'active',
+        disciplineReason: p.disciplineReason || '',
+        warningsCount: p.warningsCount || 0,
+        suspicionScore: p.suspicionScore || 0,
+        eliminated: Boolean(p.eliminated),
+        syncedFromSheet: Boolean(p.syncedFromSheet),
         updatedAt: Date.now(),
       },
       { merge: true }
     );
   }
   await batch.commit().catch(() => {});
+}
+
+export async function removePlayerFromFirestoreRoster(email: string): Promise<void> {
+  const bundle = getFirebaseBundle();
+  if (!bundle?.firestore) return;
+  const key = emailToDocKey(email);
+  await deleteDoc(doc(bundle.firestore, 'roster', key)).catch(() => {});
 }
 
 export async function persistBrilliancyToFirestore(award: BrilliantMoveAward): Promise<void> {

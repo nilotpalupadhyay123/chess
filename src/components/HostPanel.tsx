@@ -55,6 +55,9 @@ import { DisciplineBadge, EntryTierBadge, PlayerAvatar, TrustBadge } from './Bad
 
 interface HostPanelProps {
   tournament: Tournament;
+  defaultAppsScriptUrl?: string;
+  sheetSyncing?: boolean;
+  sheetLastSyncedAt?: number | null;
   hostId: string;
   dispatch: (action: TournamentAction) => Promise<{ ok: boolean; error?: string }>;
   onSaveGlobalConfig: (patch: {
@@ -86,6 +89,9 @@ function StreamVideo({ stream, className = '' }: { stream: MediaStream | null; c
 
 export const HostPanel: React.FC<HostPanelProps> = ({
   tournament,
+  defaultAppsScriptUrl = '',
+  sheetSyncing = false,
+  sheetLastSyncedAt = null,
   hostId,
   dispatch,
   onSaveGlobalConfig,
@@ -107,10 +113,21 @@ export const HostPanel: React.FC<HostPanelProps> = ({
   const [pRef, setPRef] = useState('');
 
   // Sheet sync
-  const [appsScriptDraft, setAppsScriptDraft] = useState(tournament.appsScriptUrl || '');
+  const [appsScriptDraft, setAppsScriptDraft] = useState(
+    () => (tournament.appsScriptUrl || defaultAppsScriptUrl || '').trim()
+  );
+  const appsScriptDirtyRef = useRef(false);
   const [syncing, setSyncing] = useState(false);
   const [showCsv, setShowCsv] = useState(false);
   const [csvText, setCsvText] = useState('');
+
+  useEffect(() => {
+    if (appsScriptDirtyRef.current) return;
+    const fallback = (tournament.appsScriptUrl || defaultAppsScriptUrl || '').trim();
+    if (fallback) {
+      setAppsScriptDraft((prev) => (prev.trim() ? prev : fallback));
+    }
+  }, [tournament.appsScriptUrl, defaultAppsScriptUrl]);
 
   // Global config form
   const [cfgName, setCfgName] = useState(tournament.name);
@@ -250,8 +267,8 @@ export const HostPanel: React.FC<HostPanelProps> = ({
 
   const handleSyncSheet = async () => {
     setSyncing(true);
-    const urlToUse = appsScriptDraft.trim() || tournament.appsScriptUrl;
-    if (urlToUse !== tournament.appsScriptUrl) {
+    const urlToUse = (appsScriptDraft.trim() || tournament.appsScriptUrl || defaultAppsScriptUrl).trim();
+    if (urlToUse && urlToUse !== tournament.appsScriptUrl) {
       await onSaveGlobalConfig({ appsScriptUrl: urlToUse });
     }
     const res = await fetchPlayersFromAppsScript(urlToUse);
@@ -264,11 +281,16 @@ export const HostPanel: React.FC<HostPanelProps> = ({
       flash('Connected to Sheet, but 0 valid player rows found (check Email & Name columns).', 'err');
       return;
     }
+    const removedCount = Object.keys(tournament.removedEmails || {}).length;
     await runAction(
       { type: 'SYNC_SHEET_PLAYERS', rows: res.rows, overwriteExistingTier: false },
-      `Synced ${res.rows.length} players from Google Sheet!`
+      removedCount > 0
+        ? `Synced Sheet (${res.rows.length} rows; ${removedCount} previously removed skipped)`
+        : `Synced ${res.rows.length} players from Google Sheet!`
     );
   };
+
+  const removedEmailsCount = Object.keys(tournament.removedEmails || {}).length;
 
   const handleDiscipline = (playerId: string, action: 'warn' | 'suspend' | 'ban' | 'reinstate', matchId?: string) => {
     const p = playerMap.get(playerId);
@@ -348,24 +370,44 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                 Google Sheet Live Sync
               </div>
               <p className="text-[11px] leading-relaxed text-slate-400">
-                Paste your deployed <strong className="text-slate-200">Google Apps Script Web App URL</strong> (no API key in frontend!). Sync imports Email, Name, Class, Elo, and Paid/Free tier.
+                New Google Form registrations auto-sync live for everyone and persist automatically when you are signed in. Click below anytime to force-refresh metadata from the Sheet.
+                {sheetLastSyncedAt && (
+                  <span className="ml-1 font-mono-tabular text-emerald-400">
+                    (Last auto-check: {new Date(sheetLastSyncedAt).toLocaleTimeString()})
+                  </span>
+                )}
               </p>
               <input
                 type="url"
                 value={appsScriptDraft}
-                onChange={(e) => setAppsScriptDraft(e.target.value)}
+                onChange={(e) => {
+                  appsScriptDirtyRef.current = true;
+                  setAppsScriptDraft(e.target.value);
+                }}
                 placeholder="https://script.google.com/macros/s/.../exec"
                 className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
               />
               <button
                 type="button"
-                disabled={syncing}
+                disabled={syncing || sheetSyncing}
                 onClick={handleSyncSheet}
                 className="btn-chess-primary flex w-full items-center justify-center gap-2 py-2.5 text-xs"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                {syncing ? 'Syncing Sheet...' : 'Sync from Google Sheet'}
+                <RefreshCw className={`h-3.5 w-3.5 ${syncing || sheetSyncing ? 'animate-spin' : ''}`} />
+                {syncing || sheetSyncing ? 'Syncing Sheet...' : 'Sync from Google Sheet'}
               </button>
+              {removedEmailsCount > 0 && (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                  <span>{removedEmailsCount} removed email(s) hidden from auto-sync</span>
+                  <button
+                    type="button"
+                    onClick={() => runAction({ type: 'CLEAR_REMOVED_EMAILS' }, 'Removed emails restored — next sync will include them!')}
+                    className="cursor-pointer font-bold underline hover:text-white"
+                  >
+                    Restore
+                  </button>
+                </div>
+              )}
 
               <button
                 type="button"
@@ -1230,7 +1272,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                 startIso: cfgStart.trim(),
                 endIso: cfgEnd.trim(),
                 googleFormUrl: cfgFormUrl.trim(),
-                appsScriptUrl: appsScriptDraft.trim(),
+                appsScriptUrl: (appsScriptDraft.trim() || tournament.appsScriptUrl || defaultAppsScriptUrl).trim(),
                 hostEmails,
                 entryFeePaid: Number(cfgFee) || 50,
               };

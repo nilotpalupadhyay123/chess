@@ -112,8 +112,16 @@ export function getEffectiveTournamentConfig(
     datesLabel: (remote?.datesLabel || local.datesLabel || DEFAULT_TOURNAMENT_CONFIG.datesLabel).trim(),
     startIso: remote?.startIso || local.startIso || DEFAULT_TOURNAMENT_CONFIG.startIso,
     endIso: remote?.endIso || local.endIso || DEFAULT_TOURNAMENT_CONFIG.endIso,
-    googleFormUrl: (remote?.googleFormUrl ?? local.googleFormUrl ?? DEFAULT_TOURNAMENT_CONFIG.googleFormUrl).trim(),
-    appsScriptUrl: (remote?.appsScriptUrl ?? local.appsScriptUrl ?? DEFAULT_TOURNAMENT_CONFIG.appsScriptUrl).trim(),
+    googleFormUrl: (
+      remote?.googleFormUrl?.trim() ||
+      local.googleFormUrl?.trim() ||
+      DEFAULT_TOURNAMENT_CONFIG.googleFormUrl
+    ).trim(),
+    appsScriptUrl: (
+      remote?.appsScriptUrl?.trim() ||
+      local.appsScriptUrl?.trim() ||
+      DEFAULT_TOURNAMENT_CONFIG.appsScriptUrl
+    ).trim(),
     hostEmails: Array.from(hostEmailSet),
     entryFeePaid: Number(remote?.entryFeePaid ?? local.entryFeePaid ?? DEFAULT_TOURNAMENT_CONFIG.entryFeePaid) || 50,
     brilliancyUnlockPaidCount:

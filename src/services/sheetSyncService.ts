@@ -1,5 +1,6 @@
-import { EntryTier, SheetPlayerRow } from '../types/tournament';
-import { normalizeEmail } from '../config/tournamentConfig';
+import { EntryTier, Player, SheetPlayerRow, Tournament, TournamentRuntimeConfig } from '../types/tournament';
+import { createEmptyTournament, createPlayer } from '../chess/bracket';
+import { emailToDocKey, normalizeEmail } from '../config/tournamentConfig';
 
 function parseEntryTier(raw: unknown): EntryTier {
   const s = String(raw || '').trim().toLowerCase();
@@ -49,7 +50,7 @@ function normalizeRow(raw: Record<string, unknown>): SheetPlayerRow | null {
   if (!email || !email.includes('@') || !name) return null;
 
   const className = String(
-    pickField(raw, ['class', 'class / grade', 'grade', 'section', 'division', 'dept']) || 'Open'
+    pickField(raw, ['className', 'class', 'class / grade', 'grade', 'section', 'division', 'dept']) || 'Open'
   ).trim();
 
   const elo = parseElo(
@@ -102,7 +103,7 @@ export async function fetchPlayersFromAppsScript(appsScriptUrl: string): Promise
   try {
     const url = new URL(clean);
     url.searchParams.set('t', String(Date.now())); // bust CDN cache
-    const res = await fetch(url.toString(), { method: 'GET', redirect: 'follow' });
+    const res = await fetch(url.toString(), { method: 'GET', redirect: 'follow', cache: 'no-store' });
     if (!res.ok) {
       return {
         ok: false,
@@ -181,4 +182,97 @@ export function parsePlayersCsv(csvText: string): SheetPlayerRow[] {
     if (parsed) rows.push(parsed);
   }
   return rows;
+}
+
+/**
+ * Merges persisted tournament players with backup Firestore `roster` docs and live Google Sheet rows
+ * so ALL visitors (even unauthenticated guests) immediately see live registrations without ever
+ * overwriting Host overrides (PAID/FREE toggle, Elo edits, UID links, bans, or removed emails).
+ */
+export function mergeTournamentWithExternalPlayers(opts: {
+  tournament: Tournament | null;
+  config: TournamentRuntimeConfig;
+  firestoreRoster: Player[];
+  sheetRows: SheetPlayerRow[];
+}): Tournament | null {
+  const { tournament, config, firestoreRoster, sheetRows } = opts;
+  const removed = tournament?.removedEmails || {};
+  const bans = tournament?.bans || {};
+
+  const basePlayers = tournament?.players || [];
+  const seenEmails = new Set<string>(basePlayers.map((p) => normalizeEmail(p.email)).filter(Boolean));
+  const extraPlayers: Player[] = [];
+  let maxSeed = basePlayers.reduce((m, p) => Math.max(m, Number(p.seed) || 0), 0);
+
+  for (const fp of firestoreRoster) {
+    const email = normalizeEmail(fp.email);
+    if (!email || seenEmails.has(email)) continue;
+    const key = emailToDocKey(email);
+    if (removed[key]) continue;
+    seenEmails.add(email);
+    maxSeed += 1;
+    const merged: Player = {
+      ...fp,
+      email,
+      seed: fp.seed > 0 ? fp.seed : maxSeed,
+    };
+    if (bans[key]) {
+      merged.disciplineStatus = bans[key].status;
+      merged.disciplineReason = bans[key].reason;
+      merged.disciplineAt = bans[key].issuedAt;
+    }
+    extraPlayers.push(merged);
+  }
+
+  for (const row of sheetRows) {
+    const email = normalizeEmail(row.email);
+    if (!email || !row.name?.trim() || seenEmails.has(email)) continue;
+    const key = emailToDocKey(email);
+    if (removed[key]) continue;
+    seenEmails.add(email);
+    maxSeed += 1;
+    const created = createPlayer({
+      name: row.name.trim(),
+      email,
+      className: row.className,
+      elo: row.elo,
+      entryTier: row.entryTier,
+      paymentRef: row.paymentRef,
+      seed: maxSeed,
+      syncedFromSheet: true,
+    });
+    if (bans[key]) {
+      created.disciplineStatus = bans[key].status;
+      created.disciplineReason = bans[key].reason;
+      created.disciplineAt = bans[key].issuedAt;
+    }
+    extraPlayers.push(created);
+  }
+
+  if (extraPlayers.length === 0) {
+    return tournament;
+  }
+
+  const baseTournament = tournament || createEmptyTournament(config);
+  const combined = [...basePlayers, ...extraPlayers];
+  const hasMatches = Object.keys(baseTournament.matches || {}).length > 0;
+
+  let finalPlayers: Player[];
+  if (!hasMatches) {
+    finalPlayers = [...combined]
+      .sort((a, b) => b.elo - a.elo || a.name.localeCompare(b.name))
+      .map((p, idx) => ({ ...p, seed: idx + 1 }));
+  } else {
+    let nextSeed = basePlayers.reduce((m, p) => Math.max(m, Number(p.seed) || 0), 0);
+    const fixedExtra = extraPlayers.map((p) => {
+      nextSeed += 1;
+      return { ...p, seed: nextSeed };
+    });
+    finalPlayers = [...basePlayers, ...fixedExtra];
+  }
+
+  return {
+    ...baseTournament,
+    players: finalPlayers,
+  };
 }

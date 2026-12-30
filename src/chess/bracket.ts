@@ -728,6 +728,7 @@ export function createEmptyTournament(
     totalRounds: 0,
     proctorStatuses: {},
     bans: {},
+    removedEmails: {},
   };
 
   return t;

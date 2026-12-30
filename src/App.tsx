@@ -31,19 +31,27 @@ import {
   persistBanToFirestore,
   persistBrilliancyToFirestore,
   removeBanFromFirestore,
+  removePlayerFromFirestoreRoster,
   saveFirestoreConfig,
   subscribeFirestoreBans,
   subscribeFirestoreConfig,
+  subscribeFirestoreRoster,
   syncRosterToFirestore,
 } from './services/firestoreService';
+import {
+  fetchPlayersFromAppsScript,
+  mergeTournamentWithExternalPlayers,
+} from './services/sheetSyncService';
 import {
   AuthenticatedUser,
   BanRecord,
   BoardThemeId,
   ChatMessage,
+  Player,
   ProctorSnapshotFrame,
   ReactionBurst,
   ResolvedIdentity,
+  SheetPlayerRow,
   Tournament,
   TournamentRuntimeConfig,
   WebRTCSignal,
@@ -69,8 +77,15 @@ export function App() {
   const [authUser, setAuthUser] = useState<AuthenticatedUser | null>(null);
   const [remoteConfig, setRemoteConfig] = useState<Partial<TournamentRuntimeConfig> | null>(null);
   const [firestoreBans, setFirestoreBans] = useState<Record<string, BanRecord>>({});
+  const [firestoreRoster, setFirestoreRoster] = useState<Player[]>([]);
+  const [liveSheetRows, setLiveSheetRows] = useState<SheetPlayerRow[]>([]);
+  const [sheetSyncing, setSheetSyncing] = useState(false);
+  const [sheetLastSyncedAt, setSheetLastSyncedAt] = useState<number | null>(null);
+  const [sheetSyncError, setSheetSyncError] = useState<string | null>(null);
 
   const [tournament, setTournament] = useState<Tournament | null>(null);
+  const [tournamentLoaded, setTournamentLoaded] = useState(false);
+  const [dbError, setDbError] = useState<string | null>(null);
   const [tab, setTab] = useState<AppTab>('hub');
   const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
   const [reviewMatchId, setReviewMatchId] = useState<string | null>(null);
@@ -93,10 +108,18 @@ export function App() {
 
   const hostClientIdRef = useRef(uid('h'));
   const initAttemptedRef = useRef(false);
+  const sheetFetchInFlightRef = useRef(false);
+  const autoSyncAttemptKeyRef = useRef('');
 
   const effectiveConfig = useMemo(
     () => getEffectiveTournamentConfig(remoteConfig),
     [remoteConfig]
+  );
+
+  // Resolve the active Apps Script URL across Firestore config, local overrides, RTDB tournament, and defaults
+  const activeAppsScriptUrl = useMemo(
+    () => (effectiveConfig.appsScriptUrl || tournament?.appsScriptUrl || '').trim(),
+    [effectiveConfig.appsScriptUrl, tournament?.appsScriptUrl]
   );
 
   // Boot transport, Auth listener, and Firestore listeners
@@ -114,13 +137,68 @@ export function App() {
     const unsubBans = subscribeFirestoreBans((bans) => {
       if (active) setFirestoreBans(bans);
     });
+    const unsubRoster = subscribeFirestoreRoster((players) => {
+      if (active) setFirestoreRoster(players);
+    });
     return () => {
       active = false;
       unsubAuth();
       unsubCfg();
       unsubBans();
+      unsubRoster();
     };
   }, []);
+
+  // Automatically fetch live Google Sheet registrations for ALL visitors (on load, focus, & every 30s)
+  const refreshLiveSheet = useCallback(
+    async (opts?: { forceRetryAutoPersist?: boolean }) => {
+      if (!activeAppsScriptUrl || sheetFetchInFlightRef.current) return;
+      sheetFetchInFlightRef.current = true;
+      setSheetSyncing(true);
+      if (opts?.forceRetryAutoPersist) {
+        autoSyncAttemptKeyRef.current = '';
+      }
+      try {
+        const res = await fetchPlayersFromAppsScript(activeAppsScriptUrl);
+        if (res.ok) {
+          setLiveSheetRows(res.rows);
+          setSheetLastSyncedAt(Date.now());
+          setSheetSyncError(null);
+        } else {
+          setSheetSyncError(res.error || 'Could not reach Google Sheet.');
+        }
+      } finally {
+        sheetFetchInFlightRef.current = false;
+        setSheetSyncing(false);
+      }
+    },
+    [activeAppsScriptUrl]
+  );
+
+  useEffect(() => {
+    if (!activeAppsScriptUrl) return;
+    refreshLiveSheet();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshLiveSheet();
+      }
+    }, 30_000);
+    const onFocus = () => {
+      refreshLiveSheet();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        refreshLiveSheet();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [activeAppsScriptUrl, refreshLiveSheet]);
 
   // Local chat/reaction echoes
   useEffect(() => {
@@ -141,16 +219,24 @@ export function App() {
   useEffect(() => {
     if (!transport) return;
     const code = effectiveConfig.code;
+    setTournamentLoaded(false);
+    setDbError(null);
     const unsub = transport.subscribeTournament(code, {
       onTournament: (t) => {
+        setTournamentLoaded(true);
+        setDbError(null);
         if (!t && !initAttemptedRef.current && transport.mode === 'local') {
           initAttemptedRef.current = true;
           const fresh = createEmptyTournament(effectiveConfig);
-          transport.createTournament(fresh).catch(() => {});
+          transport.ensureTournamentExists(fresh).catch(() => {});
           setTournament(fresh);
           return;
         }
         setTournament(t);
+      },
+      onError: (err) => {
+        setTournamentLoaded(true);
+        setDbError(err);
       },
       onChat: (msg) => {
         setChatMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-80), msg]));
@@ -166,6 +252,18 @@ export function App() {
     return () => unsub();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [transport, effectiveConfig.code]);
+
+  // Unified public view combining RTDB (authoritative for matches/edits/bans) + Firestore roster + live Google Sheet
+  const effectiveTournament = useMemo(
+    () =>
+      mergeTournamentWithExternalPlayers({
+        tournament,
+        config: effectiveConfig,
+        firestoreRoster,
+        sheetRows: liveSheetRows,
+      }),
+    [tournament, effectiveConfig, firestoreRoster, liveSheetRows]
+  );
 
   // Resolve verified Role & Ban status strictly from authenticated email + UID
   const identity: ResolvedIdentity = useMemo(() => {
@@ -190,7 +288,7 @@ export function App() {
     }
 
     const linkedPlayer =
-      tournament?.players.find((p) => normalizeEmail(p.email) === email) || null;
+      effectiveTournament?.players.find((p) => normalizeEmail(p.email) === email) || null;
 
     if (linkedPlayer) {
       return {
@@ -211,30 +309,36 @@ export function App() {
       isBanned,
       isSuspended,
     };
-  }, [authUser, firestoreBans, tournament, remoteConfig, effectiveConfig.hostEmails]);
+  }, [authUser, firestoreBans, tournament, effectiveTournament, remoteConfig, effectiveConfig.hostEmails]);
 
-  // Bootstrap empty tournament document in Firebase when Host signs in for the very first time
+  // Safely bootstrap tournament document in Firebase ONLY AFTER confirming it truly does not exist on the server
   useEffect(() => {
-    if (!transport || transport.mode !== 'firebase' || tournament || !authUser) return;
-    if (!isHostEmail(authUser.email, effectiveConfig)) return;
+    if (!transport || transport.mode !== 'firebase' || !tournamentLoaded || tournament || !authUser) return;
+    if (identity.role !== 'host') return;
     if (initAttemptedRef.current) return;
     initAttemptedRef.current = true;
     const fresh = createEmptyTournament(effectiveConfig);
-    transport.createTournament(fresh).catch(() => {});
-  }, [transport, tournament, authUser, effectiveConfig]);
+    transport.ensureTournamentExists(fresh).catch(() => {
+      initAttemptedRef.current = false;
+    });
+  }, [transport, tournamentLoaded, tournament, authUser, identity.role, effectiveConfig]);
 
-  // Automatically bind player's Firebase UID to their roster record on login
+  // Automatically bind player's Firebase UID to their persisted RTDB roster record on login
   const linkedRef = useRef<string>('');
   useEffect(() => {
     if (!transport || !tournament || !authUser || !identity.player) return;
     if (identity.isBanned) return;
-    const linkKey = `${identity.player.id}:${authUser.uid}`;
-    if (identity.player.uid === authUser.uid || linkedRef.current === linkKey) return;
+    const persistedPlayer = tournament.players.find(
+      (p) => normalizeEmail(p.email) === normalizeEmail(authUser.email)
+    );
+    if (!persistedPlayer) return;
+    const linkKey = `${persistedPlayer.id}:${authUser.uid}`;
+    if (persistedPlayer.uid === authUser.uid || linkedRef.current === linkKey) return;
     linkedRef.current = linkKey;
     transport.dispatchAction(
       tournament.code,
-      { type: 'LINK_PLAYER_UID', playerId: identity.player.id, uid: authUser.uid, email: authUser.email },
-      { role: identity.role, email: authUser.email, uid: authUser.uid, playerId: identity.player.id }
+      { type: 'LINK_PLAYER_UID', playerId: persistedPlayer.id, uid: authUser.uid, email: authUser.email },
+      { role: identity.role, email: authUser.email, uid: authUser.uid, playerId: persistedPlayer.id }
     ).catch(() => {});
   }, [transport, tournament, authUser, identity]);
 
@@ -285,12 +389,17 @@ export function App() {
         uid: identity.user?.uid,
         playerId: identity.player?.id,
       };
+      const removedEmail =
+        action.type === 'REMOVE_PLAYER'
+          ? tournament?.players.find((x) => x.id === action.playerId)?.email
+          : undefined;
       const res = await transport.dispatchAction(code, action, actor);
 
-      // Mirror discipline/ban, roster, & brilliancy records to Firestore atomically!
-      if (res.ok && tournament) {
+      // Mirror committed discipline/ban, roster, & brilliancy records to Firestore!
+      const committedTournament = res.tournament || tournament;
+      if (res.ok && committedTournament) {
         if (action.type === 'BAN_PLAYER' || action.type === 'SUSPEND_PLAYER' || action.type === 'ISSUE_WARNING') {
-          const p = tournament.players.find((x) => x.id === action.playerId);
+          const p = committedTournament.players.find((x) => x.id === action.playerId);
           if (p) {
             const status =
               action.type === 'BAN_PLAYER'
@@ -306,39 +415,35 @@ export function App() {
               playerName: p.name,
               status,
               reason: action.type === 'ISSUE_WARNING' ? action.message : action.reason,
-              warningsCount: (p.warningsCount || 0) + (action.type === 'ISSUE_WARNING' ? 1 : 0),
+              warningsCount: p.warningsCount || 0,
               issuedBy: identity.user?.email || 'host',
               issuedAt: Date.now(),
               updatedAt: Date.now(),
             }).catch(() => {});
           }
+          syncRosterToFirestore(committedTournament.players).catch(() => {});
         } else if (action.type === 'REINSTATE_PLAYER') {
-          const p = tournament.players.find((x) => x.id === action.playerId);
+          const p = committedTournament.players.find((x) => x.id === action.playerId);
           if (p) removeBanFromFirestore(p.email, p.uid).catch(() => {});
-        } else if (action.type === 'SYNC_SHEET_PLAYERS') {
-          syncRosterToFirestore(
-            action.rows.map((r, i) => ({
-              id: `p_${r.email.replace(/[^a-z0-9]/g, '_')}`,
-              name: r.name,
-              email: r.email,
-              className: r.className,
-              elo: r.elo,
-              entryTier: r.entryTier,
-              paymentRef: r.paymentRef,
-              seed: i + 1,
-              avatarColor: '#2563eb',
-              initials: r.name.slice(0, 2).toUpperCase(),
-            }))
-          ).catch(() => {});
+          syncRosterToFirestore(committedTournament.players).catch(() => {});
+        } else if (
+          action.type === 'SYNC_SHEET_PLAYERS' ||
+          action.type === 'ADD_PLAYER' ||
+          action.type === 'UPDATE_PLAYER' ||
+          action.type === 'TOGGLE_PLAYER_PAID'
+        ) {
+          syncRosterToFirestore(committedTournament.players).catch(() => {});
+        } else if (action.type === 'REMOVE_PLAYER') {
+          if (removedEmail) removePlayerFromFirestoreRoster(removedEmail).catch(() => {});
         } else if (action.type === 'AWARD_BRILLIANT_MOVE') {
-          const p = tournament.players.find((x) => x.id === action.playerId);
+          const p = committedTournament.players.find((x) => x.id === action.playerId);
           if (p) {
             persistBrilliancyToFirestore({
               id: `bril_${action.matchId}`,
               matchId: action.matchId,
               playerId: p.id,
               playerName: p.name,
-              color: tournament.matches[action.matchId]?.whiteId === p.id ? 'w' : 'b',
+              color: committedTournament.matches[action.matchId]?.whiteId === p.id ? 'w' : 'b',
               ply: action.ply,
               san: action.san,
               note: action.note,
@@ -355,6 +460,36 @@ export function App() {
     },
     [transport, tournament, effectiveConfig.code, identity]
   );
+
+  // When Host is signed in, automatically persist newly registered Google Sheet players into RTDB + Firestore
+  useEffect(() => {
+    if (!transport || !tournamentLoaded || !tournament || identity.role !== 'host') return;
+    if (liveSheetRows.length === 0) return;
+
+    const existingEmails = new Set(tournament.players.map((p) => normalizeEmail(p.email)));
+    const removed = tournament.removedEmails || {};
+    const newRows = liveSheetRows.filter((r) => {
+      const em = normalizeEmail(r.email);
+      if (!em || existingEmails.has(em)) return false;
+      const key = em.replace(/[^a-z0-9]/g, '_');
+      return !removed[key];
+    });
+    if (newRows.length === 0) {
+      autoSyncAttemptKeyRef.current = '';
+      return;
+    }
+
+    const attemptKey = `${tournament.code}:${newRows.map((r) => normalizeEmail(r.email)).sort().join(',')}`;
+    if (autoSyncAttemptKeyRef.current === attemptKey) return;
+    autoSyncAttemptKeyRef.current = attemptKey;
+
+    dispatch({
+      type: 'SYNC_SHEET_PLAYERS',
+      rows: newRows,
+      overwriteExistingTier: false,
+      onlyAddNew: true,
+    }).catch(() => {});
+  }, [transport, tournamentLoaded, tournament, identity.role, liveSheetRows, dispatch]);
 
   const handleSaveGlobalConfig = async (patch: Partial<TournamentRuntimeConfig>) => {
     saveRuntimeConfigOverrides(patch);
@@ -637,11 +772,21 @@ export function App() {
             </div>
           )}
 
+          {dbError && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+              Live database notice: {dbError} — showing latest Google Sheet registrations automatically.
+            </div>
+          )}
+
           {tab === 'hub' && (
             <HubView
               config={effectiveConfig}
-              tournament={tournament}
+              tournament={effectiveTournament}
               identity={identity}
+              sheetSyncing={sheetSyncing}
+              sheetLastSyncedAt={sheetLastSyncedAt}
+              sheetSyncError={sheetSyncError}
+              onRefreshSheet={() => refreshLiveSheet({ forceRetryAutoPersist: true })}
               onOpenAuth={() => setShowAuthModal(true)}
               onOpenStandings={() => setTab('standings')}
               onOpenMatch={openMatch}
@@ -652,9 +797,9 @@ export function App() {
           )}
 
           {tab === 'standings' && (
-            tournament ? (
+            effectiveTournament ? (
               <StandingsView
-                tournament={tournament}
+                tournament={effectiveTournament}
                 currentPlayerId={identity.player?.id}
                 isHost={identity.role === 'host'}
                 onOpenMatch={openMatch}
@@ -664,10 +809,12 @@ export function App() {
               <div className="surface-card p-12 text-center">
                 <Trophy className="mx-auto mb-3 h-9 w-9 text-slate-500" />
                 <h2 className="text-base font-bold text-white">
-                  Waiting for players to register / sync from Google Sheet
+                  {sheetSyncing
+                    ? 'Loading live player registrations...'
+                    : 'Waiting for players to register / sync from Google Sheet'}
                 </h2>
                 <p className="mt-1.5 text-xs text-slate-400">
-                  The live standings table, Elo-weighted points, and roll-down cash payouts appear as soon as the Host signs in and syncs the roster.
+                  The live standings table, Elo-weighted points, and roll-down cash payouts appear automatically as soon as players register on the Google Form.
                 </p>
                 <button type="button" onClick={() => setTab('hub')} className="btn-chess-primary mt-4 px-5 py-2 text-xs">
                   Back to Tournament Hub
@@ -747,6 +894,9 @@ export function App() {
             tournament ? (
               <HostPanel
                 tournament={tournament}
+                defaultAppsScriptUrl={activeAppsScriptUrl}
+                sheetSyncing={sheetSyncing}
+                sheetLastSyncedAt={sheetLastSyncedAt}
                 hostId={hostClientIdRef.current}
                 dispatch={dispatch}
                 onSaveGlobalConfig={handleSaveGlobalConfig}
@@ -763,7 +913,7 @@ export function App() {
                   type="button"
                   onClick={() => {
                     const fresh = createEmptyTournament(effectiveConfig);
-                    transport.createTournament(fresh).then(() => setTournament(fresh)).catch(() => {});
+                    transport.ensureTournamentExists(fresh).catch(() => {});
                   }}
                   className="btn-chess-primary mt-4 px-5 py-2 text-xs"
                 >
@@ -776,7 +926,7 @@ export function App() {
           {tab === 'profile' && (
             <ProfileView
               identity={identity}
-              tournament={tournament}
+              tournament={effectiveTournament}
               onOpenAuth={() => setShowAuthModal(true)}
               onSignOut={() => signOutUser()}
               onOpenMatch={openMatch}
