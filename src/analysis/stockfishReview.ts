@@ -65,6 +65,152 @@ function moveAccuracy(winPctLoss: number): number {
   return Math.max(0, Math.min(100, acc));
 }
 
+function pieceValue(type: string | undefined): number {
+  switch (type?.toLowerCase()) {
+    case 'p': return 1;
+    case 'n': return 3;
+    case 'b': return 3;
+    case 'r': return 5;
+    case 'q': return 9;
+    default: return 0;
+  }
+}
+
+/**
+ * Computes Static Exchange Evaluation (SEE) on `targetSq` starting from `fenAfter` (opponent to move).
+ * Returns the mover's expected material delta (<= 0 means the opponent can profitably win material on that square!).
+ * Example: Qb8+!! (Q=9 left on b8, captured by N=3 with no recapture) -> returns -9 (true sacrifice!).
+ * Example: Bxh7+!! (B=3 takes p=1, captured by K with no recapture) -> returns -2 (true sacrifice!).
+ * Example: QxR followed by PxQ (Q=9 for R=5) -> returns -4 (true sacrifice if engine loves it!).
+ * Example: Normal trade Nxd4 Nxd4 Qxd4 -> returns 0 (NOT a sacrifice).
+ */
+function staticExchangeDeltaForMover(fenAfter: string, targetSq: string, moverColor: Color): number {
+  const chess = new Chess(fenAfter);
+  // Find opponent captures onto targetSq ordered lowest-attacker-first
+  const oppCaptures = chess
+    .moves({ verbose: true })
+    .filter((m) => m.to === targetSq && m.captured);
+
+  if (oppCaptures.length === 0) return 0;
+
+  // Pick opponent's lowest-value capturing piece (standard SEE heuristic)
+  const recurse = (posFen: string, sideToMove: Color, depthLeft: number): number => {
+    const c = new Chess(posFen);
+    const caps = c
+      .moves({ verbose: true })
+      .filter((m) => m.to === targetSq && m.captured);
+    if (caps.length === 0 || depthLeft <= 0) return 0;
+
+    caps.sort((a, b) => pieceValue(a.piece) - pieceValue(b.piece));
+    const pick = caps[0];
+    const gained = pieceValue(pick.captured);
+    const next = new Chess(posFen);
+    try {
+      next.move({ from: pick.from, to: pick.to, promotion: pick.promotion });
+    } catch {
+      return 0;
+    }
+
+    // Standard stand-pat minimax: current side only captures if net result >= 0
+    const counterGain = recurse(next.fen(), next.turn(), depthLeft - 1);
+    const netForSide = Math.max(0, gained - counterGain);
+    return sideToMove === moverColor ? netForSide : -netForSide;
+  };
+
+  // Start with opponent trying to capture on targetSq; return mover's material delta (<= 0)
+  const oppSide: Color = moverColor === 'w' ? 'b' : 'w';
+  return recurse(fenAfter, oppSide, 6);
+}
+
+/**
+ * Real Chess.com-style sacrifice detector!
+ * Checks:
+ *  1) Direct sacrifice on `mv.to` via Static Exchange Evaluation (covers Qb8+, Greek Gift Bxh7+, Qg8+, Rxd7, etc.)
+ *  2) Engine PV sacrifice (covers quiet / deflection sacrifices where another piece is left hanging!)
+ */
+function detectMaterialSacrifice(opts: {
+  fenBefore: string;
+  fenAfter: string;
+  from: string;
+  to: string;
+  color: Color;
+  oppPvUci: string[];
+}): { sacrificed: boolean; netSacrificedValue: number; offeredPieceType?: string } {
+  const beforeChess = new Chess(opts.fenBefore);
+  const moverPiece = beforeChess.get(opts.from as Parameters<Chess['get']>[0]);
+  if (!moverPiece || moverPiece.type === 'k') {
+    return { sacrificed: false, netSacrificedValue: 0 };
+  }
+
+  const oppColor: Color = opts.color === 'w' ? 'b' : 'w';
+  const balBefore =
+    pieceMaterialCount(opts.fenBefore, opts.color) -
+    pieceMaterialCount(opts.fenBefore, oppColor);
+
+  // 1) SEE on destination square for non-pawn pieces (value >= 3), INCLUDING value of any piece captured by our move!
+  let worstDelta = 0;
+  if (pieceValue(moverPiece.type) >= 3) {
+    const destBefore = beforeChess.get(opts.to as Parameters<Chess['get']>[0]);
+    const capturedValue = pieceValue(destBefore?.type);
+    const seeLoss = staticExchangeDeltaForMover(opts.fenAfter, opts.to, opts.color);
+    // e.g. Nxd4 Nxd4 Qxd4 => capturedValue(+3) + seeLoss(-3) = 0 (equal trade, NOT a sacrifice!)
+    // e.g. Bxh7+ Kxh7      => capturedValue(+1) + seeLoss(-3) = -2 (true sacrifice!)
+    // e.g. Qb8+  Nxb8      => capturedValue(0)  + seeLoss(-9) = -9 (true Queen sacrifice!)
+    // Only count if opponent actually wins material back on that square (seeLoss < 0)
+    if (seeLoss < 0) {
+      const totalTradeDelta = capturedValue + seeLoss;
+      if (totalTradeDelta < worstDelta) worstDelta = totalTradeDelta;
+    }
+  }
+
+  // 2) Check immediate engine reply (+ our next reply) for quiet / intermediate sacrifices
+  if (opts.oppPvUci.length >= 1) {
+    const pvSim = new Chess(opts.fenAfter);
+    const r1 = opts.oppPvUci[0];
+    if (r1 && r1.length >= 4) {
+      try {
+        const oppMove = pvSim.move({
+          from: r1.slice(0, 2),
+          to: r1.slice(2, 4),
+          promotion: r1[4] as 'q' | 'r' | 'b' | 'n' | undefined,
+        });
+        if (oppMove?.captured && pieceValue(oppMove.captured) >= 3) {
+          // If engine PV shows our recapture on ply 2, evaluate after recapture; otherwise after oppMove
+          if (opts.oppPvUci.length >= 2) {
+            const r2 = opts.oppPvUci[1];
+            try {
+              pvSim.move({
+                from: r2.slice(0, 2),
+                to: r2.slice(2, 4),
+                promotion: r2[4] as 'q' | 'r' | 'b' | 'n' | undefined,
+              });
+            } catch {
+              // ignore second ply error
+            }
+          }
+          const balAfterPv =
+            pieceMaterialCount(pvSim.fen(), opts.color) -
+            pieceMaterialCount(pvSim.fen(), oppColor);
+          const pvDelta = balAfterPv - balBefore;
+          if (pvDelta < worstDelta) worstDelta = pvDelta;
+        }
+      } catch {
+        // ignore invalid PV
+      }
+    }
+  }
+
+  // True piece sacrifice = offering >= 2 points net (e.g. B/N for pawn, R for minor, Q for R/N/free)
+  if (worstDelta <= -2) {
+    return {
+      sacrificed: true,
+      netSacrificedValue: Math.abs(worstDelta),
+      offeredPieceType: moverPiece.type.toUpperCase(),
+    };
+  }
+  return { sacrificed: false, netSacrificedValue: 0 };
+}
+
 function pieceMaterialCount(fen: string, color: Color): number {
   const vals: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9 };
   const board = fen.split(' ')[0] || '';
@@ -348,7 +494,7 @@ export class StockfishClient {
 }
 
 /**
- * Classifies a chess move including Chess.com's new "Tricky (!?)" move badge!
+ * Classifies a chess move including Brilliant (!!) sacrifices and Chess.com's "Tricky (!?)" badge!
  * Tricky = objectively slightly suboptimal/risky (good/inaccuracy range) OR creative sacrifice,
  *          yet creates a sharp practical problem where the opponent has a narrow "only-move" defense.
  */
@@ -363,10 +509,23 @@ function classifyMove(opts: {
   sacrificedMaterial: boolean;
   isCheckOrCapture: boolean;
   evalAfterMoverCp: number;
+  mateForMover: boolean;
   mateAgainstMover: boolean;
 }): MoveClassification {
   if (opts.isBook) return 'book';
-  if (opts.isPlayedBest && opts.sacrificedMaterial && opts.evalAfterMoverCp >= 80 && opts.gapToSecondWinPct >= 6) {
+
+  // Brilliant (!!): genuine piece sacrifice (>= 2 pts offered) that is #1/near-#1 best (<= 2.5% win loss),
+  // avoids becoming worse (eval >= -15cp or forced mate), and isn't a trivial throwaway when already +10 winning
+  // (unless it forces checkmate!).
+  const isStrongEnough = opts.mateForMover || opts.evalAfterMoverCp >= 40 || (opts.evalAfterMoverCp >= -20 && opts.gapToSecondWinPct >= 10);
+  const notTrivialOverkill = opts.mateForMover || opts.winPctBefore < 96 || opts.gapToSecondWinPct >= 4;
+  if (
+    opts.sacrificedMaterial &&
+    (opts.isPlayedBest || opts.winPctLoss <= 2.5) &&
+    isStrongEnough &&
+    notTrivialOverkill &&
+    !opts.mateAgainstMover
+  ) {
     return 'brilliant';
   }
   if (opts.winPctLoss <= 2 && opts.gapToSecondWinPct >= 14 && opts.winPctAfter >= 45) {
@@ -556,14 +715,20 @@ export async function runGameReview(opts: {
           : oppWinBest;
       const oppGapToSecondWinPct = Math.max(0, oppWinBest - oppWinSecond);
 
-      const matBeforeSelf = pieceMaterialCount(fenBefore, mv.color);
-      const matAfterSelf = pieceMaterialCount(mv.fenAfter, mv.color);
-      const matBeforeOpp = pieceMaterialCount(fenBefore, oppColor);
-      const matAfterOpp = pieceMaterialCount(mv.fenAfter, oppColor);
-      const netMatChange = (matAfterSelf - matBeforeSelf) - (matAfterOpp - matBeforeOpp);
-      const sacrificedMaterial = netMatChange <= -2;
+      const sacCheck = detectMaterialSacrifice({
+        fenBefore,
+        fenAfter: mv.fenAfter,
+        from: mv.from,
+        to: mv.to,
+        color: mv.color,
+        oppPvUci: after.pvUci,
+      });
+      const sacrificedMaterial = sacCheck.sacrificed;
 
       const evalAfterMoverCp = mv.color === 'w' ? after.cp : -after.cp;
+      const mateForMover =
+        after.mate !== null &&
+        ((mv.color === 'w' && after.mate > 0) || (mv.color === 'b' && after.mate < 0) || (after.mate === 0 && mv.san.includes('#')));
       const mateAgainstMover =
         after.mate !== null &&
         ((mv.color === 'w' && after.mate < 0) || (mv.color === 'b' && after.mate > 0));
@@ -584,6 +749,7 @@ export async function runGameReview(opts: {
         sacrificedMaterial,
         isCheckOrCapture: mv.isCheckOrCapture,
         evalAfterMoverCp,
+        mateForMover,
         mateAgainstMover,
       });
 
