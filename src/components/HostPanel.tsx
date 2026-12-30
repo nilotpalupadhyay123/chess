@@ -59,7 +59,7 @@ interface HostPanelProps {
   sheetSyncing?: boolean;
   sheetLastSyncedAt?: number | null;
   hostId: string;
-  dispatch: (action: TournamentAction) => Promise<{ ok: boolean; error?: string }>;
+  dispatch: (action: TournamentAction) => Promise<{ ok: boolean; error?: string; warning?: string }>;
   onSaveGlobalConfig: (patch: {
     name?: string;
     datesLabel?: string;
@@ -182,6 +182,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
   const runAction = async (action: TournamentAction, okMsg?: string) => {
     const res = await dispatch(action);
     if (!res.ok) flash(res.error || 'Action failed', 'err');
+    else if (res.warning) flash(res.warning, 'err');
     else if (okMsg) flash(okMsg, 'ok');
   };
 
@@ -709,7 +710,11 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                               )}
                               <button
                                 type="button"
-                                onClick={() => runAction({ type: 'REMOVE_PLAYER', playerId: p.id })}
+                                onClick={() => {
+                                  if (window.confirm(`Remove ${p.name} (${normalizeEmail(p.email)}) from the roster?`)) {
+                                    runAction({ type: 'REMOVE_PLAYER', playerId: p.id }, `Removed ${p.name}`);
+                                  }
+                                }}
                                 className="cursor-pointer rounded-md p-1 text-slate-400 hover:bg-red-600/20 hover:text-red-300"
                                 title="Remove player"
                               >

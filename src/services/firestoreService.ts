@@ -2,6 +2,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDocs,
   onSnapshot,
   setDoc,
   writeBatch,
@@ -146,9 +147,9 @@ export function subscribeFirestoreRoster(
  * Mirror verified tournament roster to Firestore `roster/{emailKey}` so Firestore security rules,
  * public visitors, and external tools stay synchronized with RTDB.
  */
-export async function syncRosterToFirestore(players: Player[]): Promise<void> {
+export async function syncRosterToFirestore(players: Player[]): Promise<{ ok: boolean; error?: string }> {
   const bundle = getFirebaseBundle();
-  if (!bundle?.firestore || players.length === 0) return;
+  if (!bundle?.firestore || players.length === 0) return { ok: true };
   const batch = writeBatch(bundle.firestore);
   for (const p of players) {
     const key = emailToDocKey(p.email || p.id);
@@ -177,14 +178,60 @@ export async function syncRosterToFirestore(players: Player[]): Promise<void> {
       { merge: true }
     );
   }
-  await batch.commit().catch(() => {});
+  try {
+    await batch.commit();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Failed to sync Firestore roster.' };
+  }
 }
 
-export async function removePlayerFromFirestoreRoster(email: string): Promise<void> {
+export async function removePlayerFromFirestoreRoster(email: string): Promise<{ ok: boolean; error?: string }> {
   const bundle = getFirebaseBundle();
-  if (!bundle?.firestore) return;
+  if (!bundle?.firestore) return { ok: true };
   const key = emailToDocKey(email);
-  await deleteDoc(doc(bundle.firestore, 'roster', key)).catch(() => {});
+  try {
+    await deleteDoc(doc(bundle.firestore, 'roster', key));
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Failed to delete player from Firestore roster.' };
+  }
+}
+
+/**
+ * Deletes orphaned documents in Firestore `roster` whose doc ID and normalized email key
+ * are not present in `keepEmailKeys` (e.g. legacy duplicates removed from RTDB/Sheets).
+ */
+export async function pruneOrphanedFirestoreRoster(
+  keepEmailKeys: Set<string>
+): Promise<{ deleted: number; error?: string }> {
+  const bundle = getFirebaseBundle();
+  if (!bundle?.firestore) return { deleted: 0 };
+  try {
+    const snap = await getDocs(collection(bundle.firestore, 'roster'));
+    const toDelete = snap.docs.filter((d) => {
+      const data = d.data() as Partial<Player>;
+      const docEmailKey = emailToDocKey(String(data.email || ''));
+      if (keepEmailKeys.has(d.id)) return false;
+      if (docEmailKey && keepEmailKeys.has(docEmailKey)) return false;
+      return true;
+    });
+    if (toDelete.length === 0) return { deleted: 0 };
+
+    for (let i = 0; i < toDelete.length; i += 400) {
+      const batch = writeBatch(bundle.firestore);
+      for (const d of toDelete.slice(i, i + 400)) {
+        batch.delete(doc(bundle.firestore, 'roster', d.id));
+      }
+      await batch.commit();
+    }
+    return { deleted: toDelete.length };
+  } catch (err) {
+    return {
+      deleted: 0,
+      error: err instanceof Error ? err.message : 'Failed to prune orphaned Firestore roster documents.',
+    };
+  }
 }
 
 export async function persistBrilliancyToFirestore(award: BrilliantMoveAward): Promise<void> {

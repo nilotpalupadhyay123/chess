@@ -204,24 +204,29 @@ export function mergeTournamentWithExternalPlayers(opts: {
   const extraPlayers: Player[] = [];
   let maxSeed = basePlayers.reduce((m, p) => Math.max(m, Number(p.seed) || 0), 0);
 
-  for (const fp of firestoreRoster) {
-    const email = normalizeEmail(fp.email);
-    if (!email || seenEmails.has(email)) continue;
-    const key = emailToDocKey(email);
-    if (removed[key]) continue;
-    seenEmails.add(email);
-    maxSeed += 1;
-    const merged: Player = {
-      ...fp,
-      email,
-      seed: fp.seed > 0 ? fp.seed : maxSeed,
-    };
-    if (bans[key]) {
-      merged.disciplineStatus = bans[key].status;
-      merged.disciplineReason = bans[key].reason;
-      merged.disciplineAt = bans[key].issuedAt;
+  // Use Firestore `roster` only as a backup mirror when RTDB is unavailable/empty so stale
+  // Firestore docs removed from RTDB and Google Sheets cannot linger as ghost players.
+  const useFirestoreBackup = !tournament || basePlayers.length === 0;
+  if (useFirestoreBackup) {
+    for (const fp of firestoreRoster) {
+      const email = normalizeEmail(fp.email);
+      if (!email || seenEmails.has(email)) continue;
+      const key = emailToDocKey(email);
+      if (removed[key]) continue;
+      seenEmails.add(email);
+      maxSeed += 1;
+      const merged: Player = {
+        ...fp,
+        email,
+        seed: fp.seed > 0 ? fp.seed : maxSeed,
+      };
+      if (bans[key]) {
+        merged.disciplineStatus = bans[key].status;
+        merged.disciplineReason = bans[key].reason;
+        merged.disciplineAt = bans[key].issuedAt;
+      }
+      extraPlayers.push(merged);
     }
-    extraPlayers.push(merged);
   }
 
   for (const row of sheetRows) {

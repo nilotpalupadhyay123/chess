@@ -18,6 +18,7 @@ import { ActionActor, TournamentAction } from './chess/actions';
 import { createEmptyTournament, uid } from './chess/bracket';
 import { getPlayerActiveMatch } from './chess/scoring';
 import {
+  emailToDocKey,
   getEffectiveTournamentConfig,
   isHostEmail,
   normalizeEmail,
@@ -30,6 +31,7 @@ import {
   findUserBanRecord,
   persistBanToFirestore,
   persistBrilliancyToFirestore,
+  pruneOrphanedFirestoreRoster,
   removeBanFromFirestore,
   removePlayerFromFirestoreRoster,
   saveFirestoreConfig,
@@ -110,6 +112,7 @@ export function App() {
   const initAttemptedRef = useRef(false);
   const sheetFetchInFlightRef = useRef(false);
   const autoSyncAttemptKeyRef = useRef('');
+  const rosterPruneAttemptKeyRef = useRef('');
 
   const effectiveConfig = useMemo(
     () => getEffectiveTournamentConfig(remoteConfig),
@@ -434,7 +437,16 @@ export function App() {
         ) {
           syncRosterToFirestore(committedTournament.players).catch(() => {});
         } else if (action.type === 'REMOVE_PLAYER') {
-          if (removedEmail) removePlayerFromFirestoreRoster(removedEmail).catch(() => {});
+          if (removedEmail) {
+            const fsRes = await removePlayerFromFirestoreRoster(removedEmail);
+            if (!fsRes.ok) {
+              console.warn('Firestore roster delete failed:', fsRes.error);
+              return {
+                ...res,
+                warning: `Removed from RTDB, but Firestore roster delete failed: ${fsRes.error || 'Permission denied'}`,
+              };
+            }
+          }
         } else if (action.type === 'AWARD_BRILLIANT_MOVE') {
           const p = committedTournament.players.find((x) => x.id === action.playerId);
           if (p) {
@@ -490,6 +502,50 @@ export function App() {
       onlyAddNew: true,
     }).catch(() => {});
   }, [transport, tournamentLoaded, tournament, identity.role, liveSheetRows, dispatch]);
+
+  // When Host is signed in, automatically prune orphaned Firestore `roster` docs removed from RTDB & Sheets
+  useEffect(() => {
+    if (!transport || !tournamentLoaded || !tournament || identity.role !== 'host') return;
+    if (firestoreRoster.length === 0) return;
+
+    const removed = tournament.removedEmails || {};
+    const keepKeys = new Set<string>();
+    for (const p of tournament.players) {
+      const k = emailToDocKey(p.email || '');
+      if (k && !removed[k]) keepKeys.add(k);
+    }
+    for (const r of liveSheetRows) {
+      const k = emailToDocKey(r.email);
+      if (k && !removed[k]) keepKeys.add(k);
+    }
+
+    const orphanKeys = firestoreRoster
+      .map((fp) => emailToDocKey(fp.email))
+      .filter((k) => !k || Boolean(removed[k]) || (tournament.players.length > 0 && !keepKeys.has(k)));
+    if (orphanKeys.length === 0) {
+      rosterPruneAttemptKeyRef.current = '';
+      return;
+    }
+
+    const attemptKey = `${tournament.code}:${[...keepKeys].sort().join(',')}->${orphanKeys.sort().join(',')}`;
+    if (rosterPruneAttemptKeyRef.current === attemptKey) return;
+    rosterPruneAttemptKeyRef.current = attemptKey;
+
+    if (tournament.players.length > 0) {
+      pruneOrphanedFirestoreRoster(keepKeys).then((res) => {
+        if (res.error) console.warn('Firestore roster prune failed:', res.error);
+      });
+    } else {
+      for (const fp of firestoreRoster) {
+        const k = emailToDocKey(fp.email);
+        if (k && removed[k]) {
+          removePlayerFromFirestoreRoster(fp.email).then((res) => {
+            if (!res.ok) console.warn('Firestore roster delete failed:', res.error);
+          });
+        }
+      }
+    }
+  }, [transport, tournamentLoaded, tournament, identity.role, firestoreRoster, liveSheetRows]);
 
   const handleSaveGlobalConfig = async (patch: Partial<TournamentRuntimeConfig>) => {
     saveRuntimeConfigOverrides(patch);
