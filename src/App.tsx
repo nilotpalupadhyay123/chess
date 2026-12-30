@@ -651,14 +651,29 @@ export function App() {
             />
           )}
 
-          {tab === 'standings' && tournament && (
-            <StandingsView
-              tournament={tournament}
-              currentPlayerId={identity.player?.id}
-              isHost={identity.role === 'host'}
-              onOpenMatch={openMatch}
-              onReviewMatch={openReview}
-            />
+          {tab === 'standings' && (
+            tournament ? (
+              <StandingsView
+                tournament={tournament}
+                currentPlayerId={identity.player?.id}
+                isHost={identity.role === 'host'}
+                onOpenMatch={openMatch}
+                onReviewMatch={openReview}
+              />
+            ) : (
+              <div className="surface-card p-12 text-center">
+                <Trophy className="mx-auto mb-3 h-9 w-9 text-slate-500" />
+                <h2 className="text-base font-bold text-white">
+                  Waiting for players to register / sync from Google Sheet
+                </h2>
+                <p className="mt-1.5 text-xs text-slate-400">
+                  The live standings table, Elo-weighted points, and roll-down cash payouts appear as soon as the Host signs in and syncs the roster.
+                </p>
+                <button type="button" onClick={() => setTab('hub')} className="btn-chess-primary mt-4 px-5 py-2 text-xs">
+                  Back to Tournament Hub
+                </button>
+              </div>
+            )
           )}
 
           {tab === 'match' && (
