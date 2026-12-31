@@ -41,11 +41,7 @@ import {
 } from '../chess/bracket';
 import { detectOpening } from '../chess/openings';
 import { ChessPiece } from '../chess/pieces';
-import {
-  computePlayerTrust,
-  computePointsBreakdown,
-  formatPtsDelta,
-} from '../chess/scoring';
+import { computePlayerTrust } from '../chess/scoring';
 import {
   isSoundMuted,
   playAlertSound,
@@ -268,11 +264,6 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
         ? computePlayerTrust(blackPlayer, allMatches, tournament.proctorStatuses || {})
         : null,
     [blackPlayer, allMatches, tournament.proctorStatuses]
-  );
-
-  const pointsBreakdown = useMemo(
-    () => computePointsBreakdown(whitePlayer?.elo || 1000, blackPlayer?.elo || 1000),
-    [whitePlayer?.elo, blackPlayer?.elo]
   );
 
   useEffect(() => {
@@ -1338,32 +1329,20 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
         );
       })()}
 
-      {/* Points at Stake Strip (before & during every match!) */}
+      {/* Equal Chess Scoring Strip (league matches) */}
       {whitePlayer && blackPlayer && match.stage === 'league' && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-[#131720] px-4 py-2 text-xs">
           <div className="flex items-center gap-2 font-bold text-slate-200">
             <Sparkles className="h-3.5 w-3.5 text-[#fcd34d]" />
-            <span>Points at Stake:</span>
-            <span className="rounded bg-white/10 px-2 py-0.5 font-mono-tabular text-[10px] text-emerald-300">
-              {pointsBreakdown.tierLabel}
-            </span>
+            <span>Equal Chess Scoring</span>
           </div>
-          <div className="flex flex-wrap items-center gap-3 font-mono-tabular text-[11px]">
-            <span>
-              <strong className="text-slate-200">W Win:</strong>{' '}
-              <span className="text-emerald-400">{whitePlayer.name} {formatPtsDelta(pointsBreakdown.whiteWin.w)}</span> /{' '}
-              <span className={pointsBreakdown.whiteWin.b < 0 ? 'font-bold text-rose-400' : 'text-slate-400'}>{blackPlayer.name} {formatPtsDelta(pointsBreakdown.whiteWin.b)}</span>
-            </span>
-            <span>
-              <strong className="text-slate-200">Draw:</strong>{' '}
-              <span className={pointsBreakdown.draw.w < 0 ? 'font-bold text-rose-400' : 'text-amber-300'}>{formatPtsDelta(pointsBreakdown.draw.w)}</span> /{' '}
-              <span className={pointsBreakdown.draw.b < 0 ? 'font-bold text-rose-400' : 'text-amber-300'}>{formatPtsDelta(pointsBreakdown.draw.b)}</span>
-            </span>
-            <span>
-              <strong className="text-slate-200">B Win:</strong>{' '}
-              <span className={pointsBreakdown.blackWin.w < 0 ? 'font-bold text-rose-400' : 'text-slate-400'}>{whitePlayer.name} {formatPtsDelta(pointsBreakdown.blackWin.w)}</span> /{' '}
-              <span className="text-emerald-400">{blackPlayer.name} {formatPtsDelta(pointsBreakdown.blackWin.b)}</span>
-            </span>
+          <div className="font-mono-tabular text-[11px] text-slate-300">
+            Win: <span className="font-bold text-emerald-300">1.0</span>
+            {' • '}
+            Draw: <span className="font-bold text-amber-300">0.5</span>
+            {' • '}
+            Loss: <span className="font-bold text-slate-400">0.0</span>{' '}
+            <span className="font-sans text-slate-400">(same for every player regardless of Elo)</span>
           </div>
         </div>
       )}

@@ -13,7 +13,7 @@ import {
   Users,
 } from 'lucide-react';
 import { computeFormatSummary, computePlayoffSeriesSummary, getLeaguePairKey } from '../chess/bracket';
-import { ELO_SCORING_TIERS, computePointsBreakdown, computeStandingsAndPrizePool, formatPtsDelta } from '../chess/scoring';
+import { computeBrilliancyLeaderboard, computeStandingsAndPrizePool } from '../chess/scoring';
 import { MatchGame, Player, Tournament } from '../types/tournament';
 import { DisciplineBadge, EntryTierBadge, PlayerAvatar, TrustBadge } from './Badges';
 
@@ -53,6 +53,10 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
   const sym = tournament.currencySymbol || '₹';
   const { standings, cashStandings, prizePool } = useMemo(
     () => computeStandingsAndPrizePool(tournament),
+    [tournament]
+  );
+  const brilliancyLeaderboard = useMemo(
+    () => computeBrilliancyLeaderboard(tournament),
     [tournament]
   );
   const isFree = Boolean(
@@ -218,6 +222,14 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
   const brilliancyWinner = tournament.brilliancyWinnerId
     ? playerMap.get(tournament.brilliancyWinnerId)
     : undefined;
+  const brilliancyWinnerSan = useMemo(() => {
+    if (!brilliancyWinner) return undefined;
+    const byId = tournament.brilliancyWinnerAwardId
+      ? brilliancyLeaderboard.allAwards.find((item) => item.award.id === tournament.brilliancyWinnerAwardId)
+      : undefined;
+    if (byId) return byId.award.san;
+    return brilliancyLeaderboard.allAwards.find((item) => item.award.playerId === brilliancyWinner.id)?.award.san;
+  }, [brilliancyWinner, tournament.brilliancyWinnerAwardId, brilliancyLeaderboard.allAwards]);
 
   const renderMatchCard = (m: MatchGame) => {
     const wp = m.whiteId ? playerMap.get(m.whiteId) : undefined;
@@ -225,7 +237,6 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
     const isMyMatch = Boolean(currentPlayerId && (m.whiteId === currentPlayerId || m.blackId === currentPlayerId));
     const isLive = m.status === 'live';
     const isDone = m.status === 'finished';
-    const stakes = wp && bp ? computePointsBreakdown(wp.elo, bp.elo) : null;
 
     return (
       <div
@@ -320,27 +331,10 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
           ))}
         </div>
 
-        {stakes && m.stage === 'league' && (
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 rounded-lg bg-black/25 px-2.5 py-1.5 font-mono-tabular text-[10px] text-slate-400">
-            <span>{stakes.tierLabel}</span>
-            <span>
-              W:
-              <span className="text-emerald-300">{formatPtsDelta(stakes.whiteWin.w)}</span>/
-              <span className={stakes.whiteWin.b < 0 ? 'text-rose-400' : 'text-slate-400'}>{formatPtsDelta(stakes.whiteWin.b)}</span>
-              {' • '}D:
-              <span className={stakes.draw.w < 0 ? 'text-rose-400' : 'text-amber-300'}>{formatPtsDelta(stakes.draw.w)}</span>/
-              <span className={stakes.draw.b < 0 ? 'text-rose-400' : 'text-amber-300'}>{formatPtsDelta(stakes.draw.b)}</span>
-              {' • '}B:
-              <span className={stakes.blackWin.w < 0 ? 'text-rose-400' : 'text-slate-400'}>{formatPtsDelta(stakes.blackWin.w)}</span>/
-              <span className="text-emerald-300">{formatPtsDelta(stakes.blackWin.b)}</span>
-            </span>
-          </div>
-        )}
-
         {m.brilliantAward && (
           <div className="mt-2 flex items-center gap-1.5 rounded-lg bg-teal-500/15 px-2.5 py-1 text-[10px] font-semibold text-teal-300">
             <Sparkles className="h-3 w-3" />
-            Brilliant (+1.0): {m.brilliantAward.playerName} — {m.brilliantAward.san}
+            Brilliant ★: {m.brilliantAward.playerName} — {m.brilliantAward.san}
           </div>
         )}
 
@@ -414,10 +408,10 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                   {runnerUp && <span>Runner-Up: {runnerUp.name}</span>}
                   {thirdPlace && <span>3rd Place: {thirdPlace.name}</span>}
                   {brilliancyWinner && (
-                    <span>
-                      {isFree
-                        ? `Best Brilliancy (+1.0 pt): ${brilliancyWinner.name}`
-                        : `Best Brilliancy (${sym}${tournament.brilliancyPrizeAmount}): ${brilliancyWinner.name}`}
+                    <span className="text-teal-300">
+                      Brilliant ★: {brilliancyWinner.name}
+                      {brilliancyWinnerSan ? ` — ${brilliancyWinnerSan}` : ''}
+                      {!isFree && tournament.brilliancyPrizeAmount > 0 ? ` (${sym}${tournament.brilliancyPrizeAmount})` : ''}
                     </span>
                   )}
                 </div>
@@ -499,137 +493,233 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
 
       {/* 1. STANDINGS TABLE */}
       {subTab === 'table' && (
-        <div className="surface-card overflow-hidden">
-          {shownRows.length === 0 ? (
-            <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
-              <Users className="mb-3 h-9 w-9 text-slate-500" />
-              <h3 className="text-sm font-bold text-white">
-                {effectiveCashOnly
-                  ? 'No Paid players registered yet'
-                  : 'Waiting for players to sync from Google Sheet'}
-              </h3>
-              <p className="mt-1 text-xs text-slate-400">
-                {effectiveCashOnly
-                  ? `Toggle a player to PAID (${sym}${tournament.entryFeePaid}) in Host Panel after verifying UPI payment.`
-                  : isFree
-                  ? 'Standings, Elo-weighted points, and Top 4 playoff seeds appear automatically.'
-                  : 'Standings, Elo-weighted points, and projected roll-down cash payouts appear automatically.'}
-              </p>
+        <div className="space-y-5">
+          <div className="surface-card overflow-hidden">
+            {shownRows.length === 0 ? (
+              <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
+                <Users className="mb-3 h-9 w-9 text-slate-500" />
+                <h3 className="text-sm font-bold text-white">
+                  {effectiveCashOnly
+                    ? 'No Paid players registered yet'
+                    : 'Waiting for players to sync from Google Sheet'}
+                </h3>
+                <p className="mt-1 text-xs text-slate-400">
+                  {effectiveCashOnly
+                    ? `Toggle a player to PAID (${sym}${tournament.entryFeePaid}) in Host Panel after verifying UPI payment.`
+                    : isFree
+                    ? 'Standings, equal chess points (1 / 0.5 / 0), and Top 4 playoff seeds appear automatically.'
+                    : 'Standings, equal chess points (1 / 0.5 / 0), and projected roll-down cash payouts appear automatically.'}
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className={`w-full ${isFree ? 'min-w-[700px]' : 'min-w-[820px]'} text-left text-xs`}>
+                  <thead className="border-b border-white/8 bg-[#131720] text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    <tr>
+                      <th className="px-4 py-3">{effectiveCashOnly ? 'Cash Rank' : 'Rank'}</th>
+                      <th className="px-4 py-3">Player</th>
+                      <th className="px-4 py-3">Class</th>
+                      <th className="px-4 py-3 text-right">Elo</th>
+                      <th className="px-4 py-3 text-center">W / D / L</th>
+                      <th
+                        className="px-4 py-3 text-right"
+                        title="Separate honor count — does NOT add to match points"
+                      >
+                        Brilliant ★
+                      </th>
+                      <th className="px-4 py-3 text-right">Points</th>
+                      <th className="px-4 py-3 text-right">SB</th>
+                      {!isFree && <th className="px-4 py-3 text-right">Projected Payout</th>}
+                      <th className="px-4 py-3">Trust</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.06]">
+                    {shownRows.map((row) => {
+                      const top4 = !effectiveCashOnly && row.playoffSeed !== null && row.playoffSeed <= 4;
+                      return (
+                        <tr
+                          key={row.player.id}
+                          className={`transition hover:bg-white/[0.03] ${
+                            row.isDisqualified
+                              ? 'bg-red-950/20 opacity-75'
+                              : top4
+                              ? 'bg-emerald-950/15'
+                              : ''
+                          }`}
+                        >
+                          <td className="font-mono-tabular px-4 py-3 font-black text-white">
+                            {row.isDisqualified ? (
+                              <span className="text-red-400">DQ</span>
+                            ) : effectiveCashOnly ? (
+                              `#${row.paidRank ?? '-'}`
+                            ) : (
+                              <span className="inline-flex items-center gap-1.5">
+                                <span>#{row.rank}</span>
+                                {top4 && (
+                                  <span className="rounded bg-emerald-500/20 px-1 py-0.5 text-[9px] font-bold text-emerald-300">
+                                    Q
+                                  </span>
+                                )}
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex items-center gap-2.5">
+                              <PlayerAvatar player={row.player} size="sm" />
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className={`font-bold ${row.isDisqualified ? 'line-through text-red-300' : 'text-white'}`}>
+                                  {row.player.name}
+                                </span>
+                                {!isFree && <EntryTierBadge tier={row.player.entryTier} compact />}
+                                <DisciplineBadge status={row.player.disciplineStatus} />
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-slate-300">{row.player.className}</td>
+                          <td className="font-mono-tabular px-4 py-3 text-right font-semibold text-slate-200">
+                            {row.player.elo}
+                          </td>
+                          <td className="font-mono-tabular px-4 py-3 text-center text-slate-300">
+                            {row.wins}/{row.draws}/{row.losses}
+                          </td>
+                          <td
+                            className="font-mono-tabular px-4 py-3 text-right text-teal-300"
+                            title="Separate honor count — does NOT add to match points"
+                          >
+                            {row.brilliancyBonus > 0 ? `★ ${row.brilliancyBonus}` : '—'}
+                          </td>
+                          <td
+                            className={`font-mono-tabular px-4 py-3 text-right text-sm font-black ${
+                              row.isDisqualified ? 'text-slate-500' : 'text-emerald-300'
+                            }`}
+                          >
+                            {row.isDisqualified ? '0.0' : row.totalPoints.toFixed(1)}
+                          </td>
+                          <td className="font-mono-tabular px-4 py-3 text-right text-slate-400">
+                            {row.tiebreakSB.toFixed(1)}
+                          </td>
+                          {!isFree && (
+                            <td className="font-mono-tabular px-4 py-3 text-right font-bold">
+                              {row.isDisqualified ? (
+                                <span className="text-red-400">{sym}0 (DQ)</span>
+                              ) : row.player.entryTier === 'PAID' ? (
+                                <span className="inline-flex items-center gap-1 text-[#fcd34d]">
+                                  <Coins className="h-3 w-3" />
+                                  {sym}{row.projectedPayout ?? 0}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">Title Only</span>
+                              )}
+                            </td>
+                          )}
+                          <td className="px-4 py-3">
+                            <TrustBadge trust={row.trust} />
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <div className="border-t border-white/8 bg-[#131720]/70 px-4 py-3 text-[11px] text-slate-400">
+              <strong className="text-slate-200">Equal Standard Scoring:</strong>{' '}
+              Win = 1.0 • Draw = 0.5 • Loss = 0.0 (same for all players regardless of Elo). Brilliant ★ awards are tracked separately and do NOT add to match points.
             </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className={`w-full ${isFree ? 'min-w-[700px]' : 'min-w-[820px]'} text-left text-xs`}>
-                <thead className="border-b border-white/8 bg-[#131720] text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                  <tr>
-                    <th className="px-4 py-3">{effectiveCashOnly ? 'Cash Rank' : 'Rank'}</th>
-                    <th className="px-4 py-3">Player</th>
-                    <th className="px-4 py-3">Class</th>
-                    <th className="px-4 py-3 text-right">Elo</th>
-                    <th className="px-4 py-3 text-center">W / D / L</th>
-                    <th className="px-4 py-3 text-right">Bril +1</th>
-                    <th className="px-4 py-3 text-right">Points</th>
-                    <th className="px-4 py-3 text-right">SB</th>
-                    {!isFree && <th className="px-4 py-3 text-right">Projected Payout</th>}
-                    <th className="px-4 py-3">Trust</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-white/[0.06]">
-                  {shownRows.map((row) => {
-                    const top4 = !effectiveCashOnly && row.playoffSeed !== null && row.playoffSeed <= 4;
-                    return (
+          </div>
+
+          {/* Separate Brilliant Move Honors Card & Table */}
+          <div className="surface-card overflow-hidden">
+            <div className="flex flex-wrap items-start justify-between gap-2 border-b border-white/8 px-5 py-4">
+              <div>
+                <h3 className="flex items-center gap-2 text-sm font-extrabold text-white sm:text-base">
+                  <Sparkles className="h-4 w-4 text-teal-400" />
+                  Brilliant Move Honors
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  Stockfish-verified tactical brilliancies awarded by the Host. Listed separately so they never stack with league points.
+                </p>
+              </div>
+              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-teal-400/35 bg-teal-500/10 px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-teal-300">
+                Separate from Match Points
+              </span>
+            </div>
+
+            {brilliancyLeaderboard.rows.length === 0 ? (
+              <div className="flex flex-col items-center justify-center px-6 py-10 text-center">
+                <Sparkles className="mb-2 h-7 w-7 text-teal-500/50" />
+                <p className="text-xs text-slate-400">
+                  No Brilliant Moves awarded yet — the Host can award Stockfish-verified moves inside Game Review.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[600px] text-left text-xs">
+                  <thead className="border-b border-white/8 bg-[#131720] text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    <tr>
+                      <th className="px-4 py-3">#</th>
+                      <th className="px-4 py-3">Player</th>
+                      <th className="px-4 py-3 text-center">Awards</th>
+                      <th className="px-4 py-3">Highlighted Move(s)</th>
+                      <th className="px-4 py-3 text-right">Honor</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.06]">
+                    {brilliancyLeaderboard.rows.map((bRow) => (
                       <tr
-                        key={row.player.id}
+                        key={bRow.player.id}
                         className={`transition hover:bg-white/[0.03] ${
-                          row.isDisqualified
-                            ? 'bg-red-950/20 opacity-75'
-                            : top4
-                            ? 'bg-emerald-950/15'
-                            : ''
+                          bRow.isCrownedWinner ? 'bg-teal-950/20' : ''
                         }`}
                       >
                         <td className="font-mono-tabular px-4 py-3 font-black text-white">
-                          {row.isDisqualified ? (
-                            <span className="text-red-400">DQ</span>
-                          ) : effectiveCashOnly ? (
-                            `#${row.paidRank ?? '-'}`
-                          ) : (
-                            <span className="inline-flex items-center gap-1.5">
-                              <span>#{row.rank}</span>
-                              {top4 && (
-                                <span className="rounded bg-emerald-500/20 px-1 py-0.5 text-[9px] font-bold text-emerald-300">
-                                  Q
-                                </span>
-                              )}
-                            </span>
-                          )}
+                          #{bRow.rank}
                         </td>
                         <td className="px-4 py-3">
                           <div className="flex items-center gap-2.5">
-                            <PlayerAvatar player={row.player} size="sm" />
+                            <PlayerAvatar player={bRow.player} size="sm" />
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className={`font-bold ${row.isDisqualified ? 'line-through text-red-300' : 'text-white'}`}>
-                                {row.player.name}
-                              </span>
-                              {!isFree && <EntryTierBadge tier={row.player.entryTier} compact />}
-                              <DisciplineBadge status={row.player.disciplineStatus} />
+                              <span className="font-bold text-white">{bRow.player.name}</span>
+                              {!isFree && <EntryTierBadge tier={bRow.player.entryTier} compact />}
+                              <DisciplineBadge status={bRow.player.disciplineStatus} />
                             </div>
                           </div>
                         </td>
-                        <td className="px-4 py-3 text-slate-300">{row.player.className}</td>
-                        <td className="font-mono-tabular px-4 py-3 text-right font-semibold text-slate-200">
-                          {row.player.elo}
+                        <td className="font-mono-tabular px-4 py-3 text-center font-bold text-teal-300">
+                          ★ {bRow.count}
                         </td>
-                        <td className="font-mono-tabular px-4 py-3 text-center text-slate-300">
-                          {row.wins}/{row.draws}/{row.losses}
-                        </td>
-                        <td className="font-mono-tabular px-4 py-3 text-right text-teal-300">
-                          {row.brilliancyBonus > 0 ? `+${row.brilliancyBonus.toFixed(1)}` : '—'}
-                        </td>
-                        <td
-                          className={`font-mono-tabular px-4 py-3 text-right text-sm font-black ${
-                            row.isDisqualified
-                              ? 'text-slate-500'
-                              : row.totalPoints < 0
-                              ? 'text-rose-400'
-                              : 'text-emerald-300'
-                          }`}
-                        >
-                          {row.isDisqualified ? '0.0' : row.totalPoints.toFixed(2).replace(/\.00$/, '.0')}
-                        </td>
-                        <td className="font-mono-tabular px-4 py-3 text-right text-slate-400">
-                          {row.tiebreakSB.toFixed(1)}
-                        </td>
-                        {!isFree && (
-                          <td className="font-mono-tabular px-4 py-3 text-right font-bold">
-                            {row.isDisqualified ? (
-                              <span className="text-red-400">{sym}0 (DQ)</span>
-                            ) : row.player.entryTier === 'PAID' ? (
-                              <span className="inline-flex items-center gap-1 text-[#fcd34d]">
-                                <Coins className="h-3 w-3" />
-                                {sym}{row.projectedPayout ?? 0}
-                              </span>
-                            ) : (
-                              <span className="text-slate-400">Title Only</span>
-                            )}
-                          </td>
-                        )}
                         <td className="px-4 py-3">
-                          <TrustBadge trust={row.trust} />
+                          <div className="flex flex-wrap gap-1.5">
+                            {bRow.awards.map((item) => (
+                              <span
+                                key={item.award.id}
+                                className="inline-flex items-center gap-1 rounded-md border border-teal-500/25 bg-teal-500/10 px-2 py-0.5 font-mono-tabular text-[11px] font-semibold text-teal-200"
+                              >
+                                <span>{item.award.san}</span>
+                                {item.roundName && (
+                                  <span className="font-sans text-[10px] font-normal text-teal-300/75">
+                                    • {item.roundName}
+                                  </span>
+                                )}
+                              </span>
+                            ))}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          {bRow.isCrownedWinner ? (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-[#f5b82e]/45 bg-[#f5b82e]/15 px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-[#fcd34d]">
+                              Crowned Winner ★
+                            </span>
+                          ) : (
+                            <span className="text-slate-500">—</span>
+                          )}
                         </td>
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-          <div className="border-t border-white/8 bg-[#131720]/70 px-4 py-3 text-[11px] text-slate-400">
-            <strong className="text-slate-200">Elo-Weighted Scoring (Stage 1 League):</strong>{' '}
-            {ELO_SCORING_TIERS.map((t) =>
-              t.tier === 0
-                ? `${t.gapRange}: Win +${t.underdogWin.toFixed(1)} / 0.0, Draw +1.0`
-                : `${t.gapRange}: Upset +${t.underdogWin} / ${t.favoriteLoss}, Fav Win +${t.favoriteWin}`
-            ).join('  •  ')}
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -791,7 +881,6 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                     scoreB += 0.5;
                   }
                 }
-                const pairStakes = pA && pB ? computePointsBreakdown(pA.elo, pB.elo) : null;
                 const hasMyGame = Boolean(
                   currentPlayerId && (grp.playerAId === currentPlayerId || grp.playerBId === currentPlayerId)
                 );
@@ -835,16 +924,6 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono-tabular">
-                        {pairStakes && (
-                          <span className="rounded bg-black/25 px-2 py-0.5 text-[10px] text-slate-400">
-                            {pairStakes.tierLabel} • W:
-                            <span className="text-emerald-300">{formatPtsDelta(pairStakes.whiteWin.w)}</span>/
-                            <span className={pairStakes.whiteWin.b < 0 ? 'text-rose-400' : 'text-slate-400'}>{formatPtsDelta(pairStakes.whiteWin.b)}</span>
-                            {' • '}D:
-                            <span className={pairStakes.draw.w < 0 ? 'text-rose-400' : 'text-amber-300'}>{formatPtsDelta(pairStakes.draw.w)}</span>/
-                            <span className={pairStakes.draw.b < 0 ? 'text-rose-400' : 'text-amber-300'}>{formatPtsDelta(pairStakes.draw.b)}</span>
-                          </span>
-                        )}
                         <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-bold text-emerald-300">
                           {completedCount > 0 ? `${scoreA.toFixed(1)} – ${scoreB.toFixed(1)}` : `0/${grp.games.length} played`}
                         </span>
@@ -948,7 +1027,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                             {m.brilliantAward && (
                               <div className="mt-2 flex items-center gap-1 rounded bg-teal-500/15 px-2 py-0.5 text-[10px] font-semibold text-teal-300">
                                 <Sparkles className="h-3 w-3 shrink-0" />
-                                <span className="truncate">Brilliant: {m.brilliantAward.san}</span>
+                                <span className="truncate">Brilliant ★: {m.brilliantAward.san}</span>
                               </div>
                             )}
 

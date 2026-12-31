@@ -17,7 +17,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { computeFormatSummary } from '../chess/bracket';
-import { ELO_SCORING_TIERS, computeStandingsAndPrizePool, formatPtsDelta } from '../chess/scoring';
+import { computeStandingsAndPrizePool } from '../chess/scoring';
 import {
   MatchGame,
   ResolvedIdentity,
@@ -195,12 +195,12 @@ export const HubView: React.FC<HubViewProps> = ({
             <p className="text-sm leading-relaxed text-slate-300 sm:text-base">
               {isFree ? (
                 <>
-                  {config.subtitle} • <strong className="text-emerald-300">100% Free Entry ({sym}0)</strong> • Rapid 10+3 (Final G1–2: 15+10) • Elo-Weighted Scoring.
+                  {config.subtitle} • <strong className="text-emerald-300">100% Free Entry ({sym}0)</strong> • Rapid 10+3 (Final G1–2: 15+10) • Equal Chess Scoring (1 / 0.5 / 0).
                 </>
               ) : (
                 <>
                   {config.subtitle} • Hybrid <strong className="text-[#fcd34d]">Paid ({sym}{config.entryFeePaid})</strong> &amp;{' '}
-                  <strong className="text-slate-200">Free ({sym}0)</strong> Entry • Rapid 10+3 (Final G1–2: 15+10) • Elo-Weighted Scoring.
+                  <strong className="text-slate-200">Free ({sym}0)</strong> Entry • Rapid 10+3 (Final G1–2: 15+10) • Equal Chess Scoring (1 / 0.5 / 0).
                 </>
               )}
             </p>
@@ -372,7 +372,7 @@ export const HubView: React.FC<HubViewProps> = ({
                     (even if you selected Paid on the form). Everyone competes free for the{' '}
                     <strong className="text-white">Overall Champion Title</strong>,{' '}
                     <strong className="text-white">Top 4 Playoffs</strong>, and the{' '}
-                    <strong className="text-teal-300">Best Brilliant Move Award (+1.0 pt)</strong>.
+                    <strong className="text-teal-300">Best Brilliant Move Award (Title Honor)</strong>.
                   </>
                 ) : isFree ? (
                   <>
@@ -430,11 +430,11 @@ export const HubView: React.FC<HubViewProps> = ({
               <span>Best Brilliancy</span>
               <Sparkles className="h-4 w-4 text-teal-400" />
             </div>
-            <div className="font-mono-tabular mt-2 text-3xl font-black text-teal-300">
-              +1.0 pt
+            <div className="mt-2.5 text-2xl font-black leading-tight text-teal-300">
+              Title Honor
             </div>
             <div className="mt-1 text-[11px] text-slate-400">
-              Open to all • Title award
+              Separate table • No match pts
             </div>
           </div>
 
@@ -533,7 +533,7 @@ export const HubView: React.FC<HubViewProps> = ({
               { label: 'Runner-Up', value: '2nd Place', sub: 'Grand Final Finalist', highlight: false },
               { label: '3rd Place', value: 'Podium', sub: '3rd Place Match Winner', highlight: false },
               { label: 'Top 4 Playoffs', value: '#1 – #4', sub: 'League Stage Qualifiers', highlight: false },
-              { label: 'Best Brilliant Move', value: '+1.0 pt', sub: 'Stockfish Verified', highlight: false },
+              { label: 'Best Brilliant Move', value: 'Title Honor', sub: 'Separate Table • Stockfish Verified', highlight: false },
             ].map((award) => (
               <div
                 key={award.label}
@@ -558,8 +558,8 @@ export const HubView: React.FC<HubViewProps> = ({
             <div className="flex items-center gap-2.5">
               <Sparkles className="h-4 w-4 shrink-0 text-teal-400" />
               <span className="text-slate-200">
-                <strong className="text-teal-300">Best Brilliant Move Award (+1.0 pt)</strong> — Open to{' '}
-                <strong>all registered players</strong>, verified via Stockfish Game Review.
+                <strong className="text-teal-300">Best Brilliant Move Award (Title Honor)</strong> — Open to{' '}
+                <strong>all registered players</strong>, verified via Stockfish Game Review. Tracked in a separate column &amp; honors table — does NOT stack with match points.
               </span>
             </div>
             <span className="rounded-md bg-emerald-500/20 px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider text-emerald-300">
@@ -615,8 +615,8 @@ export const HubView: React.FC<HubViewProps> = ({
             <div className="flex items-center gap-2.5">
               <Sparkles className="h-4 w-4 shrink-0 text-teal-400" />
               <span className="text-slate-200">
-                <strong className="text-teal-300">{sym}{config.brilliancyPrizeAmount} Best Brilliant Move Award</strong> — Open to{' '}
-                <strong>ALL players (Free &amp; Paid)</strong>, verified via Stockfish Game Review.
+                <strong className="text-teal-300">{sym}{config.brilliancyPrizeAmount} Best Brilliant Move Award (Title Honor)</strong> — Open to{' '}
+                <strong>ALL players (Free &amp; Paid)</strong>, verified via Stockfish Game Review. Tracked in a separate column &amp; honors table — does NOT stack with match points.
               </span>
             </div>
             {pool.brilliancyUnlocked ? (
@@ -632,16 +632,16 @@ export const HubView: React.FC<HubViewProps> = ({
         </section>
       )}
 
-      {/* Format & Elo-Weighted Scoring System */}
+      {/* Format & Equal Point System */}
       <section className="surface-card p-5">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-3">
           <div>
             <h2 className="flex items-center gap-2 text-base font-extrabold text-white">
               <Swords className="h-5 w-5 text-emerald-400" />
-              Format &amp; Elo-Weighted Point System
+              Format &amp; Equal Point System
             </h2>
             <p className="text-xs text-slate-400">
-              When a lower-Elo player beats a higher-Elo player in the league, the underdog gains <strong className="text-emerald-300">bonus points</strong> and the higher-Elo player <strong className="text-rose-400">loses points</strong> in the standings table.
+              Every player earns equal standard chess points regardless of Elo rating — zero bonuses, zero penalties.
             </p>
           </div>
           <span className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-bold text-emerald-200">
@@ -723,46 +723,31 @@ export const HubView: React.FC<HubViewProps> = ({
           </div>
         </div>
 
-        <div className="mt-4 overflow-x-auto rounded-xl border border-white/8">
-          <table className="w-full min-w-[600px] text-left text-xs">
-            <thead className="border-b border-white/8 bg-[#131720] text-[10px] font-bold uppercase tracking-wider text-slate-400">
-              <tr>
-                <th className="px-3.5 py-2.5">Tier</th>
-                <th className="px-3.5 py-2.5">Elo Gap</th>
-                <th className="px-3.5 py-2.5 text-right">Lower Beats Higher</th>
-                <th className="px-3.5 py-2.5 text-right">Higher Loses</th>
-                <th className="px-3.5 py-2.5 text-center">Draw (Low / High)</th>
-                <th className="px-3.5 py-2.5 text-right">Higher Beats Lower</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-white/[0.06] font-mono-tabular">
-              {ELO_SCORING_TIERS.map((t) => (
-                <tr key={t.tier} className="hover:bg-white/[0.02]">
-                  <td className="px-3.5 py-2 font-sans font-bold text-white">{t.label}</td>
-                  <td className="px-3.5 py-2 text-slate-300">{t.gapRange}</td>
-                  <td className="px-3.5 py-2 text-right font-bold text-emerald-300">
-                    {formatPtsDelta(t.underdogWin)}
-                  </td>
-                  <td className={`px-3.5 py-2 text-right font-bold ${t.favoriteLoss < 0 ? 'text-rose-400' : 'text-slate-400'}`}>
-                    {formatPtsDelta(t.favoriteLoss)}
-                  </td>
-                  <td className="px-3.5 py-2 text-center text-slate-300">
-                    <span className="text-emerald-300">{formatPtsDelta(t.underdogDraw)}</span>
-                    <span className="mx-1 text-slate-600">/</span>
-                    <span className={t.favoriteDraw < 0 ? 'text-rose-400' : 'text-slate-300'}>
-                      {formatPtsDelta(t.favoriteDraw)}
-                    </span>
-                  </td>
-                  <td className="px-3.5 py-2 text-right text-slate-200">
-                    {formatPtsDelta(t.favoriteWin)} <span className="text-slate-500">/ 0.0</span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        <div className="mt-4 grid gap-3 sm:grid-cols-3">
+          <div className="flex items-center justify-between rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3">
+            <div>
+              <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">Win</div>
+              <div className="text-[11px] text-slate-300">Full point</div>
+            </div>
+            <span className="font-mono-tabular text-2xl font-black text-emerald-300">1.0 pt</span>
+          </div>
+          <div className="flex items-center justify-between rounded-xl border border-amber-400/35 bg-amber-500/10 px-4 py-3">
+            <div>
+              <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300">Draw</div>
+              <div className="text-[11px] text-slate-300">Shared point</div>
+            </div>
+            <span className="font-mono-tabular text-2xl font-black text-amber-200">0.5 pt</span>
+          </div>
+          <div className="flex items-center justify-between rounded-xl border border-white/10 bg-[#131720] px-4 py-3">
+            <div>
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Loss</div>
+              <div className="text-[11px] text-slate-400">No penalty</div>
+            </div>
+            <span className="font-mono-tabular text-2xl font-black text-slate-200">0.0 pt</span>
+          </div>
         </div>
-        <p className="mt-2 text-[11px] text-slate-400">
-          League points apply to Stage 1 ({formatSummary.legs}× Round-Robin). Playoff series (Semifinals Bo3 &amp; Grand Final Bo5) use standard match scoring: Win 1.0, Draw 0.5, Loss 0.0.
+        <p className="mt-2.5 text-[11px] text-slate-400">
+          Same for every player regardless of Elo rating — zero bonuses, zero penalties. Applies across Stage 1 ({formatSummary.legs}× Round-Robin) and Playoffs (Semifinals Bo3 &amp; Grand Final Bo5). <strong className="text-teal-300">Brilliant Move honors</strong> are tracked in a separate column &amp; honors table — they do NOT stack with match points.
         </p>
       </section>
 
@@ -925,7 +910,7 @@ export const HubView: React.FC<HubViewProps> = ({
                 <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#f5b82e]/20 text-[11px] font-black text-[#fcd34d]">3</span>
                 <div>
                   <div className="font-bold text-white">Auto-Scored Standings → Playoffs</div>
-                  <div className="text-[11px] text-slate-400">Results update standings instantly with Elo-weighted points. Top 4 advance to Bo3 Semifinals &amp; Bo5 Final.</div>
+                  <div className="text-[11px] text-slate-400">Results update standings instantly with equal chess points (1 / 0.5 / 0). Top 4 advance to Bo3 Semifinals &amp; Bo5 Final.</div>
                 </div>
               </div>
             </div>

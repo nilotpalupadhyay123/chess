@@ -1036,8 +1036,8 @@ export function App() {
                 </h2>
                 <p className="mt-1.5 text-xs text-slate-400">
                   {effectiveConfig.isFreeTournament
-                    ? 'Standings, Elo-weighted points, and Top 4 playoff seeds appear automatically for this free tournament.'
-                    : 'The live standings table, Elo-weighted points, and roll-down cash payouts appear automatically as soon as players register on the Google Form.'}
+                    ? 'Standings, equal chess points (1 / 0.5 / 0), and Top 4 playoff seeds appear automatically for this free tournament.'
+                    : 'The live standings table, equal chess points (1 / 0.5 / 0), and roll-down cash payouts appear automatically as soon as players register on the Google Form.'}
                 </p>
                 <button type="button" onClick={() => setTab('hub')} className="btn-chess-primary mt-4 px-5 py-2 text-xs">
                   Back to Tournament Hub

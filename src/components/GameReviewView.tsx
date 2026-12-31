@@ -1132,19 +1132,13 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-teal-400/40 bg-teal-500/20 px-2.5 py-1.5 text-[11px] font-bold text-teal-200 hover:bg-teal-500/35"
                             >
                               <Sparkles className="h-3.5 w-3.5" />
-                              {activeMatch.stage === 'playoffs'
-                                ? isFree
-                                  ? 'Best Move Nomination (Playoffs)'
-                                  : `Best Move Nomination (${tournament?.currencySymbol || '₹'}${tournament?.brilliancyPrizeAmount ?? 25})`
-                                : isFree
-                                ? 'Award +1.0 Brilliant & Nominate Best Move'
-                                : `Award +1.0 Brilliant & Nominate (${tournament?.currencySymbol || '₹'}${tournament?.brilliancyPrizeAmount ?? 25})`}
+                              {isFree
+                                ? 'Award Brilliant Move (Separate Honor)'
+                                : `Award Brilliant Move & Nominate (${tournament?.currencySymbol || '₹'}${tournament?.brilliancyPrizeAmount ?? 25})`}
                             </button>
-                            {activeMatch.stage === 'playoffs' && (
-                              <span className="text-[10px] text-amber-200/90">
-                                Best Move Nomination only — the +1.0 pt bonus applies only to Stage 1 League standings.
-                              </span>
-                            )}
+                            <span className="text-[10px] text-teal-200/85">
+                              Appears in the separate Brilliant ★ column &amp; Brilliant Move Honors table — does NOT add to match points.
+                            </span>
                           </div>
                           {activeMatch.brilliantAward && (
                             <button

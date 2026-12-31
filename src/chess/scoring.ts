@@ -6,6 +6,8 @@ import {
   Tournament,
 } from '../types/tournament';
 
+export const STANDARD_SCORING = { win: 1, draw: 0.5, loss: 0 } as const;
+
 export interface EloScoringTierRow {
   tier: 0 | 1 | 2 | 3;
   label: string;
@@ -19,15 +21,22 @@ export interface EloScoringTierRow {
 }
 
 export const ELO_SCORING_TIERS: EloScoringTierRow[] = [
-  { tier: 0, label: 'Even Match', gapRange: '0–100 Elo', underdogWin: 3.0, favoriteLoss: 0.0, underdogDraw: 1.0, favoriteDraw: 1.0, favoriteWin: 3.0, underdogLoss: 0.0 },
-  { tier: 1, label: 'Tier 1', gapRange: '101–250 Elo', underdogWin: 3.75, favoriteLoss: -0.5, underdogDraw: 1.5, favoriteDraw: -0.25, favoriteWin: 2.5, underdogLoss: 0.0 },
-  { tier: 2, label: 'Tier 2', gapRange: '251–400 Elo', underdogWin: 4.5, favoriteLoss: -1.0, underdogDraw: 2.0, favoriteDraw: -0.5, favoriteWin: 2.25, underdogLoss: 0.0 },
-  { tier: 3, label: 'Tier 3', gapRange: '401+ Elo', underdogWin: 5.25, favoriteLoss: -1.5, underdogDraw: 2.5, favoriteDraw: -0.75, favoriteWin: 2.0, underdogLoss: 0.0 },
+  {
+    tier: 0,
+    label: 'Standard',
+    gapRange: 'All Elo ratings',
+    underdogWin: STANDARD_SCORING.win,
+    favoriteLoss: STANDARD_SCORING.loss,
+    underdogDraw: STANDARD_SCORING.draw,
+    favoriteDraw: STANDARD_SCORING.draw,
+    favoriteWin: STANDARD_SCORING.win,
+    underdogLoss: STANDARD_SCORING.loss,
+  },
 ];
 
 export interface PointsBreakdown {
   diff: number;
-  tier: 0 | 1 | 2 | 3; // 0 = dead-zone (<= 100)
+  tier: 0 | 1 | 2 | 3;
   tierLabel: string;
   favoriteColor: 'w' | 'b' | null;
   whiteWin: { w: number; b: number };
@@ -36,60 +45,20 @@ export interface PointsBreakdown {
 }
 
 /**
- * Elo-Weighted Point System (with 100-Elo Dead-Zone):
- * - diff <= 100: Win +3.0, Draw +1.0, Loss 0.0 for both players.
- * - diff > 100: tier = Math.min(3, Math.ceil((diff - 100) / 150))
- *     Underdog Win: Underdog +(3.0 + 0.75 * tier) | Favorite -(0.5 * tier)
- *     Draw:         Underdog +(1.0 + 0.5 * tier)  | Favorite -(0.25 * tier)
- *     Favorite Win: Favorite +2.5 (T1), +2.25 (T2), +2.0 (T3) | Underdog 0.0
+ * Equal Standard Chess Scoring (identical for all players regardless of Elo):
+ * - Win:  1.0
+ * - Draw: 0.5
+ * - Loss: 0.0
  */
-export function computePointsBreakdown(whiteElo: number, blackElo: number): PointsBreakdown {
-  const wE = Number.isFinite(whiteElo) ? whiteElo : 1000;
-  const bE = Number.isFinite(blackElo) ? blackElo : 1000;
-  const diff = Math.abs(wE - bE);
-
-  if (diff <= 100) {
-    return {
-      diff,
-      tier: 0,
-      tierLabel: 'Even Match (≤100 Elo)',
-      favoriteColor: null,
-      whiteWin: { w: 3, b: 0 },
-      draw: { w: 1, b: 1 },
-      blackWin: { w: 0, b: 3 },
-    };
-  }
-
-  const tier = Math.min(3, Math.ceil((diff - 100) / 150)) as 1 | 2 | 3;
-  const favIsWhite = wE > bE;
-  const favWinPts = tier === 1 ? 2.5 : tier === 2 ? 2.25 : 2.0;
-  const undWinPts = 3.0 + 0.75 * tier;
-  const favLossPts = -(0.5 * tier);
-  const undDrawPts = 1.0 + 0.5 * tier;
-  const favDrawPts = -(0.25 * tier);
-
-  const tierLabel = `Tier ${tier} (${diff} Elo gap)`;
-
-  if (favIsWhite) {
-    return {
-      diff,
-      tier,
-      tierLabel,
-      favoriteColor: 'w',
-      whiteWin: { w: favWinPts, b: 0 },
-      draw: { w: favDrawPts, b: undDrawPts },
-      blackWin: { w: favLossPts, b: undWinPts },
-    };
-  }
-
+export function computePointsBreakdown(_whiteElo?: number, _blackElo?: number): PointsBreakdown {
   return {
-    diff,
-    tier,
-    tierLabel,
-    favoriteColor: 'b',
-    whiteWin: { w: undWinPts, b: favLossPts },
-    draw: { w: undDrawPts, b: favDrawPts },
-    blackWin: { w: 0, b: favWinPts },
+    diff: 0,
+    tier: 0,
+    tierLabel: 'Equal Scoring (1 / 0.5 / 0)',
+    favoriteColor: null,
+    whiteWin: { w: STANDARD_SCORING.win, b: STANDARD_SCORING.loss },
+    draw: { w: STANDARD_SCORING.draw, b: STANDARD_SCORING.draw },
+    blackWin: { w: STANDARD_SCORING.loss, b: STANDARD_SCORING.win },
   };
 }
 
@@ -364,58 +333,48 @@ export function computeStandingsAndPrizePool(tournament: Tournament): {
       continue;
     }
 
-    const pts = computePointsBreakdown(wPlayer.elo, bPlayer.elo);
     wStat.played += 1;
     bStat.played += 1;
 
     if (m.winnerId === m.whiteId) {
       wStat.wins += 1;
       bStat.losses += 1;
-      if (m.endReason === 'disqualification') {
-        wStat.leaguePoints += Math.max(3, pts.whiteWin.w);
-        bStat.leaguePoints += 0;
-      } else {
-        wStat.leaguePoints += pts.whiteWin.w;
-        bStat.leaguePoints += pts.whiteWin.b;
-      }
+      wStat.leaguePoints += STANDARD_SCORING.win;
+      bStat.leaguePoints += STANDARD_SCORING.loss;
       wStat.opponentsDefeated.push(m.blackId);
     } else if (m.winnerId === m.blackId) {
       bStat.wins += 1;
       wStat.losses += 1;
-      if (m.endReason === 'disqualification') {
-        bStat.leaguePoints += Math.max(3, pts.blackWin.b);
-        wStat.leaguePoints += 0;
-      } else {
-        wStat.leaguePoints += pts.blackWin.w;
-        bStat.leaguePoints += pts.blackWin.b;
-      }
+      bStat.leaguePoints += STANDARD_SCORING.win;
+      wStat.leaguePoints += STANDARD_SCORING.loss;
       bStat.opponentsDefeated.push(m.whiteId);
     } else {
       wStat.draws += 1;
       bStat.draws += 1;
-      wStat.leaguePoints += pts.draw.w;
-      bStat.leaguePoints += pts.draw.b;
+      wStat.leaguePoints += STANDARD_SCORING.draw;
+      bStat.leaguePoints += STANDARD_SCORING.draw;
       wStat.opponentsDrawn.push(m.blackId);
       bStat.opponentsDrawn.push(m.whiteId);
     }
   }
 
-  // Add verified Brilliant Move bonus (+1.0 max 1 per game, league stage only, stripped if DQ)
-  for (const m of leagueMatches) {
+  // Count verified Brilliant Move awards separately across ALL matches (league + playoffs) for non-DQ players.
+  // These do NOT stack onto league match points / totalPoints.
+  for (const m of allMatches) {
     const aw = m.brilliantAward;
     if (!aw) continue;
     const p = playerMap.get(aw.playerId);
     const st = stats.get(aw.playerId);
     if (!p || !st || isPlayerBannedOrDQ(p, tournament)) continue;
-    st.brilliancyBonus += 1.0;
+    st.brilliancyBonus += 1;
   }
 
-  // Build initial rows & compute Sonneborn-Berger tiebreak
+  // Build initial rows & compute Sonneborn-Berger tiebreak strictly from pure leaguePoints
   const rawRows: StandingRow[] = players.map((p) => {
     const st = stats.get(p.id)!;
     const isDQ = isPlayerBannedOrDQ(p, tournament);
     const isSuspended = !isDQ && p.disciplineStatus === 'suspended';
-    const totalPoints = Number((isDQ ? 0 : st.leaguePoints + st.brilliancyBonus).toFixed(2));
+    const totalPoints = Number((isDQ ? 0 : st.leaguePoints).toFixed(2));
     const trust = computePlayerTrust(p, allMatches, tournament.proctorStatuses || {});
     return {
       rank: 0,
@@ -590,6 +549,86 @@ export function computeStandingsAndPrizePool(tournament: Tournament): {
     prizePool,
     top4PlayoffSeeds,
   };
+}
+
+export interface BrilliancyLeaderboardRow {
+  rank: number;
+  player: Player;
+  count: number;
+  awards: Array<{ award: NonNullable<MatchGame['brilliantAward']>; roundName: string; matchId: string }>;
+  isCrownedWinner: boolean;
+}
+
+export function computeBrilliancyLeaderboard(tournament: Tournament): {
+  rows: BrilliancyLeaderboardRow[];
+  allAwards: Array<{ award: NonNullable<MatchGame['brilliantAward']>; roundName: string; matchId: string }>;
+} {
+  const players = tournament.players || [];
+  const playerMap = new Map(players.map((p) => [p.id, p]));
+  const allMatches = Object.values(tournament.matches || {});
+
+  const allAwards: Array<{
+    award: NonNullable<MatchGame['brilliantAward']>;
+    roundName: string;
+    matchId: string;
+  }> = [];
+  const awardsByPlayer = new Map<
+    string,
+    Array<{ award: NonNullable<MatchGame['brilliantAward']>; roundName: string; matchId: string }>
+  >();
+
+  for (const m of allMatches) {
+    const aw = m.brilliantAward;
+    if (!aw) continue;
+    const p = playerMap.get(aw.playerId);
+    if (!p || isPlayerBannedOrDQ(p, tournament)) continue;
+    const entry = {
+      award: aw,
+      roundName: m.roundName || (m.stage === 'playoffs' ? 'Playoffs' : `Round ${m.round}`),
+      matchId: m.id,
+    };
+    allAwards.push(entry);
+    const list = awardsByPlayer.get(p.id) || [];
+    list.push(entry);
+    awardsByPlayer.set(p.id, list);
+  }
+
+  allAwards.sort((a, b) => (b.award.awardedAt || 0) - (a.award.awardedAt || 0));
+
+  const rows: BrilliancyLeaderboardRow[] = [];
+  for (const [playerId, awards] of awardsByPlayer.entries()) {
+    const player = playerMap.get(playerId);
+    if (!player) continue;
+    awards.sort((a, b) => (b.award.awardedAt || 0) - (a.award.awardedAt || 0));
+    const isCrownedWinner =
+      Boolean(
+        tournament.brilliancyWinnerAwardId &&
+          awards.some((item) => item.award.id === tournament.brilliancyWinnerAwardId)
+      ) || Boolean(tournament.brilliancyWinnerId && tournament.brilliancyWinnerId === player.id);
+
+    rows.push({
+      rank: 0,
+      player,
+      count: awards.length,
+      awards,
+      isCrownedWinner,
+    });
+  }
+
+  rows.sort((a, b) => {
+    if (a.isCrownedWinner !== b.isCrownedWinner) return a.isCrownedWinner ? -1 : 1;
+    if (b.count !== a.count) return b.count - a.count;
+    const aLatest = a.awards[0]?.award.awardedAt || 0;
+    const bLatest = b.awards[0]?.award.awardedAt || 0;
+    if (bLatest !== aLatest) return bLatest - aLatest;
+    return a.player.name.localeCompare(b.player.name);
+  });
+
+  rows.forEach((row, idx) => {
+    row.rank = idx + 1;
+  });
+
+  return { rows, allAwards };
 }
 
 /**

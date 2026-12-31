@@ -1718,7 +1718,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                 <h3 className="flex items-center gap-2 text-sm font-extrabold text-white">
                   <Sparkles className="h-4 w-4 text-teal-400" />
                   {isFree
-                    ? 'Best Brilliant Move Award (+1.0 pt)'
+                    ? 'Best Brilliant Move Award (Separate Honor)'
                     : `${sym}${tournament.brilliancyPrizeAmount} Best Brilliant Move Award`}
                 </h3>
                 <span
@@ -1737,8 +1737,8 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               </div>
               <p className="text-[11px] text-slate-400">
                 {isFree
-                  ? 'Open to all players. Inspect any completed match inside Game Review to award +1.0 pt and nominate a move here.'
-                  : 'Open to BOTH Free & Paid players. Inspect any completed match inside Game Review to award +1.0 pt and nominate a move here.'}
+                  ? 'Open to all players. Inspect any completed match inside Game Review to award a Brilliant Move — shown in its own column & honors table without stacking onto match points.'
+                  : 'Open to BOTH Free & Paid players. Inspect any completed match inside Game Review to award a Brilliant Move — shown in its own column & honors table without stacking onto match points.'}
               </p>
 
               {nominatedAwards.length === 0 ? (
