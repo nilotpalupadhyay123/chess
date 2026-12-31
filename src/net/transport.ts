@@ -1,6 +1,5 @@
 import {
   Database,
-  get,
   onChildAdded,
   onValue,
   push,
@@ -19,8 +18,7 @@ import {
   isHostEmail,
   normalizeEmail,
 } from '../config/tournamentConfig';
-import { getFirebaseBundle } from '../services/firebaseApp';
-import { stripUndefined } from '../services/firestoreService';
+import { getFirebaseBundle, runSafeRtdbTransaction, stripUndefined } from '../services/firebaseApp';
 import {
   ChatMessage,
   FirebaseConfigJson,
@@ -414,39 +412,22 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
 
     async dispatchAction(rawCode, action, actor) {
       const code = rawCode.toUpperCase();
-      let errorMsg: string | undefined;
-      let committed = false;
-
       try {
-        // Hydrate server value before runTransaction so cold cache never aborts falsely on null!
-        const nodeRef = ref(db, `tournaments/${code}`);
-        const pre = await get(nodeRef);
-        if (!pre.exists()) {
-          return { ok: false, error: 'Tournament document not initialized yet.' };
-        }
+        const txRes = await runSafeRtdbTransaction<Tournament>(
+          ref(db, `tournaments/${code}`),
+          (currentRaw) => {
+            const normalized = normalizeTournamentArrays(currentRaw);
+            const res = applyTournamentAction(normalized, action, Date.now() + serverOffsetMs, actor);
+            if (res.error) return { error: res.error };
+            return { value: res.tournament };
+          },
+          'Tournament document not initialized yet.'
+        );
 
-        const tx = await runTransaction(nodeRef, (currentRaw: Tournament | null) => {
-          if (!currentRaw) {
-            errorMsg = 'Tournament document not initialized yet.';
-            committed = false;
-            return undefined; // Never return null!
-          }
-          const normalized = normalizeTournamentArrays(currentRaw);
-          const res = applyTournamentAction(normalized, action, Date.now() + serverOffsetMs, actor);
-          if (res.error) {
-            errorMsg = res.error;
-            committed = false;
-            return undefined;
-          }
-          committed = true;
-          return stripUndefined(res.tournament);
-        });
-
-        if (!committed || !tx.committed) {
-          return { ok: false, error: errorMsg || 'Update rejected by database rules or validation.' };
+        if (!txRes.ok) {
+          return { ok: false, error: txRes.error || 'Update rejected by database rules or validation.' };
         }
-        const rawAfter = tx.snapshot.val() as Tournament | null;
-        return { ok: true, tournament: rawAfter ? normalizeTournamentArrays(rawAfter) : undefined };
+        return { ok: true, tournament: txRes.value ? normalizeTournamentArrays(txRes.value) : undefined };
       } catch (err) {
         return {
           ok: false,

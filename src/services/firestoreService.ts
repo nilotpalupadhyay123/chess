@@ -7,7 +7,8 @@ import {
   setDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { getFirebaseBundle } from './firebaseApp';
+import { getFirebaseBundle, stripUndefined } from './firebaseApp';
+export { stripUndefined };
 import { emailToDocKey, normalizeEmail } from '../config/tournamentConfig';
 import {
   BanRecord,
@@ -38,10 +39,6 @@ export function subscribeFirestoreConfig(
       // Ignore permission/offline noise silently in console
     }
   );
-}
-
-export function stripUndefined<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }
 
 export async function saveFirestoreConfig(cfg: Partial<TournamentRuntimeConfig>): Promise<{ ok: boolean; error?: string }> {

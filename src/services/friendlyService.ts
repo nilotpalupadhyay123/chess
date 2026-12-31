@@ -1,10 +1,9 @@
 import { Chess } from 'chess.js';
-import { get, onValue, ref, runTransaction, set } from 'firebase/database';
+import { onValue, ref, set } from 'firebase/database';
 import { START_FEN, uid } from '../chess/bracket';
 import { isPlayerBannedOrDQ } from '../chess/scoring';
 import { getModePreference, normalizeEmail } from '../config/tournamentConfig';
-import { getFirebaseBundle } from './firebaseApp';
-import { stripUndefined } from './firestoreService';
+import { getFirebaseBundle, runSafeRtdbTransaction, stripUndefined } from './firebaseApp';
 import {
   Color,
   FriendlyGame,
@@ -209,37 +208,20 @@ async function mutateFriendlyGame(
   const nowMs = getServerNow();
 
   if (rtdb) {
-    let errorMsg: string | undefined;
-    let committed = false;
     try {
-      const nodeRef = ref(rtdb, `friendly/${code}/${gameId}`);
-      const pre = await get(nodeRef);
-      if (!pre.exists()) {
-        return { ok: false, error: 'Friendly game not found.' };
-      }
-      const tx = await runTransaction(
-        nodeRef,
-        (raw: FriendlyGame | null) => {
-          if (!raw) {
-            errorMsg = 'Friendly game not found.';
-            committed = false;
-            return undefined; // Never return null (would delete node on cold cache!)
-          }
+      const txRes = await runSafeRtdbTransaction<FriendlyGame>(
+        ref(rtdb, `friendly/${code}/${gameId}`),
+        (raw) => {
           const res = updater(normalizeGame(raw), nowMs);
-          if (res.error) {
-            errorMsg = res.error;
-            committed = false;
-            return undefined;
-          }
-          committed = true;
-          return stripUndefined({ ...res.game, updatedAt: nowMs });
-        }
+          if (res.error) return { error: res.error };
+          return { value: { ...res.game, updatedAt: nowMs } };
+        },
+        'Friendly game not found.'
       );
-      if (!committed || !tx.committed) {
-        return { ok: false, error: errorMsg || 'Update rejected by database.' };
+      if (!txRes.ok) {
+        return { ok: false, error: txRes.error || 'Update rejected by database.' };
       }
-      const after = tx.snapshot.val() as FriendlyGame | null;
-      return { ok: true, game: after ? normalizeGame(after) : undefined };
+      return { ok: true, game: txRes.value ? normalizeGame(txRes.value) : undefined };
     } catch (err) {
       return {
         ok: false,
@@ -860,37 +842,20 @@ async function mutateRoom(
   const nowMs = getServerNow();
 
   if (rtdb) {
-    let errorMsg: string | undefined;
-    let committed = false;
     try {
-      const nodeRef = ref(rtdb, `friendlyRooms/${roomCode}`);
-      const pre = await get(nodeRef);
-      if (!pre.exists()) {
-        return { ok: false, error: `Room ${roomCode} not found.` };
-      }
-      const tx = await runTransaction(
-        nodeRef,
-        (raw: FriendlyRoom | null) => {
-          if (!raw) {
-            errorMsg = `Room ${roomCode} not found.`;
-            committed = false;
-            return undefined; // Never return null!
-          }
+      const txRes = await runSafeRtdbTransaction<FriendlyRoom>(
+        ref(rtdb, `friendlyRooms/${roomCode}`),
+        (raw) => {
           const res = updater(normalizeRoom(raw), nowMs);
-          if (res.error) {
-            errorMsg = res.error;
-            committed = false;
-            return undefined;
-          }
-          committed = true;
-          return stripUndefined({ ...res.room, updatedAt: nowMs });
-        }
+          if (res.error) return { error: res.error };
+          return { value: { ...res.room, updatedAt: nowMs } };
+        },
+        `Room ${roomCode} not found.`
       );
-      if (!committed || !tx.committed) {
-        return { ok: false, error: errorMsg || 'Update rejected by database.' };
+      if (!txRes.ok) {
+        return { ok: false, error: txRes.error || 'Update rejected by database.' };
       }
-      const after = tx.snapshot.val() as FriendlyRoom | null;
-      return { ok: true, room: after ? normalizeRoom(after) : undefined };
+      return { ok: true, room: txRes.value ? normalizeRoom(txRes.value) : undefined };
     } catch (err) {
       return {
         ok: false,
