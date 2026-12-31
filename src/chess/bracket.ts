@@ -1077,7 +1077,7 @@ export function createEmptyTournament(
     proctorPolicy: 'strict',
     includeThirdPlace: true,
     allowSpectatorChat: true,
-    allowTakebacks: false,
+    allowTakebacks: true,
     players: [],
     matches: {},
     totalRounds: 0,
