@@ -895,7 +895,11 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => abortRef.current?.abort()}
+                onClick={() => {
+                  abortRef.current?.abort();
+                  setLoading(false);
+                  setProgress({ cur: 0, total: 1, msg: '' });
+                }}
                 className="mt-4 cursor-pointer text-xs text-[#b9b5ad] underline hover:text-white"
               >
                 Cancel

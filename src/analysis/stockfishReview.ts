@@ -279,6 +279,7 @@ export function getMoveTimeForDepth(depth: number): number {
 export class StockfishClient {
   private worker: Worker | null = null;
   private readyPromise: Promise<void> | null = null;
+  private abortInit: (() => void) | null = null;
   private destroyed = false;
   private currentSkill = 20;
   private cancelActiveEval: (() => void) | null = null;
@@ -330,6 +331,7 @@ export class StockfishClient {
         const failInit = (err: Error) => {
           clearInterval(watchdog);
           cleanupPort();
+          if (this.abortInit) this.abortInit = null;
           try {
             w.terminate();
           } catch {
@@ -339,6 +341,7 @@ export class StockfishClient {
           this.readyPromise = null;
           reject(err);
         };
+        this.abortInit = () => failInit(new Error('Analysis cancelled'));
 
         // Stall watchdog: stays alive as long as bytes keep streaming (handles slow Wi-Fi gracefully!)
         const stallLimitMs = this.variant === 'full' ? 45_000 : 20_000;
@@ -364,6 +367,7 @@ export class StockfishClient {
           } else if (line.includes('readyok')) {
             clearInterval(watchdog);
             cleanupPort();
+            this.abortInit = null;
             w.removeEventListener('message', onMsg);
             resolve();
           }
@@ -585,6 +589,11 @@ export class StockfishClient {
 
   destroy() {
     this.destroyed = true;
+    if (this.abortInit) {
+      const fn = this.abortInit;
+      this.abortInit = null;
+      fn();
+    }
     if (this.cancelActiveEval) {
       this.cancelActiveEval();
       this.cancelActiveEval = null;
@@ -805,7 +814,7 @@ export async function runGameReview(opts: {
         100,
         dl.percent >= 1
           ? 'Compiling Stockfish 19 Full NNUE WASM...'
-          : `Downloading Full NNUE: ${loadedMb} / ${totalMb} MB (${dl.speedText}${dl.etaText ? ` • ETA ${dl.etaText}` : ''})`
+          : 'Downloading Stockfish 19 Full NNUE...'
       );
     });
     opts.signal?.removeEventListener('abort', onAbortDuringInit);
