@@ -44,8 +44,19 @@ function doGet() {
       var name  = iName >= 0 ? String(row[iName] || '').trim() : '';
       if (!email || email.indexOf('@') === -1 || !name) continue;
 
-      var rawElo = iElo >= 0 ? parseInt(String(row[iElo] || '').replace(/[^\d]/g, ''), 10) : 1000;
+      var eloMatch = iElo >= 0 ? String(row[iElo] || '').match(/\d+(?:\.\d+)?/) : null;
+      var rawElo = eloMatch ? Math.round(parseFloat(eloMatch[0])) : 1000;
       var elo = !isNaN(rawElo) && rawElo >= 100 ? Math.min(3500, rawElo) : 1000;
+
+      var ts = '';
+      if (iTs >= 0 && row[iTs]) {
+        try {
+          var d = new Date(row[iTs]);
+          ts = !isNaN(d.getTime()) ? d.toISOString() : '';
+        } catch (e) {
+          ts = '';
+        }
+      }
 
       // Tournament converted to 100% FREE — omit paymentRef and mark everyone FREE.
       byEmail[email] = {
@@ -56,7 +67,7 @@ function doGet() {
         profile: iProfile >= 0 ? String(row[iProfile] || '').trim() : '',
         entryTier: 'FREE',
         paymentRef: '',
-        timestamp: iTs >= 0 && row[iTs] ? new Date(row[iTs]).toISOString() : '',
+        timestamp: ts,
       };
     }
 

@@ -1111,30 +1111,41 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
 
                       {isHost && activeMatch && dispatch && (
                         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2.5">
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const moverId =
-                                currentMove.color === 'w' ? activeMatch.whiteId : activeMatch.blackId;
-                              if (!moverId) return;
-                              const res = await dispatch({
-                                type: 'AWARD_BRILLIANT_MOVE',
-                                matchId: activeMatch.id,
-                                playerId: moverId,
-                                ply: currentMove.ply,
-                                san: currentMove.san,
-                                note: `${CLASSIFICATION_META[currentMove.classification].label}: ${currentMove.san}`,
-                                nominateForCash: !isFree,
-                              });
-                              if (!res.ok) setError(res.error || 'Failed to save Brilliant award.');
-                            }}
-                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-teal-400/40 bg-teal-500/20 px-2.5 py-1.5 text-[11px] font-bold text-teal-200 hover:bg-teal-500/35"
-                          >
-                            <Sparkles className="h-3.5 w-3.5" />
-                            {isFree
-                              ? 'Award +1.0 Brilliant & Nominate Best Move'
-                              : `Award +1.0 Brilliant & Nominate (${tournament?.currencySymbol || '₹'}${tournament?.brilliancyPrizeAmount ?? 25})`}
-                          </button>
+                          <div className="flex flex-col gap-1">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const moverId =
+                                  currentMove.color === 'w' ? activeMatch.whiteId : activeMatch.blackId;
+                                if (!moverId) return;
+                                const res = await dispatch({
+                                  type: 'AWARD_BRILLIANT_MOVE',
+                                  matchId: activeMatch.id,
+                                  playerId: moverId,
+                                  ply: currentMove.ply,
+                                  san: currentMove.san,
+                                  note: `${CLASSIFICATION_META[currentMove.classification].label}: ${currentMove.san}`,
+                                  nominateForCash: !isFree,
+                                });
+                                if (!res.ok) setError(res.error || 'Failed to save Brilliant award.');
+                              }}
+                              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-teal-400/40 bg-teal-500/20 px-2.5 py-1.5 text-[11px] font-bold text-teal-200 hover:bg-teal-500/35"
+                            >
+                              <Sparkles className="h-3.5 w-3.5" />
+                              {activeMatch.stage === 'playoffs'
+                                ? isFree
+                                  ? 'Best Move Nomination (Playoffs)'
+                                  : `Best Move Nomination (${tournament?.currencySymbol || '₹'}${tournament?.brilliancyPrizeAmount ?? 25})`
+                                : isFree
+                                ? 'Award +1.0 Brilliant & Nominate Best Move'
+                                : `Award +1.0 Brilliant & Nominate (${tournament?.currencySymbol || '₹'}${tournament?.brilliancyPrizeAmount ?? 25})`}
+                            </button>
+                            {activeMatch.stage === 'playoffs' && (
+                              <span className="text-[10px] text-amber-200/90">
+                                Best Move Nomination only — the +1.0 pt bonus applies only to Stage 1 League standings.
+                              </span>
+                            )}
+                          </div>
                           {activeMatch.brilliantAward && (
                             <button
                               type="button"

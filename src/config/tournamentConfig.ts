@@ -47,7 +47,7 @@ function parseEnvHostEmails(): string[] {
 export const DEFAULT_TOURNAMENT_CONFIG: TournamentRuntimeConfig = {
   code: 'NYCA27',
   name: 'New Year Chess Arena 2027',
-  subtitle: '3× Round-Robin League • Top 4 Playoffs (SF Bo3 • Final Bo5) • Live Proctored Arena',
+  subtitle: '3× Round-Robin (3 games/pair) • Rapid 10+0 • Top 4 Playoffs (SF Bo3 • 3rd Bo1 • Final Bo5)',
   datesLabel: 'Jan 1–5, 2027',
   startIso: '2027-01-01T00:00:00+05:30',
   endIso: '2027-01-05T23:59:59+05:30',

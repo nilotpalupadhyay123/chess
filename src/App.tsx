@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
+  Calendar,
   Cloud,
   Crown,
   Home,
@@ -78,7 +79,7 @@ import { StandingsView } from './components/StandingsView';
 
 const LS_THEME = 'nyca27_board_theme_v1';
 
-type AppTab = 'hub' | 'standings' | 'match' | 'friendly' | 'bots' | 'review' | 'host' | 'profile';
+type AppTab = 'hub' | 'schedule' | 'standings' | 'match' | 'friendly' | 'bots' | 'review' | 'host' | 'profile';
 
 export function App() {
   const [transport, setTransport] = useState<TournamentTransport | null>(null);
@@ -104,6 +105,8 @@ export function App() {
     }
   });
   const [tab, setTab] = useState<AppTab>(() => (initialRoomCode ? 'friendly' : 'hub'));
+  const [standingsSubTab, setStandingsSubTab] = useState<'table' | 'league' | 'playoffs'>('table');
+  const [standingsSignal, setStandingsSignal] = useState(0);
   const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
   const [reviewMatchId, setReviewMatchId] = useState<string | null>(null);
   const [reviewPgn, setReviewPgn] = useState<{ pgn: string; white: string; black: string } | null>(null);
@@ -267,7 +270,6 @@ export function App() {
         setTournament(t);
       },
       onError: (err) => {
-        setTournamentLoaded(true);
         setDbError(err);
       },
       onChat: (msg) => {
@@ -318,15 +320,7 @@ export function App() {
     const isBanned = banRecord?.status === 'banned';
     const isSuspended = !isBanned && banRecord?.status === 'suspended';
 
-    const mergedCfg = getEffectiveTournamentConfig({
-      ...remoteConfig,
-      hostEmails: [
-        ...(effectiveConfig.hostEmails || []),
-        ...(tournament?.hostEmails || []),
-      ],
-    });
-
-    if (isHostEmail(email, mergedCfg)) {
+    if (isHostEmail(email, effectiveConfig)) {
       return { user: authUser, role: 'host', player: null, banRecord: null, isBanned: false, isSuspended: false };
     }
 
@@ -352,7 +346,7 @@ export function App() {
       isBanned,
       isSuspended,
     };
-  }, [authUser, firestoreBans, tournament, effectiveTournament, remoteConfig, effectiveConfig.hostEmails]);
+  }, [authUser, firestoreBans, tournament, effectiveTournament, effectiveConfig]);
 
   // Safely bootstrap tournament document in Firebase ONLY AFTER confirming it truly does not exist on the server
   useEffect(() => {
@@ -432,10 +426,33 @@ export function App() {
         uid: identity.user?.uid,
         playerId: identity.player?.id,
       };
-      const removedEmail =
-        action.type === 'REMOVE_PLAYER'
-          ? tournament?.players.find((x) => x.id === action.playerId)?.email
+      const prePlayer =
+        action.type === 'REMOVE_PLAYER' || action.type === 'REINSTATE_PLAYER'
+          ? tournament?.players.find((x) => x.id === action.playerId)
           : undefined;
+      const removedEmail = action.type === 'REMOVE_PLAYER' ? prePlayer?.email : undefined;
+      const prevBanUid =
+        action.type === 'REINSTATE_PLAYER' && prePlayer
+          ? tournament?.bans?.[emailToDocKey(prePlayer.email || prePlayer.id)]?.uid
+          : undefined;
+      const prevAwardId =
+        action.type === 'REMOVE_BRILLIANT_AWARD' || action.type === 'AWARD_BRILLIANT_MOVE'
+          ? tournament?.matches[action.matchId]?.brilliantAward?.id
+          : undefined;
+      const prevAwardsByMatch: Array<{ matchId: string; id: string; playerId: string }> =
+        action.type === 'BAN_PLAYER' ||
+        action.type === 'REMATCH_MATCH' ||
+        action.type === 'RESET_MATCH' ||
+        action.type === 'BUILD_LEAGUE_SCHEDULE' ||
+        action.type === 'RESET_ALL_MATCHES'
+          ? Object.values(tournament?.matches || {})
+              .filter((m) => Boolean(m.brilliantAward))
+              .map((m) => ({
+                matchId: m.id,
+                id: m.brilliantAward!.id,
+                playerId: m.brilliantAward!.playerId,
+              }))
+          : [];
       const res = await transport.dispatchAction(code, action, actor);
 
       // Mirror committed discipline/ban, roster, & brilliancy records to Firestore!
@@ -444,30 +461,26 @@ export function App() {
         if (action.type === 'BAN_PLAYER' || action.type === 'SUSPEND_PLAYER' || action.type === 'ISSUE_WARNING') {
           const p = committedTournament.players.find((x) => x.id === action.playerId);
           if (p) {
-            const status =
-              action.type === 'BAN_PLAYER'
-                ? 'banned'
-                : action.type === 'SUSPEND_PLAYER'
-                ? 'suspended'
-                : 'warned';
-            persistBanToFirestore({
-              id: p.email.replace(/[^a-z0-9]/g, '_'),
-              email: p.email,
-              uid: p.uid || null,
-              playerId: p.id,
-              playerName: p.name,
-              status,
-              reason: action.type === 'ISSUE_WARNING' ? action.message : action.reason,
-              warningsCount: p.warningsCount || 0,
-              issuedBy: identity.user?.email || 'host',
-              issuedAt: Date.now(),
-              updatedAt: Date.now(),
-            }).catch(() => {});
+            const persistedBan = committedTournament.bans?.[emailToDocKey(p.email || p.id)];
+            if (persistedBan) {
+              persistBanToFirestore(persistedBan).catch(() => {});
+            }
+          }
+          if (action.type === 'BAN_PLAYER') {
+            for (const prev of prevAwardsByMatch) {
+              const afterAw = committedTournament.matches[prev.matchId]?.brilliantAward;
+              if (!afterAw || afterAw.id !== prev.id || prev.playerId === action.playerId) {
+                deleteBrilliancyFromFirestore(prev.id).catch(() => {});
+                if (prev.id !== `bril_${prev.matchId}`) {
+                  deleteBrilliancyFromFirestore(`bril_${prev.matchId}`).catch(() => {});
+                }
+              }
+            }
           }
           syncRosterToFirestore(committedTournament.players).catch(() => {});
         } else if (action.type === 'REINSTATE_PLAYER') {
-          const p = committedTournament.players.find((x) => x.id === action.playerId);
-          if (p) removeBanFromFirestore(p.email, p.uid).catch(() => {});
+          const p = committedTournament.players.find((x) => x.id === action.playerId) || prePlayer;
+          if (p) removeBanFromFirestore(p.email, prevBanUid || p.uid).catch(() => {});
           syncRosterToFirestore(committedTournament.players).catch(() => {});
         } else if (
           action.type === 'SYNC_SHEET_PLAYERS' ||
@@ -489,24 +502,36 @@ export function App() {
             }
           }
         } else if (action.type === 'AWARD_BRILLIANT_MOVE') {
-          const p = committedTournament.players.find((x) => x.id === action.playerId);
-          if (p) {
-            persistBrilliancyToFirestore({
-              id: `bril_${action.matchId}`,
-              matchId: action.matchId,
-              playerId: p.id,
-              playerName: p.name,
-              color: committedTournament.matches[action.matchId]?.whiteId === p.id ? 'w' : 'b',
-              ply: action.ply,
-              san: action.san,
-              note: action.note,
-              nominatedForCash: action.nominateForCash,
-              awardedBy: identity.user?.email || 'host',
-              awardedAt: Date.now(),
-            }).catch(() => {});
+          const aw = committedTournament.matches[action.matchId]?.brilliantAward;
+          if (aw) {
+            persistBrilliancyToFirestore(aw).catch(() => {});
+          }
+          if (prevAwardId && prevAwardId !== aw?.id) {
+            deleteBrilliancyFromFirestore(prevAwardId).catch(() => {});
           }
         } else if (action.type === 'REMOVE_BRILLIANT_AWARD') {
-          deleteBrilliancyFromFirestore(`bril_${action.matchId}`).catch(() => {});
+          const legacyId = `bril_${action.matchId}`;
+          if (prevAwardId) {
+            deleteBrilliancyFromFirestore(prevAwardId).catch(() => {});
+          }
+          if (prevAwardId !== legacyId) {
+            deleteBrilliancyFromFirestore(legacyId).catch(() => {});
+          }
+        } else if (
+          action.type === 'REMATCH_MATCH' ||
+          action.type === 'RESET_MATCH' ||
+          action.type === 'BUILD_LEAGUE_SCHEDULE' ||
+          action.type === 'RESET_ALL_MATCHES'
+        ) {
+          for (const prev of prevAwardsByMatch) {
+            const afterAw = committedTournament.matches[prev.matchId]?.brilliantAward;
+            if (!afterAw || afterAw.id !== prev.id) {
+              deleteBrilliancyFromFirestore(prev.id).catch(() => {});
+              if (prev.id !== `bril_${prev.matchId}`) {
+                deleteBrilliancyFromFirestore(`bril_${prev.matchId}`).catch(() => {});
+              }
+            }
+          }
         }
       }
       return res;
@@ -559,9 +584,11 @@ export function App() {
       const k = emailToDocKey(p.email || '');
       if (k && !removed[k]) keepKeys.add(k);
     }
-    for (const r of liveSheetRows) {
-      const k = emailToDocKey(r.email);
-      if (k && !removed[k]) keepKeys.add(k);
+    if (effectiveConfig.registrationOpen || tournament.players.length === 0) {
+      for (const r of liveSheetRows) {
+        const k = emailToDocKey(r.email);
+        if (k && !removed[k]) keepKeys.add(k);
+      }
     }
 
     const sheetHealthy = sheetLastSyncedAt !== null && !sheetSyncError;
@@ -591,7 +618,7 @@ export function App() {
         }
       }
     }
-  }, [transport, tournamentLoaded, tournament, identity.role, firestoreRoster, liveSheetRows, sheetLastSyncedAt, sheetSyncError]);
+  }, [transport, tournamentLoaded, tournament, identity.role, firestoreRoster, liveSheetRows, sheetLastSyncedAt, sheetSyncError, effectiveConfig.registrationOpen]);
 
   const handleSaveGlobalConfig = async (patch: Partial<TournamentRuntimeConfig>) => {
     const cleanPatch: Partial<TournamentRuntimeConfig> = {
@@ -728,6 +755,7 @@ export function App() {
     badge?: number;
   }> = [
     { id: 'hub', label: 'Tournament Hub', icon: Home },
+    { id: 'schedule', label: 'Schedule', icon: Calendar },
     { id: 'standings', label: 'Standings', icon: Trophy },
     { id: 'match', label: 'Live Match', icon: Swords },
     { id: 'friendly', label: 'Play Friend', icon: Users, locked: engineLocked, badge: incomingFriendlyCount },
@@ -791,7 +819,15 @@ export function App() {
                 type="button"
                 onClick={() => {
                   if (item.id === 'profile' && !identity.user) setShowAuthModal(true);
-                  else setTab(item.id);
+                  else if (item.id === 'schedule') {
+                    setStandingsSubTab('league');
+                    setStandingsSignal((s) => s + 1);
+                    setTab('schedule');
+                  } else if (item.id === 'standings') {
+                    setStandingsSubTab('table');
+                    setStandingsSignal((s) => s + 1);
+                    setTab('standings');
+                  } else setTab(item.id);
                 }}
                 className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-sm font-bold transition ${
                   active
@@ -950,7 +986,16 @@ export function App() {
               sheetSyncError={sheetSyncError}
               onRefreshSheet={() => refreshLiveSheet({ forceRetryAutoPersist: true })}
               onOpenAuth={() => setShowAuthModal(true)}
-              onOpenStandings={() => setTab('standings')}
+              onOpenStandings={() => {
+                setStandingsSubTab('table');
+                setStandingsSignal((s) => s + 1);
+                setTab('standings');
+              }}
+              onOpenSchedule={() => {
+                setStandingsSubTab('league');
+                setStandingsSignal((s) => s + 1);
+                setTab('schedule');
+              }}
               onOpenMatch={openMatch}
               onOpenBots={() => setTab('bots')}
               onOpenReview={() => setTab('review')}
@@ -958,12 +1003,14 @@ export function App() {
             />
           )}
 
-          {tab === 'standings' && (
+          {(tab === 'standings' || tab === 'schedule') && (
             effectiveTournament ? (
               <StandingsView
                 tournament={effectiveTournament}
                 currentPlayerId={identity.player?.id}
                 isHost={identity.role === 'host'}
+                initialSubTab={tab === 'schedule' ? 'league' : standingsSubTab}
+                subTabSignal={standingsSignal}
                 onOpenMatch={openMatch}
                 onReviewMatch={openReview}
                 onAddTiebreak={
@@ -1072,7 +1119,11 @@ export function App() {
               renderEngineLocked('Game Review')
             ) : (
               <GameReviewView
-                key={reviewPgn ? `bot-${reviewPgn.pgn.length}` : `m-${reviewMatchId || 'auto'}`}
+                key={
+                  reviewPgn
+                    ? `bot-${reviewPgn.white}-${reviewPgn.black}-${reviewPgn.pgn.length}-${reviewPgn.pgn.slice(-24)}`
+                    : `m-${reviewMatchId || 'auto'}`
+                }
                 tournament={tournament}
                 initialMatchId={reviewMatchId}
                 initialPgn={reviewPgn?.pgn}
@@ -1133,25 +1184,29 @@ export function App() {
         </div>
       </main>
 
-      {/* Mobile Bottom Nav (Hub, Standings, Watch, Host if authorized, Profile) */}
+      {/* Mobile Bottom Nav (Hub, Schedule, Watch, Friend, Host if authorized, Profile) */}
       <nav className="fixed inset-x-0 bottom-0 z-30 flex items-center justify-around border-t border-white/10 bg-[#131720]/95 px-2 py-2 backdrop-blur-md md:hidden">
         {[
           { id: 'hub' as const, label: 'Hub', icon: Home },
-          { id: 'standings' as const, label: 'Standings', icon: Trophy },
+          { id: 'schedule' as const, label: 'Schedule', icon: Calendar },
           { id: 'match' as const, label: 'Watch', icon: Swords },
           { id: 'friendly' as const, label: 'Friend', icon: Users, badge: incomingFriendlyCount },
           ...(identity.role === 'host' ? [{ id: 'host' as const, label: 'Host', icon: Shield }] : []),
           { id: 'profile' as const, label: 'Account', icon: UserCircle },
         ].map((item) => {
           const Icon = item.icon;
-          const active = tab === item.id;
+          const active = tab === item.id || (item.id === 'schedule' && tab === 'standings');
           return (
             <button
               key={item.id}
               type="button"
               onClick={() => {
                 if (item.id === 'profile' && !identity.user) setShowAuthModal(true);
-                else setTab(item.id);
+                else if (item.id === 'schedule') {
+                  setStandingsSubTab('league');
+                  setStandingsSignal((s) => s + 1);
+                  setTab('schedule');
+                } else setTab(item.id);
               }}
               className={`relative flex cursor-pointer flex-col items-center gap-0.5 rounded-lg px-2.5 py-1 text-[10px] font-bold ${
                 active ? 'text-emerald-400' : 'text-slate-400'

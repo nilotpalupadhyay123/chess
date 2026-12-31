@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
   CheckCircle2,
+  Clock,
   Coins,
   ExternalLink,
   Lock,
@@ -15,6 +16,7 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
+import { computeFormatSummary } from '../chess/bracket';
 import { ELO_SCORING_TIERS, computeStandingsAndPrizePool, formatPtsDelta } from '../chess/scoring';
 import {
   MatchGame,
@@ -34,6 +36,7 @@ interface HubViewProps {
   onRefreshSheet?: () => void;
   onOpenAuth: () => void;
   onOpenStandings: () => void;
+  onOpenSchedule: () => void;
   onOpenMatch: (matchId: string) => void;
   onOpenBots: () => void;
   onOpenReview: () => void;
@@ -70,6 +73,7 @@ export const HubView: React.FC<HubViewProps> = ({
   onRefreshSheet,
   onOpenAuth,
   onOpenStandings,
+  onOpenSchedule,
   onOpenMatch,
   onOpenBots,
   onOpenReview,
@@ -130,6 +134,23 @@ export const HubView: React.FC<HubViewProps> = ({
       ? Math.round(standings.reduce((s, r) => s + r.player.elo, 0) / standings.length)
       : 0;
 
+  const isExampleCount = standings.length === 0;
+  const formatPlayerCount = standings.length || 7;
+  const formatLegs = (tournament?.roundRobinLegs || config.roundRobinLegs || 3) as 1 | 2 | 3;
+  const includeThirdPlace = tournament?.includeThirdPlace ?? true;
+  const formatSummary = useMemo(
+    () =>
+      computeFormatSummary({
+        playerCount: formatPlayerCount,
+        legs: formatLegs,
+        includeThirdPlace,
+        semiBestOf: 3,
+        finalBestOf: 5,
+        thirdBestOf: 1,
+      }),
+    [formatPlayerCount, formatLegs, includeThirdPlace]
+  );
+
   return (
     <div className="space-y-6">
       {/* Hero Broadcast Banner */}
@@ -174,12 +195,12 @@ export const HubView: React.FC<HubViewProps> = ({
             <p className="text-sm leading-relaxed text-slate-300 sm:text-base">
               {isFree ? (
                 <>
-                  {config.subtitle} • <strong className="text-emerald-300">100% Free Entry ({sym}0)</strong> • Player-Agreed Time Controls • Elo-Weighted Scoring.
+                  {config.subtitle} • <strong className="text-emerald-300">100% Free Entry ({sym}0)</strong> • Rapid 10+0 (10 min) • Elo-Weighted Scoring.
                 </>
               ) : (
                 <>
                   {config.subtitle} • Hybrid <strong className="text-[#fcd34d]">Paid ({sym}{config.entryFeePaid})</strong> &amp;{' '}
-                  <strong className="text-slate-200">Free ({sym}0)</strong> Entry • Player-Agreed Time Controls • Elo-Weighted Scoring.
+                  <strong className="text-slate-200">Free ({sym}0)</strong> Entry • Rapid 10+0 (10 min) • Elo-Weighted Scoring.
                 </>
               )}
             </p>
@@ -257,6 +278,15 @@ export const HubView: React.FC<HubViewProps> = ({
 
               <button
                 type="button"
+                onClick={onOpenSchedule}
+                className="btn-chess-secondary inline-flex items-center gap-2 px-4 py-2.5 text-sm"
+              >
+                <Calendar className="h-4 w-4 text-sky-400" />
+                Full Schedule
+              </button>
+
+              <button
+                type="button"
                 onClick={onOpenStandings}
                 className="btn-chess-secondary inline-flex items-center gap-2 px-4 py-2.5 text-sm"
               >
@@ -305,7 +335,7 @@ export const HubView: React.FC<HubViewProps> = ({
             <div className="mt-4 flex items-center justify-between border-t border-white/8 pt-3 text-xs">
               <span className="text-slate-400">Time Control</span>
               <span className="font-bold text-emerald-300">
-                Player-Agreed (Host Set)
+                Rapid 10+0 (10 min)
               </span>
             </div>
           </div>
@@ -614,26 +644,78 @@ export const HubView: React.FC<HubViewProps> = ({
               When a lower-Elo player beats a higher-Elo player in the league, the underdog gains <strong className="text-emerald-300">bonus points</strong> and the higher-Elo player <strong className="text-rose-400">loses points</strong> in the standings table.
             </p>
           </div>
-          <span className="rounded-lg border border-white/10 bg-[#131720] px-3 py-1 text-[11px] font-bold text-slate-200">
-            Clocks: Agreed by players, entered by Host
+          <span className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-bold text-emerald-200">
+            Time Control: Rapid 10+0 (10 min) for ALL matches
           </span>
         </div>
 
         <div className="mt-3 grid gap-2 sm:grid-cols-3">
           <div className="rounded-xl border border-white/8 bg-[#131720] px-3.5 py-2.5">
             <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Stage 1 • League</div>
-            <div className="mt-0.5 text-sm font-black text-white">3× Round-Robin</div>
-            <div className="text-[11px] text-slate-400">3 matches between every pair</div>
+            <div className="mt-0.5 text-sm font-black text-white">{formatSummary.legs}× Round-Robin</div>
+            <div className="text-[11px] text-slate-400">
+              {formatSummary.gamesPerPair} {formatSummary.gamesPerPair === 1 ? 'game' : 'games'} vs each opponent
+              {formatSummary.playerCount >= 2 && (
+                <> ({formatSummary.opponentsPerPlayer} × {formatSummary.gamesPerPair} = {formatSummary.leagueGamesPerPlayer}/player, {formatSummary.totalLeagueGames} total)</>
+              )}
+            </div>
           </div>
           <div className="rounded-xl border border-white/8 bg-[#131720] px-3.5 py-2.5">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Stage 2 • Semifinals</div>
-            <div className="mt-0.5 text-sm font-black text-white">Best of 3 Matches</div>
-            <div className="text-[11px] text-slate-400">#1 vs #4 &amp; #2 vs #3 • First to 2.0</div>
+            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+              Stage 2 • Semifinals{includeThirdPlace ? ' & 3rd Place' : ''}
+            </div>
+            <div className="mt-0.5 text-sm font-black text-white">
+              SF Best of 3{includeThirdPlace ? ' • 3rd Place (1 match)' : ''}
+            </div>
+            <div className="text-[11px] text-slate-400">#1 vs #4 &amp; #2 vs #3</div>
           </div>
           <div className="rounded-xl border border-[#f5b82e]/35 bg-[#f5b82e]/10 px-3.5 py-2.5">
             <div className="text-[10px] font-bold uppercase tracking-wider text-[#fcd34d]">Stage 3 • Grand Final</div>
             <div className="mt-0.5 text-sm font-black text-white">Best of 5 Matches</div>
             <div className="text-[11px] text-[#fcd34d]/85">Championship series • First to 3.0</div>
+          </div>
+        </div>
+
+        {/* Exact Games Per Player Strip */}
+        <div className="mt-3 rounded-xl border border-white/8 bg-[#131720] px-3.5 py-3">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="font-bold uppercase tracking-wider text-slate-300">
+              Exact Games Per Player{' '}
+              {isExampleCount && <span className="font-normal normal-case text-slate-400">(Example for 7 players)</span>}
+            </span>
+            <span className="font-mono-tabular text-slate-400">
+              Rapid 10+0 (adjustable by Host if needed) • Max {formatSummary.totalTournamentMaxGames} tournament games
+            </span>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-3">
+            <div className="flex items-center justify-between rounded-lg bg-[#181d27] px-3 py-2 text-xs">
+              <span className="text-slate-400">
+                Non-Qualifiers {formatSummary.playerCount > 4 ? `(#5–#${formatSummary.playerCount})` : ''}
+              </span>
+              <span className="font-mono-tabular font-extrabold text-white">
+                {formatSummary.totalGamesNonQualifiers} games
+              </span>
+            </div>
+            <div className="flex items-center justify-between rounded-lg bg-[#181d27] px-3 py-2 text-xs">
+              <span className="text-slate-400">
+                Semi Losers {includeThirdPlace ? '(3rd Place)' : '(SF)'}
+              </span>
+              <span className="font-mono-tabular font-extrabold text-emerald-300">
+                {formatSummary.totalGamesSemiLoserMin === formatSummary.totalGamesSemiLoserMax
+                  ? `${formatSummary.totalGamesSemiLoserMin}`
+                  : `${formatSummary.totalGamesSemiLoserMin}–${formatSummary.totalGamesSemiLoserMax}`}{' '}
+                games
+              </span>
+            </div>
+            <div className="flex items-center justify-between rounded-lg bg-[#181d27] px-3 py-2 text-xs">
+              <span className="text-slate-400">Finalists (Top 2)</span>
+              <span className="font-mono-tabular font-extrabold text-[#fcd34d]">
+                {formatSummary.totalGamesFinalistMin === formatSummary.totalGamesFinalistMax
+                  ? `${formatSummary.totalGamesFinalistMin}`
+                  : `${formatSummary.totalGamesFinalistMin}–${formatSummary.totalGamesFinalistMax}`}{' '}
+                games
+              </span>
+            </div>
           </div>
         </div>
 
@@ -676,9 +758,210 @@ export const HubView: React.FC<HubViewProps> = ({
           </table>
         </div>
         <p className="mt-2 text-[11px] text-slate-400">
-          League points apply to Stage 1 (3× Round-Robin). Playoff series (Semifinals Bo3 &amp; Grand Final Bo5) use standard match scoring: Win 1.0, Draw 0.5, Loss 0.0.
+          League points apply to Stage 1 ({formatSummary.legs}× Round-Robin). Playoff series (Semifinals Bo3 &amp; Grand Final Bo5) use standard match scoring: Win 1.0, Draw 0.5, Loss 0.0.
         </p>
       </section>
+
+      {/* Tournament Schedule, Roadmap & How It Works */}
+      {(() => {
+        const leagueList = allMatches.filter((m) => m.stage === 'league' || !m.stage);
+        const playoffList = allMatches.filter((m) => m.stage === 'playoffs');
+        const finishedAll = allMatches.filter((m) => m.status === 'finished').length;
+        const totalAll = allMatches.length || formatSummary.totalTournamentMaxGames;
+        const progressPct = totalAll > 0 ? Math.round((finishedAll / totalAll) * 100) : 0;
+
+        const legStats = (legNum: number) => {
+          const games = leagueList.filter((m) => (m.leg || 1) === legNum);
+          const done = games.filter((m) => m.status === 'finished').length;
+          return { total: games.length, done };
+        };
+        const sfGames = playoffList.filter((m) => m.isSemifinal || m.seriesId === 'pf_sf_1' || m.seriesId === 'pf_sf_2');
+        const finalGames = playoffList.filter((m) => m.isFinal || m.isThirdPlace || m.seriesId === 'pf_final' || m.seriesId === 'pf_third_place');
+
+        const roadmap = [
+          ...(formatSummary.legs >= 1 ? [{ phase: 'Day 1 • Jan 1', title: `Leg 1${formatSummary.legs > 1 ? ` (Game 1/${formatSummary.legs})` : ''}`, detail: `Play every opponent once • Rapid 10+0`, stat: legStats(1) }] : []),
+          ...(formatSummary.legs >= 2 ? [{ phase: 'Day 2 • Jan 2', title: `Leg 2 (Game 2/${formatSummary.legs})`, detail: `Rematch with colors reversed • Rapid 10+0`, stat: legStats(2) }] : []),
+          ...(formatSummary.legs >= 3 ? [{ phase: 'Day 3 • Jan 3', title: `Leg 3 (Game 3/${formatSummary.legs})`, detail: `Final league leg — Top 4 qualify!`, stat: legStats(3) }] : []),
+          {
+            phase: formatSummary.legs === 3 ? 'Day 4 • Jan 4' : 'Stage 2',
+            title: 'Semifinals (Bo3)',
+            detail: '#1 vs #4 & #2 vs #3 • First to 2.0 • Rapid 10+0',
+            stat: { total: sfGames.length, done: sfGames.filter((m) => m.status === 'finished').length },
+          },
+          {
+            phase: formatSummary.legs === 3 ? 'Day 5 • Jan 5' : 'Stage 3',
+            title: includeThirdPlace ? '3rd Place & Final (Bo5)' : 'Grand Final (Bo5)',
+            detail: includeThirdPlace
+              ? '3rd Place (1 game) + Final Bo5 (First to 3.0) • Rapid 10+0'
+              : 'Championship Best of 5 (First to 3.0) • Rapid 10+0',
+            stat: { total: finalGames.length, done: finalGames.filter((m) => m.status === 'finished').length },
+          },
+        ];
+
+        const upcomingSource = allMatches
+          .filter((m) => m.status !== 'finished' && m.whiteId && m.blackId)
+          .sort((a, b) => {
+            const rank = (s: MatchGame['status']) => (s === 'live' ? 0 : s === 'waiting' ? 1 : s === 'paused' ? 2 : 3);
+            return rank(a.status) - rank(b.status) || a.round - b.round || a.position - b.position;
+          });
+        const myUpcoming = identity.player
+          ? upcomingSource.filter((m) => m.whiteId === identity.player!.id || m.blackId === identity.player!.id)
+          : [];
+        const previewMatches = (myUpcoming.length > 0 ? myUpcoming.slice(0, 4) : upcomingSource.slice(0, 6));
+
+        return (
+          <section className="surface-card space-y-4 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-3">
+              <div>
+                <h2 className="flex items-center gap-2 text-base font-extrabold text-white">
+                  <Calendar className="h-5 w-5 text-sky-400" />
+                  Tournament Schedule &amp; How It Works
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Suggested roadmap for <strong className="text-slate-200">{config.datesLabel}</strong>. Exact match times are coordinated with the Host and shown directly on each fixture card.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenSchedule}
+                className="btn-chess-primary inline-flex items-center gap-1.5 px-3.5 py-2 text-xs"
+              >
+                <Calendar className="h-3.5 w-3.5" />
+                Open Full Schedule
+              </button>
+            </div>
+
+            {allMatches.length > 0 && (
+              <div className="space-y-1.5 rounded-xl bg-[#131720] px-4 py-3">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-bold text-slate-200">Overall Tournament Progress</span>
+                  <span className="font-mono-tabular font-bold text-emerald-300">
+                    {finishedAll} / {allMatches.length} scheduled games finished ({progressPct}%)
+                  </span>
+                </div>
+                <div className="h-2 overflow-hidden rounded-full bg-white/10">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all"
+                    style={{ width: `${Math.min(100, progressPct)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className={`grid gap-2.5 sm:grid-cols-2 ${roadmap.length >= 5 ? 'lg:grid-cols-5' : 'lg:grid-cols-4'}`}>
+              {roadmap.map((step, i) => {
+                const isDone = step.stat.total > 0 && step.stat.done === step.stat.total;
+                const isActive = step.stat.total > 0 && step.stat.done > 0 && step.stat.done < step.stat.total;
+                return (
+                  <div
+                    key={step.phase}
+                    className={`rounded-xl border p-3 ${
+                      isDone
+                        ? 'border-emerald-500/45 bg-emerald-500/10'
+                        : isActive
+                        ? 'border-sky-500/45 bg-sky-500/10'
+                        : 'border-white/8 bg-[#131720]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 text-[10px] font-bold uppercase tracking-wider">
+                      <span className={isDone ? 'text-emerald-300' : isActive ? 'text-sky-300' : 'text-[#fcd34d]'}>
+                        {step.phase}
+                      </span>
+                      <span className="font-mono-tabular text-slate-400">#{i + 1}</span>
+                    </div>
+                    <div className="mt-1 text-xs font-extrabold text-white">{step.title}</div>
+                    <div className="mt-1 text-[11px] leading-snug text-slate-400">{step.detail}</div>
+                    {step.stat.total > 0 && (
+                      <div className="mt-2 font-mono-tabular text-[10px] font-bold text-slate-300">
+                        {step.stat.done}/{step.stat.total} done
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="grid gap-2.5 rounded-xl border border-white/8 bg-[#131720] p-3.5 text-xs sm:grid-cols-3">
+              <div className="flex items-start gap-2.5">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-emerald-500/20 text-[11px] font-black text-emerald-300">1</span>
+                <div>
+                  <div className="font-bold text-white">Check Your Fixtures &amp; Colors</div>
+                  <div className="text-[11px] text-slate-400">Filter by your name in Schedule to see your opponents, White/Black sides, and Host-posted times.</div>
+                </div>
+              </div>
+              <div className="flex items-start gap-2.5">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-sky-500/20 text-[11px] font-black text-sky-300">2</span>
+                <div>
+                  <div className="font-bold text-white">Join on Desktop &amp; Check In</div>
+                  <div className="text-[11px] text-slate-400">Share Entire Screen + Webcam when Host opens check-in. Match starts automatically once both are ready.</div>
+                </div>
+              </div>
+              <div className="flex items-start gap-2.5">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#f5b82e]/20 text-[11px] font-black text-[#fcd34d]">3</span>
+                <div>
+                  <div className="font-bold text-white">Auto-Scored Standings → Playoffs</div>
+                  <div className="text-[11px] text-slate-400">Results update standings instantly with Elo-weighted points. Top 4 advance to Bo3 Semifinals &amp; Bo5 Final.</div>
+                </div>
+              </div>
+            </div>
+
+            {previewMatches.length > 0 && (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-200">
+                    {myUpcoming.length > 0 ? 'Your Next Upcoming Matches' : 'Next Upcoming Fixtures'}
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={onOpenSchedule}
+                    className="cursor-pointer text-xs font-bold text-emerald-400 hover:underline"
+                  >
+                    See all {allMatches.length} matches →
+                  </button>
+                </div>
+                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {previewMatches.map((m) => {
+                    const wp = tournament?.players.find((p) => p.id === m.whiteId);
+                    const bp = tournament?.players.find((p) => p.id === m.blackId);
+                    const isLive = m.status === 'live';
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => onOpenMatch(m.id)}
+                        className={`flex cursor-pointer flex-col gap-1.5 rounded-xl border p-3 text-left transition ${
+                          isLive
+                            ? 'border-emerald-500/50 bg-[#14201c]'
+                            : 'border-white/8 bg-[#131720] hover:border-white/20'
+                        }`}
+                      >
+                        <div className="flex w-full items-center justify-between gap-2 text-[10px]">
+                          <span className="font-bold uppercase tracking-wider text-slate-400">{m.roundName}</span>
+                          <span className="font-mono-tabular inline-flex items-center gap-1 text-[#fcd34d]">
+                            <Clock className="h-3 w-3" />
+                            {m.oddsLabel || m.timeControl?.label || '10+0'}
+                          </span>
+                        </div>
+                        <div className="truncate text-xs font-bold text-white">
+                          {wp?.name || 'TBD'} <span className="text-slate-500">vs</span> {bp?.name || 'TBD'}
+                        </div>
+                        <div className="flex w-full items-center justify-between gap-2 text-[10px]">
+                          <span className={m.scheduledLabel ? 'font-semibold text-sky-300' : 'text-slate-500'}>
+                            {m.scheduledLabel || 'Time TBD'}
+                          </span>
+                          <span className={`font-bold uppercase ${isLive ? 'text-red-400' : m.status === 'waiting' ? 'text-sky-300' : 'text-slate-400'}`}>
+                            {m.status === 'waiting' ? 'Check-In' : m.status}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* Live Matches Banner (if any running) */}
       {liveMatches.length > 0 && (

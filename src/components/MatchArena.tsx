@@ -481,7 +481,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       if (
         existing &&
         existing.source === 'host_relay' &&
-        Date.now() - existing.updatedAt < 7500
+        getServerNow() - existing.updatedAt < 7500
       ) {
         return; // Host relay is active — skip extra upload!
       }
@@ -841,7 +841,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     : rawMatchChat;
   const matchReactions = hideSpectatorComms
     ? []
-    : reactions.filter((r) => r.matchId === match.id && Date.now() - r.timestamp < 2800);
+    : reactions.filter((r) => r.matchId === match.id && getServerNow() - r.timestamp < 2800);
 
   const renderPlayerBar = (
     player: typeof whitePlayer,
@@ -924,7 +924,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     const remote = isHost ? hostRemoteStreams[player.id] : null;
     const snap = snapshots[player.id];
     const st = proctorStatusesMap[`${match.id}:${player.id}`];
-    const frameAgeSec = snap ? Math.max(0, Math.round((Date.now() - snap.updatedAt) / 1000)) : null;
+    const frameAgeSec = snap ? Math.max(0, Math.round((getServerNow() - snap.updatedAt) / 1000)) : null;
 
     return (
       <div key={player.id} className="overflow-hidden rounded-xl border border-white/10 bg-[#131720]">
@@ -1074,6 +1074,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
             </div>
             <div className="font-mono-tabular text-[11px] text-slate-400">
               {getMatchClockLabel(match)} • Game #{match.gameNumber}
+              {match.scheduledLabel ? ` • ${match.scheduledLabel}` : ''}
               {opening ? ` • ${opening.name}` : ''}
             </div>
           </div>
@@ -1215,17 +1216,31 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       )}
 
       {/* Playoff Series Score Strip (Bo3 Semifinals / Bo5 Grand Final) */}
-      {match.stage === 'playoffs' && match.seriesId && (match.seriesBestOf || 1) > 1 && (() => {
+      {match.stage === 'playoffs' && match.seriesId && ((match.seriesBestOf || 1) > 1 || Boolean(match.isTiebreak)) && (() => {
         const s = computePlayoffSeriesSummary(tournament.matches || {}, match.seriesId);
         if (!s) return null;
         const pA = s.playerAId ? tournament.players.find((p) => p.id === s.playerAId) : undefined;
         const pB = s.playerBId ? tournament.players.find((p) => p.id === s.playerBId) : undefined;
         return (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#f5b82e]/30 bg-[#261f10]/60 px-4 py-2 text-xs">
-            <div className="flex items-center gap-2 font-bold text-[#fcd34d]">
+            <div className="flex flex-wrap items-center gap-2 font-bold text-[#fcd34d]">
               <Trophy className="h-3.5 w-3.5" />
-              <span>Best of {s.bestOf} Series • Game {match.seriesGame ?? 1}/{s.bestOf}</span>
-              <span className="text-[11px] font-semibold text-slate-300">(First to {s.targetPoints}.0)</span>
+              {s.hasTiebreak ? (
+                <>
+                  <span>
+                    {(s.regulationBestOf || s.bestOf) > 1
+                      ? `Best of ${s.regulationBestOf || s.bestOf}`
+                      : 'Single Match'}{' '}
+                    + Tiebreak{match.isTiebreak ? ' • Tiebreak' : ` • Game ${match.seriesGame ?? 1}`}
+                  </span>
+                  <span className="text-[11px] font-semibold text-amber-200">(Sudden Death)</span>
+                </>
+              ) : (
+                <>
+                  <span>Best of {s.bestOf} Series • Game {match.seriesGame ?? 1}/{s.bestOf}</span>
+                  <span className="text-[11px] font-semibold text-slate-300">(First to {s.targetPoints}.0)</span>
+                </>
+              )}
             </div>
             <div className="font-mono-tabular flex items-center gap-2 font-bold">
               <span className="text-white">{pA?.name || 'TBD'}</span>
@@ -1536,7 +1551,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                           <Sparkles className="h-4 w-4" /> Open Game Review
                         </button>
                       )}
-                      {isHost && (
+                      {isHost && match.stage === 'playoffs' && (
                         <div className="grid grid-cols-2 gap-2">
                           <button
                             type="button"
@@ -1550,7 +1565,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                             onClick={() => dispatch({ type: 'REMATCH_MATCH', matchId: match.id, armageddon: true })}
                             className="btn-chess-secondary py-2 text-xs text-[#fcd34d]"
                           >
-                            Armageddon 5|4
+                            Armageddon 5+0 vs 4+0
                           </button>
                         </div>
                       )}
@@ -1878,8 +1893,9 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                   )}
                   <button
                     type="button"
+                    disabled={match.drawOfferFrom === playerColor}
                     onClick={() => dispatch({ type: 'OFFER_DRAW', matchId: match.id, playerId: myId! })}
-                    className="btn-chess-secondary flex flex-1 items-center justify-center gap-1.5 py-2 text-xs"
+                    className="btn-chess-secondary flex flex-1 items-center justify-center gap-1.5 py-2 text-xs disabled:opacity-50"
                   >
                     <Handshake className="h-3.5 w-3.5" />
                     {match.drawOfferFrom === playerColor ? 'Offered' : 'Draw'}

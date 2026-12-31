@@ -60,8 +60,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     tournament && identity.player
       ? Object.values(tournament.matches || {})
           .filter((m) => m.whiteId === identity.player!.id || m.blackId === identity.player!.id)
-          .sort((a, b) => a.round - b.round)
+          .sort((a, b) => {
+            const stageA = a.stage === 'playoffs' ? 1 : 0;
+            const stageB = b.stage === 'playoffs' ? 1 : 0;
+            if (stageA !== stageB) return stageA - stageB;
+            if (stageA === 0) {
+              const legDiff = (a.leg || 1) - (b.leg || 1);
+              if (legDiff !== 0) return legDiff;
+            }
+            const roundDiff = a.round - b.round;
+            if (roundDiff !== 0) return roundDiff;
+            return (a.seriesGame || 0) - (b.seriesGame || 0);
+          })
       : [];
+  const leagueCount = myMatches.filter((m) => m.stage !== 'playoffs').length;
+  const playoffCount = myMatches.length - leagueCount;
 
   return (
     <div className="mx-auto max-w-3xl space-y-5">
@@ -162,29 +175,51 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
       {identity.player && (
         <div className="surface-card p-5">
-          <h3 className="mb-3 flex items-center gap-2 text-sm font-extrabold text-white">
+          <h3 className="mb-3 flex flex-wrap items-center gap-2 text-sm font-extrabold text-white">
             <Swords className="h-4 w-4 text-emerald-400" />
-            My Assigned Matches ({myMatches.length})
+            <span>My Assigned Matches ({myMatches.length})</span>
+            {myMatches.length > 0 && (
+              <span className="font-mono-tabular text-xs font-semibold text-slate-400">
+                ({leagueCount} League • {playoffCount} Playoff)
+              </span>
+            )}
           </h3>
           {myMatches.length === 0 ? (
             <div className="text-xs text-slate-400">No matches scheduled yet.</div>
           ) : (
             <div className="space-y-2">
               {myMatches.map((m) => {
-                const oppId = m.whiteId === identity.player!.id ? m.blackId : m.whiteId;
+                const iAmWhite = m.whiteId === identity.player!.id;
+                const oppId = iAmWhite ? m.blackId : m.whiteId;
                 const opp = tournament?.players.find((p) => p.id === oppId);
                 return (
                   <div
                     key={m.id}
                     className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-[#131720] px-3.5 py-2.5"
                   >
-                    <div>
-                      <div className="text-xs font-bold text-white">
-                        {m.roundName} — vs {opp?.name || 'TBD'}
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-white">
+                        <span
+                          className={`h-2.5 w-2.5 shrink-0 rounded-[2px] border ${
+                            iAmWhite ? 'border-slate-400 bg-slate-100' : 'border-slate-500 bg-slate-900'
+                          }`}
+                          title={iAmWhite ? 'You play White' : 'You play Black'}
+                        />
+                        <span>
+                          {m.roundName} — vs {opp?.name || 'TBD'}
+                          {opp ? ` (${opp.elo})` : ''}
+                        </span>
+                        <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-slate-300">
+                          {iAmWhite ? 'White' : 'Black'}
+                        </span>
                       </div>
-                      <div className="font-mono-tabular text-[11px] text-slate-400">
-                        {m.oddsLabel || m.timeControl?.label || '10+0'} • Status: {m.status.toUpperCase()}
-                        {m.resultText ? ` • ${m.resultText}` : ''}
+                      <div className="font-mono-tabular mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                        <span>{m.oddsLabel || m.timeControl?.label || '10+0'}</span>
+                        <span>• {m.status.toUpperCase()}</span>
+                        {m.resultText && <span className="text-emerald-300">• {m.resultText}</span>}
+                        <span className={m.scheduledLabel ? 'font-sans font-semibold text-sky-300' : 'font-sans text-slate-500'}>
+                          • {m.scheduledLabel || 'Time TBD (coordinate with Host)'}
+                        </span>
                       </div>
                     </div>
                     <button

@@ -1,16 +1,18 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Calendar,
   Clock,
   Coins,
   Crown,
   Eye,
+  Filter,
   Play,
   Sparkles,
   Swords,
   Trophy,
   Users,
 } from 'lucide-react';
-import { computePlayoffSeriesSummary } from '../chess/bracket';
+import { computeFormatSummary, computePlayoffSeriesSummary, getLeaguePairKey } from '../chess/bracket';
 import { ELO_SCORING_TIERS, computePointsBreakdown, computeStandingsAndPrizePool, formatPtsDelta } from '../chess/scoring';
 import { MatchGame, Player, Tournament } from '../types/tournament';
 import { DisciplineBadge, EntryTierBadge, PlayerAvatar, TrustBadge } from './Badges';
@@ -19,6 +21,8 @@ interface StandingsViewProps {
   tournament: Tournament;
   currentPlayerId?: string;
   isHost: boolean;
+  initialSubTab?: 'table' | 'league' | 'playoffs';
+  subTabSignal?: number;
   onOpenMatch: (matchId: string) => void;
   onReviewMatch: (matchId: string) => void;
   onAddTiebreak?: (seriesId: string) => void;
@@ -28,14 +32,23 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
   tournament,
   currentPlayerId,
   isHost,
+  initialSubTab = 'table',
+  subTabSignal = 0,
   onOpenMatch,
   onReviewMatch,
   onAddTiebreak,
 }) => {
-  const [subTab, setSubTab] = useState<'table' | 'league' | 'playoffs'>('table');
+  const [subTab, setSubTab] = useState<'table' | 'league' | 'playoffs'>(initialSubTab);
   const [cashOnly, setCashOnly] = useState(false);
-  const [roundFilter, setRoundFilter] = useState<number | 'all'>('all');
+  const [leagueViewChoice, setLeagueViewChoice] = useState<'auto' | 'matchup' | 'round'>('auto');
+  const [legRoundFilter, setLegRoundFilter] = useState<number | 'all'>('all');
   const [legFilter, setLegFilter] = useState<number | 'all'>('all');
+  const [playerFilter, setPlayerFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'upcoming' | 'live' | 'finished'>('all');
+
+  React.useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab, subTabSignal]);
 
   const sym = tournament.currencySymbol || '₹';
   const { standings, cashStandings, prizePool } = useMemo(
@@ -64,27 +77,138 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
     () => allMatches.filter((m) => m.stage === 'playoffs').sort((a, b) => a.round - b.round || a.position - b.position),
     [allMatches]
   );
-  const leagueRounds = useMemo(
-    () => Array.from(new Set(leagueMatches.map((m) => m.round))).sort((a, b) => a - b),
-    [leagueMatches]
-  );
-
   const leagueLegs = useMemo(
     () => Array.from(new Set(leagueMatches.map((m) => m.leg || 1))).sort((a, b) => a - b),
     [leagueMatches]
   );
 
+  // Map each league match to its 1-based round number within its leg (uses m.legRound when present, falls back for legacy schedules)
+  const legRoundMeta = useMemo(() => {
+    const byMatchId = new Map<string, number>();
+    const roundsByLeg = new Map<number, number[]>();
+    const uniqueAllLegRounds = new Set<number>();
+    for (const legNum of leagueLegs) {
+      const legGames = leagueMatches.filter((m) => (m.leg || 1) === legNum);
+      const uniqueRounds = Array.from(new Set(legGames.map((m) => m.round))).sort((a, b) => a - b);
+      const fallbackMap = new Map<number, number>(uniqueRounds.map((r, i) => [r, i + 1]));
+      const legRdSet = new Set<number>();
+      for (const m of legGames) {
+        const lr = m.legRound ?? fallbackMap.get(m.round) ?? m.round;
+        byMatchId.set(m.id, lr);
+        legRdSet.add(lr);
+        uniqueAllLegRounds.add(lr);
+      }
+      roundsByLeg.set(legNum, Array.from(legRdSet).sort((a, b) => a - b));
+    }
+    return {
+      byMatchId,
+      roundsByLeg,
+      allLegRounds: Array.from(uniqueAllLegRounds).sort((a, b) => a - b),
+    };
+  }, [leagueMatches, leagueLegs]);
+
+  const effectiveLeagueView: 'matchup' | 'round' =
+    leagueViewChoice === 'auto'
+      ? leagueMatches.length > 0 && leagueLegs.length > 1
+        ? 'matchup'
+        : 'round'
+      : leagueViewChoice;
+
+  const activeLegRounds = useMemo(
+    () =>
+      legFilter === 'all'
+        ? legRoundMeta.allLegRounds
+        : legRoundMeta.roundsByLeg.get(legFilter) || [],
+    [legFilter, legRoundMeta]
+  );
+
+  const rrLegs = (tournament.roundRobinLegs || (leagueLegs.length > 0 ? Math.min(3, leagueLegs.length) : 3)) as 1 | 2 | 3;
+  const formatSummary = useMemo(
+    () =>
+      computeFormatSummary({
+        playerCount: tournament.players?.length || 0,
+        legs: rrLegs,
+        includeThirdPlace: tournament.includeThirdPlace ?? true,
+        semiBestOf: 3,
+        finalBestOf: 5,
+        thirdBestOf: 1,
+      }),
+    [tournament.players?.length, rrLegs, tournament.includeThirdPlace]
+  );
+
   // Reset stale filters if the Host rebuilds the schedule (e.g. 3x -> 1x)
   React.useEffect(() => {
     if (legFilter !== 'all' && !(leagueLegs as number[]).includes(legFilter)) setLegFilter('all');
-    if (roundFilter !== 'all' && !leagueRounds.includes(roundFilter)) setRoundFilter('all');
-  }, [leagueLegs, leagueRounds, legFilter, roundFilter]);
+    if (legRoundFilter !== 'all' && !activeLegRounds.includes(legRoundFilter)) setLegRoundFilter('all');
+  }, [leagueLegs, activeLegRounds, legFilter, legRoundFilter]);
+
+  const matchesPlayerAndStatus = (m: MatchGame): boolean => {
+    if (playerFilter === 'me' && currentPlayerId) {
+      if (m.whiteId !== currentPlayerId && m.blackId !== currentPlayerId) return false;
+    } else if (playerFilter !== 'all' && playerFilter !== 'me') {
+      if (m.whiteId !== playerFilter && m.blackId !== playerFilter) return false;
+    }
+    if (statusFilter === 'upcoming' && m.status !== 'pending' && m.status !== 'waiting') return false;
+    if (statusFilter === 'live' && m.status !== 'live' && m.status !== 'paused') return false;
+    if (statusFilter === 'finished' && m.status !== 'finished') return false;
+    return true;
+  };
 
   const filteredLeague = leagueMatches.filter((m) => {
     if (legFilter !== 'all' && (m.leg || 1) !== legFilter) return false;
-    if (roundFilter !== 'all' && m.round !== roundFilter) return false;
-    return true;
+    const lr = legRoundMeta.byMatchId.get(m.id) ?? m.legRound ?? m.round;
+    if (legRoundFilter !== 'all' && lr !== legRoundFilter) return false;
+    return matchesPlayerAndStatus(m);
   });
+
+  const leagueFinishedCount = leagueMatches.filter((m) => m.status === 'finished').length;
+  const leagueLiveCount = leagueMatches.filter((m) => m.status === 'live' || m.status === 'paused').length;
+  const leaguePendingCount = leagueMatches.length - leagueFinishedCount - leagueLiveCount;
+  const leagueProgressPct =
+    leagueMatches.length > 0 ? Math.round((leagueFinishedCount / leagueMatches.length) * 100) : 0;
+
+  const matchupGroups = useMemo(() => {
+    const groups = new Map<string, { key: string; playerAId: string | null; playerBId: string | null; games: MatchGame[] }>();
+    for (const m of leagueMatches) {
+      if (!matchesPlayerAndStatus(m)) continue;
+      const key =
+        m.whiteId && m.blackId ? getLeaguePairKey(m.whiteId, m.blackId) : m.id;
+      const existing = groups.get(key);
+      if (existing) {
+        existing.games.push(m);
+      } else {
+        let playerAId = m.whiteId;
+        let playerBId = m.blackId;
+        if (m.whiteId && m.blackId) {
+          const pW = playerMap.get(m.whiteId);
+          const pB = playerMap.get(m.blackId);
+          if (pW && pB && pW.seed > pB.seed) {
+            playerAId = m.blackId;
+            playerBId = m.whiteId;
+          } else if (m.whiteId > m.blackId && !(pW && pB && pW.seed < pB.seed)) {
+            playerAId = m.blackId;
+            playerBId = m.whiteId;
+          }
+        }
+        groups.set(key, { key, playerAId, playerBId, games: [m] });
+      }
+    }
+    return Array.from(groups.values())
+      .map((g) => ({
+        ...g,
+        games: [...g.games].sort(
+          (a, b) => (a.leg || 1) - (b.leg || 1) || a.round - b.round || a.position - b.position
+        ),
+      }))
+      .sort((a, b) => {
+        const seedA1 = (a.playerAId && playerMap.get(a.playerAId)?.seed) || 999;
+        const seedB1 = (b.playerAId && playerMap.get(b.playerAId)?.seed) || 999;
+        if (seedA1 !== seedB1) return seedA1 - seedB1;
+        const seedA2 = (a.playerBId && playerMap.get(a.playerBId)?.seed) || 999;
+        const seedB2 = (b.playerBId && playerMap.get(b.playerBId)?.seed) || 999;
+        return seedA2 - seedB2;
+      });
+  }, [leagueMatches, playerMap, playerFilter, statusFilter, currentPlayerId]);
 
   const shownRows = effectiveCashOnly ? cashStandings : standings;
 
@@ -116,7 +240,11 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
       >
         <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-[10px]">
           <div className="flex items-center gap-1.5">
-            <span className="font-bold uppercase tracking-wider text-slate-400">{m.roundName}</span>
+            <span className="font-bold uppercase tracking-wider text-slate-400">
+              {m.stage === 'playoffs'
+                ? m.roundName
+                : `Leg ${m.leg || 1} • Rd ${legRoundMeta.byMatchId.get(m.id) ?? m.legRound ?? m.round}`}
+            </span>
             {isLive && (
               <span className="inline-flex items-center gap-1 rounded bg-red-600 px-1.5 py-0.5 font-extrabold uppercase text-white">
                 <span className="animate-pulse-soft h-1.5 w-1.5 rounded-full bg-white" /> Live
@@ -143,6 +271,15 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
             {m.oddsLabel || m.timeControl?.label || '10+0'}
           </span>
         </div>
+
+        {(m.scheduledLabel || !isDone) && (
+          <div className={`mb-2 inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-semibold ${
+            m.scheduledLabel ? 'bg-sky-500/15 text-sky-300' : 'bg-white/5 text-slate-500'
+          }`}>
+            <Calendar className="h-2.5 w-2.5" />
+            {m.scheduledLabel || 'Time TBD (coordinate with Host)'}
+          </div>
+        )}
 
         <div className="space-y-1.5">
           {[
@@ -307,7 +444,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
         <div className="flex flex-wrap gap-1.5">
           {[
             { id: 'table' as const, label: 'Standings Table', icon: Trophy },
-            { id: 'league' as const, label: `League Fixtures (${leagueMatches.length})`, icon: Swords },
+            { id: 'league' as const, label: `Schedule & Fixtures (${leagueMatches.length})`, icon: Calendar },
             { id: 'playoffs' as const, label: `Top 4 Playoffs (${playoffMatches.length})`, icon: Crown },
           ].map((t) => {
             const Icon = t.icon;
@@ -494,75 +631,452 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
       {/* 2. ROUND-ROBIN LEAGUE FIXTURES */}
       {subTab === 'league' && (
         <div className="space-y-4">
-          {leagueLegs.length > 1 && (
-            <div className="flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                onClick={() => { setLegFilter('all'); setRoundFilter('all'); }}
-                className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold ${
-                  legFilter === 'all' ? 'bg-emerald-500 text-white' : 'bg-[#181d27] text-slate-300 hover:bg-[#202634]'
-                }`}
-              >
-                All Legs ({leagueMatches.length})
-              </button>
-              {leagueLegs.map((legNum) => (
+          {/* Format & Games Breakdown Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-[#131720] px-4 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-300">
+              {formatSummary.playerCount >= 2 ? (
+                <>
+                  <strong className="text-white">{formatSummary.playerCount} Players</strong>
+                  <span className="text-slate-600">•</span>
+                  <span>{formatSummary.opponentsPerPlayer} opponents each</span>
+                  <span className="text-slate-600">•</span>
+                  <span>{formatSummary.gamesPerPair} {formatSummary.gamesPerPair === 1 ? 'game' : 'games'}/pair</span>
+                  <span className="text-slate-600">•</span>
+                  <span className="text-emerald-300 font-semibold">{formatSummary.leagueGamesPerPlayer} league games/player</span>
+                  <span className="text-slate-600">•</span>
+                  <span className="font-semibold text-white">{formatSummary.totalLeagueGames} total league games</span>
+                  <span className="text-slate-600">•</span>
+                </>
+              ) : (
+                <>
+                  <strong className="text-white">{rrLegs}× Round-Robin</strong>
+                  <span className="text-slate-600">•</span>
+                </>
+              )}
+              <span className="font-mono-tabular font-bold text-[#fcd34d]">Rapid 10+0</span>
+            </div>
+
+            {leagueMatches.length > 0 && (
+              <div className="inline-flex rounded-lg border border-white/10 bg-[#0e1117] p-0.5 text-[11px] font-bold">
                 <button
-                  key={legNum}
                   type="button"
-                  onClick={() => { setLegFilter(legNum); setRoundFilter('all'); }}
-                  className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold ${
-                    legFilter === legNum ? 'bg-emerald-500 text-white' : 'bg-[#181d27] text-slate-300 hover:bg-[#202634]'
+                  onClick={() => setLeagueViewChoice('matchup')}
+                  className={`cursor-pointer rounded-md px-2.5 py-1 transition ${
+                    effectiveLeagueView === 'matchup'
+                      ? 'bg-emerald-500 text-white'
+                      : 'text-slate-400 hover:text-white'
                   }`}
                 >
-                  Leg {legNum}
+                  By Matchup ({rrLegs} {rrLegs === 1 ? 'game' : 'games'}/pair)
                 </button>
-              ))}
-            </div>
-          )}
+                <button
+                  type="button"
+                  onClick={() => setLeagueViewChoice('round')}
+                  className={`cursor-pointer rounded-md px-2.5 py-1 transition ${
+                    effectiveLeagueView === 'round'
+                      ? 'bg-emerald-500 text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  By Leg / Round
+                </button>
+              </div>
+            )}
+          </div>
 
-          {leagueRounds.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                onClick={() => setRoundFilter('all')}
-                className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold ${
-                  roundFilter === 'all' ? 'bg-emerald-500 text-white' : 'bg-[#181d27] text-slate-300 hover:bg-[#202634]'
-                }`}
-              >
-                All Rounds
-              </button>
-              {leagueRounds
-                .filter((r) =>
-                  legFilter === 'all'
-                    ? true
-                    : leagueMatches.some((m) => m.round === r && (m.leg || 1) === legFilter)
-                )
-                .map((r) => (
-                  <button
-                    key={r}
-                    type="button"
-                    onClick={() => setRoundFilter(r)}
-                    className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold ${
-                      roundFilter === r ? 'bg-emerald-500 text-white' : 'bg-[#181d27] text-slate-300 hover:bg-[#202634]'
-                    }`}
+          {/* Tournament Schedule Progress & Filters */}
+          {leagueMatches.length > 0 && (
+            <div className="space-y-3 rounded-xl border border-white/8 bg-[#131720] px-4 py-3 text-xs">
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="flex items-center gap-1.5 font-bold text-slate-200">
+                    <Calendar className="h-3.5 w-3.5 text-sky-400" />
+                    League Schedule Progress ({tournament.datesLabel})
+                  </span>
+                  <span className="font-mono-tabular text-slate-300">
+                    <strong className="text-emerald-300">{leagueFinishedCount}</strong> done •{' '}
+                    <strong className="text-red-300">{leagueLiveCount}</strong> live •{' '}
+                    <strong className="text-slate-200">{leaguePendingCount}</strong> upcoming ({leagueProgressPct}%)
+                  </span>
+                </div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-white/10">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all"
+                    style={{ width: `${Math.min(100, leagueProgressPct)}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/5 pt-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase text-slate-400">
+                    <Filter className="h-3 w-3" /> Player:
+                  </span>
+                  <select
+                    value={playerFilter}
+                    onChange={(e) => setPlayerFilter(e.target.value)}
+                    className="rounded-lg border border-white/12 bg-[#0e1117] px-2.5 py-1 text-xs text-white focus:border-emerald-500 focus:outline-none"
                   >
-                    Rd {r}
-                  </button>
-                ))}
+                    <option value="all">All Players</option>
+                    {currentPlayerId && <option value="me">My Matches Only</option>}
+                    {(tournament.players || [])
+                      .slice()
+                      .sort((a, b) => a.seed - b.seed || a.name.localeCompare(b.name))
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({p.elo})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1">
+                  {([
+                    { id: 'all' as const, label: 'All' },
+                    { id: 'upcoming' as const, label: 'Upcoming' },
+                    { id: 'live' as const, label: 'Live' },
+                    { id: 'finished' as const, label: 'Finished' },
+                  ]).map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => setStatusFilter(st.id)}
+                      className={`cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-bold transition ${
+                        statusFilter === st.id
+                          ? 'bg-emerald-500 text-white'
+                          : 'bg-[#181d27] text-slate-400 hover:bg-white/10 hover:text-white'
+                      }`}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
           )}
 
-          {filteredLeague.length === 0 ? (
+          {leagueMatches.length === 0 ? (
             <div className="surface-card p-12 text-center">
               <Swords className="mx-auto mb-2.5 h-8 w-8 text-slate-500" />
               <div className="text-sm font-bold text-white">No League fixtures generated yet</div>
               <p className="mt-1 text-xs text-slate-400">
-                Once players are synced, the Host can generate the 3× Round-Robin schedule (3 matches per pair) in Host Panel.
+                Once players are synced, the Host can generate the {rrLegs}× Round-Robin schedule ({rrLegs} {rrLegs === 1 ? 'game' : 'games'} per pair) in Host Panel.
               </p>
             </div>
+          ) : effectiveLeagueView === 'matchup' ? (
+            matchupGroups.length === 0 ? (
+              <div className="surface-card p-8 text-center text-xs text-slate-400">
+                No matchups match the selected player or status filter.
+              </div>
+            ) : (
+            <div className="space-y-3">
+              {matchupGroups.map((grp) => {
+                const pA = grp.playerAId ? playerMap.get(grp.playerAId) : undefined;
+                const pB = grp.playerBId ? playerMap.get(grp.playerBId) : undefined;
+                const completedCount = grp.games.filter((g) => g.status === 'finished').length;
+                let scoreA = 0;
+                let scoreB = 0;
+                for (const g of grp.games) {
+                  if (g.status !== 'finished') continue;
+                  if (g.winnerId === grp.playerAId) scoreA += 1;
+                  else if (g.winnerId === grp.playerBId) scoreB += 1;
+                  else {
+                    scoreA += 0.5;
+                    scoreB += 0.5;
+                  }
+                }
+                const pairStakes = pA && pB ? computePointsBreakdown(pA.elo, pB.elo) : null;
+                const hasMyGame = Boolean(
+                  currentPlayerId && (grp.playerAId === currentPlayerId || grp.playerBId === currentPlayerId)
+                );
+
+                return (
+                  <div
+                    key={grp.key}
+                    className={`rounded-2xl border p-3.5 ${
+                      hasMyGame
+                        ? 'border-sky-500/40 bg-[#141c29]'
+                        : 'border-white/8 bg-[#131720]'
+                    }`}
+                  >
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-2.5">
+                      <div className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-white">
+                        <span className="inline-flex items-center gap-1.5">
+                          {pA ? (
+                            <>
+                              <span>{pA.name}</span>
+                              <span className="font-mono-tabular text-[11px] font-semibold text-slate-400">({pA.elo})</span>
+                              {!isFree && <EntryTierBadge tier={pA.entryTier} compact />}
+                              <DisciplineBadge status={pA.disciplineStatus} />
+                            </>
+                          ) : (
+                            <span className="italic text-slate-500">TBD</span>
+                          )}
+                        </span>
+                        <span className="text-xs font-semibold text-slate-500">vs</span>
+                        <span className="inline-flex items-center gap-1.5">
+                          {pB ? (
+                            <>
+                              <span>{pB.name}</span>
+                              <span className="font-mono-tabular text-[11px] font-semibold text-slate-400">({pB.elo})</span>
+                              {!isFree && <EntryTierBadge tier={pB.entryTier} compact />}
+                              <DisciplineBadge status={pB.disciplineStatus} />
+                            </>
+                          ) : (
+                            <span className="italic text-slate-500">TBD</span>
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono-tabular">
+                        {pairStakes && (
+                          <span className="rounded bg-black/25 px-2 py-0.5 text-[10px] text-slate-400">
+                            {pairStakes.tierLabel} • W:
+                            <span className="text-emerald-300">{formatPtsDelta(pairStakes.whiteWin.w)}</span>/
+                            <span className={pairStakes.whiteWin.b < 0 ? 'text-rose-400' : 'text-slate-400'}>{formatPtsDelta(pairStakes.whiteWin.b)}</span>
+                            {' • '}D:
+                            <span className={pairStakes.draw.w < 0 ? 'text-rose-400' : 'text-amber-300'}>{formatPtsDelta(pairStakes.draw.w)}</span>/
+                            <span className={pairStakes.draw.b < 0 ? 'text-rose-400' : 'text-amber-300'}>{formatPtsDelta(pairStakes.draw.b)}</span>
+                          </span>
+                        )}
+                        <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-bold text-emerald-300">
+                          {completedCount > 0 ? `${scoreA.toFixed(1)} – ${scoreB.toFixed(1)}` : `0/${grp.games.length} played`}
+                        </span>
+                        {completedCount > 0 && (
+                          <span className="text-[10px] text-slate-400">{completedCount}/{grp.games.length} done</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                      {grp.games.map((m, idx) => {
+                        const wp = m.whiteId ? playerMap.get(m.whiteId) : undefined;
+                        const bp = m.blackId ? playerMap.get(m.blackId) : undefined;
+                        const isMyMatch = Boolean(
+                          currentPlayerId && (m.whiteId === currentPlayerId || m.blackId === currentPlayerId)
+                        );
+                        const isLive = m.status === 'live';
+                        const isDone = m.status === 'finished';
+                        const legNum = m.leg || 1;
+                        const legRd = legRoundMeta.byMatchId.get(m.id) ?? m.legRound ?? m.round;
+                        return (
+                          <div
+                            key={m.id}
+                            className={`rounded-xl border p-3 transition ${
+                              isLive
+                                ? 'border-emerald-500/60 bg-[#14201c]'
+                                : isDone
+                                ? 'border-white/8 bg-[#181d27]/80'
+                                : 'border-white/8 bg-[#181d27] hover:border-white/15'
+                            }`}
+                          >
+                            <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-extrabold uppercase tracking-wider text-slate-200">
+                                  Game {idx + 1}
+                                </span>
+                                <span className="text-slate-500">• Leg {legNum} Rd {legRd}</span>
+                                {isLive && (
+                                  <span className="inline-flex items-center gap-1 rounded bg-red-600 px-1.5 py-0.5 font-extrabold uppercase text-white">
+                                    <span className="animate-pulse-soft h-1.5 w-1.5 rounded-full bg-white" /> Live
+                                  </span>
+                                )}
+                                {m.status === 'paused' && (
+                                  <span className="rounded bg-amber-500 px-1.5 py-0.5 font-extrabold uppercase text-slate-950">
+                                    Paused
+                                  </span>
+                                )}
+                                {m.status === 'waiting' && (
+                                  <span className="rounded bg-sky-600 px-1.5 py-0.5 font-bold uppercase text-white">
+                                    Check-In
+                                  </span>
+                                )}
+                                {isDone && (
+                                  <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono-tabular font-bold text-emerald-300">
+                                    {m.resultText || 'Final'}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="font-mono-tabular inline-flex items-center gap-1 text-slate-400">
+                                <Clock className="h-3 w-3" />
+                                {m.oddsLabel || m.timeControl?.label || '10+0'}
+                              </span>
+                            </div>
+
+                            {(m.scheduledLabel || !isDone) && (
+                              <div className={`mb-1.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                m.scheduledLabel ? 'bg-sky-500/15 text-sky-300' : 'bg-white/5 text-slate-500'
+                              }`}>
+                                <Calendar className="h-2.5 w-2.5" />
+                                {m.scheduledLabel || 'Time TBD'}
+                              </div>
+                            )}
+
+                            <div className="space-y-1 text-[11px]">
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <span className="h-2.5 w-2.5 shrink-0 rounded-[2px] border border-slate-500 bg-slate-100" />
+                                  <span className="truncate font-semibold text-white">{wp?.name || 'TBD'}</span>
+                                </span>
+                                {isDone && m.winnerId === m.whiteId && Boolean(m.whiteId) && (
+                                  <Crown className="h-3 w-3 shrink-0 text-[#f5b82e]" />
+                                )}
+                              </div>
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <span className="h-2.5 w-2.5 shrink-0 rounded-[2px] border border-slate-500 bg-slate-900" />
+                                  <span className="truncate font-semibold text-white">{bp?.name || 'TBD'}</span>
+                                </span>
+                                {isDone && m.winnerId === m.blackId && Boolean(m.blackId) && (
+                                  <Crown className="h-3 w-3 shrink-0 text-[#f5b82e]" />
+                                )}
+                              </div>
+                            </div>
+
+                            {m.brilliantAward && (
+                              <div className="mt-2 flex items-center gap-1 rounded bg-teal-500/15 px-2 py-0.5 text-[10px] font-semibold text-teal-300">
+                                <Sparkles className="h-3 w-3 shrink-0" />
+                                <span className="truncate">Brilliant: {m.brilliantAward.san}</span>
+                              </div>
+                            )}
+
+                            {wp && bp && (
+                              <div className="mt-2 flex gap-1.5">
+                                {!isDone && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenMatch(m.id)}
+                                    className={`${isMyMatch ? 'btn-chess-primary' : 'btn-chess-secondary'} flex flex-1 items-center justify-center gap-1 py-1 text-[11px]`}
+                                  >
+                                    {isMyMatch ? (
+                                      <>
+                                        <Swords className="h-3 w-3" />
+                                        {isLive ? 'Rejoin' : 'Enter'}
+                                      </>
+                                    ) : (
+                                      <>
+                                        {isLive ? <Eye className="h-3 w-3 text-emerald-400" /> : <Play className="h-3 w-3" />}
+                                        {isLive ? 'Watch' : isHost ? 'Control' : 'Room'}
+                                      </>
+                                    )}
+                                  </button>
+                                )}
+                                {isDone && (m.moves || []).length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onReviewMatch(m.id)}
+                                    className="btn-chess-primary flex flex-1 items-center justify-center gap-1 py-1 text-[11px]"
+                                  >
+                                    <Sparkles className="h-3 w-3" /> Review
+                                  </button>
+                                )}
+                                {isDone && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenMatch(m.id)}
+                                    className="btn-chess-secondary px-2 py-1 text-[11px]"
+                                    title="Inspect match"
+                                  >
+                                    <Eye className="h-3 w-3" />
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            )
           ) : (
-            <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
-              {filteredLeague.map(renderMatchCard)}
+            <div className="space-y-4">
+              {leagueLegs.length > 1 && (
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => { setLegFilter('all'); setLegRoundFilter('all'); }}
+                    className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold ${
+                      legFilter === 'all' ? 'bg-emerald-500 text-white' : 'bg-[#181d27] text-slate-300 hover:bg-[#202634]'
+                    }`}
+                  >
+                    All Legs ({leagueMatches.length})
+                  </button>
+                  {leagueLegs.map((legNum) => (
+                    <button
+                      key={legNum}
+                      type="button"
+                      onClick={() => { setLegFilter(legNum); setLegRoundFilter('all'); }}
+                      className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold ${
+                        legFilter === legNum ? 'bg-emerald-500 text-white' : 'bg-[#181d27] text-slate-300 hover:bg-[#202634]'
+                      }`}
+                    >
+                      Leg {legNum} ({leagueMatches.filter((m) => (m.leg || 1) === legNum).length})
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {activeLegRounds.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setLegRoundFilter('all')}
+                    className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold ${
+                      legRoundFilter === 'all' ? 'bg-emerald-500 text-white' : 'bg-[#181d27] text-slate-300 hover:bg-[#202634]'
+                    }`}
+                  >
+                    {legFilter === 'all' && leagueLegs.length > 1 ? 'All Rounds (Per Leg)' : 'All Rounds'}
+                  </button>
+                  {activeLegRounds.map((lr) => (
+                    <button
+                      key={lr}
+                      type="button"
+                      onClick={() => setLegRoundFilter(lr)}
+                      className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold ${
+                        legRoundFilter === lr ? 'bg-emerald-500 text-white' : 'bg-[#181d27] text-slate-300 hover:bg-[#202634]'
+                      }`}
+                    >
+                      Rd {lr}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {filteredLeague.length === 0 ? (
+                <div className="surface-card p-8 text-center text-xs text-slate-400">
+                  No fixtures match the selected leg/round filter.
+                </div>
+              ) : legFilter === 'all' && leagueLegs.length > 1 ? (
+                <div className="space-y-5">
+                  {leagueLegs.map((legNum) => {
+                    const legGames = filteredLeague.filter((m) => (m.leg || 1) === legNum);
+                    if (legGames.length === 0) return null;
+                    return (
+                      <div key={legNum} className="space-y-2.5">
+                        <div className="flex items-center justify-between border-b border-white/8 pb-1.5">
+                          <span className="text-xs font-extrabold uppercase tracking-wider text-emerald-300">
+                            Leg {legNum}
+                          </span>
+                          <span className="font-mono-tabular text-[11px] text-slate-400">
+                            {legGames.length} {legGames.length === 1 ? 'game' : 'games'}
+                            {legRoundFilter !== 'all' ? ` • Rd ${legRoundFilter}` : ` • ${(legRoundMeta.roundsByLeg.get(legNum) || []).length} rounds`}
+                          </span>
+                        </div>
+                        <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+                          {legGames.map(renderMatchCard)}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+                  {filteredLeague.map(renderMatchCard)}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -577,8 +1091,8 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
               <h3 className="text-base font-bold text-white">Top 4 Playoffs Not Seeded Yet</h3>
               <p className="mx-auto mt-1 max-w-md text-xs text-slate-400">
                 {isFree
-                  ? 'After Stage 1 (3× Round-Robin) completes, the Top 4 overall (non-DQ) enter Best-of-3 Semifinals (#1 vs #4, #2 vs #3), a 3rd Place Match, and a Best-of-5 Grand Final.'
-                  : 'After Stage 1 (3× Round-Robin) completes, the Top 4 overall (Free or Paid, non-DQ) enter Best-of-3 Semifinals (#1 vs #4, #2 vs #3), a 3rd Place Match, and a Best-of-5 Grand Final.'}
+                  ? `After Stage 1 (${rrLegs}× Round-Robin) completes, the Top 4 overall (non-DQ) enter Best-of-3 Semifinals (#1 vs #4, #2 vs #3), a 3rd Place Match, and a Best-of-5 Grand Final.`
+                  : `After Stage 1 (${rrLegs}× Round-Robin) completes, the Top 4 overall (Free or Paid, non-DQ) enter Best-of-3 Semifinals (#1 vs #4, #2 vs #3), a 3rd Place Match, and a Best-of-5 Grand Final.`}
               </p>
             </div>
           ) : (
@@ -601,11 +1115,18 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                         <span className={`text-xs font-extrabold uppercase tracking-wider ${accent}`}>
                           {title}
                         </span>
-                        {s.bestOf > 1 && (
+                        {s.hasTiebreak ? (
+                          <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-200">
+                            {(s.regulationBestOf || s.bestOf) > 1
+                              ? `Best of ${s.regulationBestOf || s.bestOf}`
+                              : 'Single Match'}{' '}
+                            + Tiebreak (Sudden Death)
+                          </span>
+                        ) : s.bestOf > 1 ? (
                           <span className="rounded bg-white/10 px-2 py-0.5 text-[10px] font-bold text-slate-300">
                             Best of {s.bestOf} • First to {s.targetPoints}.0
                           </span>
-                        )}
+                        ) : null}
                       </div>
                       <div className="font-mono-tabular flex flex-wrap items-center gap-2 text-xs">
                         <span className="font-bold text-white">{pA?.name || 'TBD'}</span>

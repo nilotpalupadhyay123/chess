@@ -132,15 +132,18 @@ export function subscribeFirestoreBans(
 
 export async function persistBanToFirestore(ban: BanRecord): Promise<void> {
   const bundle = getFirebaseBundle();
-  if (!bundle?.firestore) return;
-  const emailKey = emailToDocKey(ban.email || ban.id);
+  if (!bundle?.firestore || !ban) return;
+  const emailKey = emailToDocKey(ban.email || ban.id || '');
+  if (!emailKey && !ban.uid) return;
   const payload = stripUndefined<BanRecord>({
     ...ban,
-    id: emailKey,
+    id: emailKey || ban.id,
     email: normalizeEmail(ban.email),
     updatedAt: Date.now(),
   });
-  await setDoc(doc(bundle.firestore, 'bans', emailKey), payload, { merge: true });
+  if (emailKey) {
+    await setDoc(doc(bundle.firestore, 'bans', emailKey), payload, { merge: true });
+  }
   if (ban.uid) {
     await setDoc(doc(bundle.firestore, 'bannedUids', ban.uid), payload, { merge: true });
   }
@@ -149,9 +152,12 @@ export async function persistBanToFirestore(ban: BanRecord): Promise<void> {
 export async function removeBanFromFirestore(email: string, uid?: string | null): Promise<{ ok: boolean; error?: string }> {
   const bundle = getFirebaseBundle();
   if (!bundle?.firestore) return { ok: true };
-  const emailKey = emailToDocKey(email);
+  const emailKey = emailToDocKey(email || '');
+  if (!emailKey && !uid) return { ok: true };
   try {
-    await deleteDoc(doc(bundle.firestore, 'bans', emailKey));
+    if (emailKey) {
+      await deleteDoc(doc(bundle.firestore, 'bans', emailKey));
+    }
     if (uid) {
       await deleteDoc(doc(bundle.firestore, 'bannedUids', uid));
     }
@@ -255,7 +261,8 @@ export async function syncRosterToFirestore(players: Player[]): Promise<{ ok: bo
 export async function removePlayerFromFirestoreRoster(email: string): Promise<{ ok: boolean; error?: string }> {
   const bundle = getFirebaseBundle();
   if (!bundle?.firestore) return { ok: true };
-  const key = emailToDocKey(email);
+  const key = emailToDocKey(email || '');
+  if (!key) return { ok: true };
   try {
     await deleteDoc(doc(bundle.firestore, 'roster', key));
     return { ok: true };

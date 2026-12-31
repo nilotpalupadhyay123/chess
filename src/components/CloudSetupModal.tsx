@@ -24,49 +24,81 @@ interface CloudSetupModalProps {
 const RTDB_RULES_SNIPPET = `{
   "rules": {
     "tournaments": {
-      ".read": true,
       "$code": {
-        ".write": "auth != null"
+        ".read": true,
+        ".write": "auth != null && ((auth.token.email != null && auth.token.email.toLowerCase() === 'nilotpalupadhyay123@gmail.com') || (data.exists() && newData.exists()))",
+        ".validate": "newData.hasChildren(['code', 'name', 'format', 'roundRobinLegs']) && newData.child('format').val() === 'league_playoffs' && (newData.child('roundRobinLegs').val() === 1 || newData.child('roundRobinLegs').val() === 2 || newData.child('roundRobinLegs').val() === 3) && ((auth.token.email != null && auth.token.email.toLowerCase() === 'nilotpalupadhyay123@gmail.com') || ((!data.hasChild('bans') || newData.hasChild('bans')) && (!data.hasChild('hostEmails') || newData.hasChild('hostEmails')) && (!data.hasChild('removedEmails') || newData.hasChild('removedEmails')) && (!data.hasChild('code') || newData.child('code').val() === data.child('code').val()) && (!data.hasChild('roundRobinLegs') || newData.child('roundRobinLegs').val() === data.child('roundRobinLegs').val()) && (!data.hasChild('isFreeTournament') || newData.child('isFreeTournament').val() === data.child('isFreeTournament').val()) && (!data.hasChild('registrationOpen') || newData.child('registrationOpen').val() === data.child('registrationOpen').val())))",
+        "bans": {
+          "$banKey": {
+            ".validate": "(auth.token.email != null && auth.token.email.toLowerCase() === 'nilotpalupadhyay123@gmail.com') || (data.exists() && newData.child('status').val() === data.child('status').val() && newData.child('email').val() === data.child('email').val() && newData.child('reason').val() === data.child('reason').val() && newData.child('warningsCount').val() === data.child('warningsCount').val() && newData.child('issuedBy').val() === data.child('issuedBy').val() && newData.child('issuedAt').val() === data.child('issuedAt').val() && (!data.child('uid').exists() || newData.child('uid').val() === data.child('uid').val()))"
+          }
+        },
+        "removedEmails": {
+          "$remKey": {
+            ".validate": "(auth.token.email != null && auth.token.email.toLowerCase() === 'nilotpalupadhyay123@gmail.com') || (data.exists() && newData.val() === data.val())"
+          }
+        }
       }
     },
     "index": {
-      ".read": true,
-      ".write": "auth != null"
+      "$code": {
+        ".read": true,
+        ".write": "auth != null",
+        ".validate": "newData.hasChildren(['code', 'name', 'updatedAt'])"
+      }
     },
     "chat": {
-      ".read": true,
       "$code": {
-        ".write": "auth != null"
+        ".read": true,
+        "$msgId": {
+          ".write": "auth != null",
+          ".validate": "newData.hasChildren(['id', 'matchId', 'senderName', 'senderRole', 'text', 'timestamp']) && newData.child('text').isString() && newData.child('text').val().length >= 1 && newData.child('text').val().length <= 500 && (newData.child('senderRole').val() === 'player' || newData.child('senderRole').val() === 'spectator' || (newData.child('senderRole').val() === 'host' && auth.token.email != null && auth.token.email.toLowerCase() === 'nilotpalupadhyay123@gmail.com'))"
+        }
       }
     },
     "reactions": {
-      ".read": true,
       "$code": {
-        ".write": "auth != null"
+        ".read": true,
+        "$rxId": {
+          ".write": "auth != null",
+          ".validate": "newData.hasChildren(['id', 'matchId', 'emoji', 'senderName', 'timestamp']) && newData.child('emoji').isString() && newData.child('emoji').val().length <= 16"
+        }
       }
     },
     "signals": {
       "$code": {
         ".read": "auth != null",
-        ".write": "auth != null"
+        "$sigId": {
+          ".write": "auth != null",
+          ".validate": "newData.hasChildren(['id', 'matchId', 'fromPeerId', 'toPeerId', 'kind', 'timestamp'])"
+        }
       }
     },
     "proctorSnapshots": {
-      ".read": true,
       "$code": {
-        ".write": "auth != null"
+        ".read": true,
+        "$matchId": {
+          "$playerId": {
+            ".write": "auth != null",
+            ".validate": "newData.hasChildren(['matchId', 'playerId', 'source', 'updatedAt']) && (newData.child('source').val() === 'host_relay' || newData.child('source').val() === 'player_fallback')"
+          }
+        }
       }
     },
     "friendly": {
-      ".read": true,
       "$code": {
-        ".write": "auth != null"
+        ".read": true,
+        "$gameId": {
+          ".write": "auth != null",
+          ".validate": "newData.hasChildren(['id', 'tournamentCode', 'challengerEmail', 'opponentEmail', 'status', 'baseMs', 'incrementMs', 'fen']) && newData.child('baseMs').isNumber() && newData.child('baseMs').val() >= 30000 && newData.child('baseMs').val() <= 7200000"
+        }
       }
     },
     "friendlyRooms": {
-      ".read": true,
       "$roomCode": {
-        ".write": true
+        ".read": true,
+        ".write": true,
+        ".validate": "newData.hasChildren(['roomCode', 'status', 'hostId', 'baseMs', 'incrementMs', 'fen']) && newData.child('roomCode').val() === $roomCode && (newData.child('status').val() === 'waiting' || newData.child('status').val() === 'active' || newData.child('status').val() === 'finished') && newData.child('baseMs').isNumber() && newData.child('baseMs').val() >= 30000 && newData.child('baseMs').val() <= 7200000"
       }
     }
   }

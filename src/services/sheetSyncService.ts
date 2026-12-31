@@ -5,6 +5,18 @@ import { emailToDocKey, normalizeEmail } from '../config/tournamentConfig';
 function parseEntryTier(raw: unknown): EntryTier {
   const s = String(raw || '').trim().toLowerCase();
   if (
+    !s ||
+    s === 'no' ||
+    s === 'false' ||
+    s === '0' ||
+    s.includes('unpaid') ||
+    s.includes('not paid') ||
+    s.includes('non-paid') ||
+    s.includes('free')
+  ) {
+    return 'FREE';
+  }
+  if (
     s === 'paid' ||
     s === 'yes' ||
     s === 'true' ||
@@ -23,8 +35,8 @@ function parseEntryTier(raw: unknown): EntryTier {
 }
 
 function parseElo(raw: unknown): number {
-  const cleaned = String(raw || '').replace(/[^\d.]/g, '');
-  const num = Math.round(parseFloat(cleaned));
+  const m = String(raw || '').match(/\d+(?:\.\d+)?/);
+  const num = m ? Math.round(parseFloat(m[0])) : NaN;
   if (!Number.isFinite(num) || num < 100) return 1000;
   return Math.min(3500, num);
 }
@@ -311,6 +323,7 @@ export function mergeTournamentWithExternalPlayers(opts: {
 
   return {
     ...baseTournament,
+    roundRobinLegs: tournament ? baseTournament.roundRobinLegs : config.roundRobinLegs,
     isFreeTournament: isFree,
     registrationOpen,
     entryFeePaid: isFree ? 0 : config.entryFeePaid,

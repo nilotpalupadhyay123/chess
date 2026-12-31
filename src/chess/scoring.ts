@@ -355,6 +355,15 @@ export function computeStandingsAndPrizePool(tournament: Tournament): {
     const bStat = stats.get(m.blackId);
     if (!wPlayer || !bPlayer || !wStat || !bStat) continue;
 
+    if (
+      m.winnerId !== m.whiteId &&
+      m.winnerId !== m.blackId &&
+      (m.endReason === 'disqualification' || m.endReason === 'forfeit')
+    ) {
+      // Do not score null-winner DQ/forfeit games as draws or inflate played count!
+      continue;
+    }
+
     const pts = computePointsBreakdown(wPlayer.elo, bPlayer.elo);
     wStat.played += 1;
     bStat.played += 1;
@@ -381,9 +390,6 @@ export function computeStandingsAndPrizePool(tournament: Tournament): {
         bStat.leaguePoints += pts.blackWin.b;
       }
       bStat.opponentsDefeated.push(m.whiteId);
-    } else if (m.endReason === 'disqualification' || m.endReason === 'forfeit') {
-      // Do not score null-winner DQ/forfeit games as draws!
-      continue;
     } else {
       wStat.draws += 1;
       bStat.draws += 1;

@@ -279,6 +279,17 @@ function createLocalTransport(): TournamentTransport {
 
 // ---------- 2. FIREBASE REALTIME DATABASE TRANSPORT (Auth + RTDB + Firestore ready) ----------
 
+const INDEX_SYNC_ACTIONS = new Set<TournamentAction['type']>([
+  'ADD_PLAYER',
+  'SYNC_SHEET_PLAYERS',
+  'REMOVE_PLAYER',
+  'START_TOURNAMENT',
+  'BUILD_LEAGUE_SCHEDULE',
+  'SEED_PLAYOFFS',
+  'RESET_ALL_MATCHES',
+  'OPEN_MATCH',
+]);
+
 function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
   const bundle = getFirebaseBundle(cfg);
   if (!bundle?.rtdb) {
@@ -311,14 +322,49 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
     async ensureTournamentExists(t) {
       const code = t.code.toUpperCase();
       const cleanT = stripUndefined(t);
+      const nodeRef = ref(db, `tournaments/${code}`);
+      const listener: { unsub: (() => void) | null } = { unsub: null };
       try {
-        // Atomic create-only-if-missing: NEVER overwrites an existing tournament document!
-        const tx = await runTransaction(ref(db, `tournaments/${code}`), (currentRaw: Tournament | null) => {
-          if (currentRaw !== null) {
-            return undefined; // Already exists on server — abort safely!
-          }
-          return cleanT;
+        // Hydrate via active onValue listener first so cold cache never falsely reads null
+        const hydrated = await new Promise<{ exists: boolean }>((resolve, reject) => {
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            reject(new Error('Timed out connecting to Firebase Realtime Database.'));
+          }, 10_000);
+          listener.unsub = onValue(
+            nodeRef,
+            (snap) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolve({ exists: snap.exists() });
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              reject(err);
+            }
+          );
         });
+
+        if (hydrated.exists) {
+          return { created: false };
+        }
+
+        // Atomic create-only-if-missing: NEVER overwrites an existing tournament document!
+        const tx = await runTransaction(
+          nodeRef,
+          (currentRaw: Tournament | null) => {
+            if (currentRaw !== null) {
+              return undefined; // Already exists on server — abort safely!
+            }
+            return cleanT;
+          },
+          { applyLocally: false }
+        );
         if (tx.committed) {
           await set(ref(db, `index/${code}`), stripUndefined({
             code,
@@ -335,6 +381,8 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
           created: false,
           error: err instanceof Error ? err.message : 'Failed to initialize tournament in Firebase.',
         };
+      } finally {
+        if (listener.unsub) listener.unsub();
       }
     },
 
@@ -355,8 +403,6 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
         }
       );
 
-      const joinTime = Date.now();
-
       const unsubChat = onChildAdded(
         query(ref(db, `chat/${code}`), limitToLast(50)),
         (snap) => {
@@ -370,8 +416,8 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
         query(ref(db, `reactions/${code}`), limitToLast(20)),
         (snap) => {
           const rx = snap.val() as ReactionBurst | null;
-          const nowServer = joinTime + serverOffsetMs;
-          if (rx && rx.timestamp >= nowServer - 5000) cb.onReaction(rx);
+          const cutoff = Date.now() + serverOffsetMs - 5000;
+          if (rx && rx.timestamp >= cutoff) cb.onReaction(rx);
         },
         () => {}
       );
@@ -384,8 +430,8 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
           query(ref(db, `signals/${code}`), limitToLast(60)),
           (snap) => {
             const sig = snap.val() as WebRTCSignal | null;
-            const nowServer = joinTime + serverOffsetMs;
-            if (sig && sig.timestamp >= nowServer - 20000) cb.onSignal(sig);
+            const cutoff = Date.now() + serverOffsetMs - 20000;
+            if (sig && sig.timestamp >= cutoff) cb.onSignal(sig);
           },
           () => {}
         );
@@ -427,7 +473,17 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
         if (!txRes.ok) {
           return { ok: false, error: txRes.error || 'Update rejected by database rules or validation.' };
         }
-        return { ok: true, tournament: txRes.value ? normalizeTournamentArrays(txRes.value) : undefined };
+        const updated = txRes.value ? normalizeTournamentArrays(txRes.value) : undefined;
+        if (updated && INDEX_SYNC_ACTIONS.has(action.type)) {
+          set(ref(db, `index/${code}`), stripUndefined({
+            code,
+            name: updated.name,
+            players: updated.players.length,
+            started: updated.started,
+            updatedAt: updated.updatedAt,
+          })).catch(() => {});
+        }
+        return { ok: true, tournament: updated };
       } catch (err) {
         return {
           ok: false,

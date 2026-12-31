@@ -1,3 +1,7 @@
+/**
+ * Legacy local HTTP + WebSocket tournament server.
+ * Production uses Firebase (Auth + Cloud Firestore + Realtime Database).
+ */
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -454,6 +458,7 @@ function applyAction(current, action, hostPassHash) {
     case 'START_MATCH': {
       const m = t.matches[action.matchId];
       if (!m || !m.whiteId || !m.blackId) return { error: 'Assign both players.' };
+      if (m.status === 'finished') return { error: 'Match is already finished.' };
       m.status = 'live';
       m.startedAt = m.startedAt || now;
       m.lastMoveAt = m.moves.length > 0 ? now : null;
@@ -539,15 +544,23 @@ function applyAction(current, action, hostPassHash) {
       pgnChess.setHeader('Black', t.players.find((p) => p.id === m.blackId)?.name || 'Black');
       m.pgn = pgnChess.pgn();
 
-      if (chess.isCheckmate()) {
-        const wc = chess.turn() === 'w' ? 'b' : 'w';
+      if (pgnChess.isCheckmate()) {
+        const wc = pgnChess.turn() === 'w' ? 'b' : 'w';
         advanceMatchWinner(t.matches, m.id, wc === 'w' ? m.whiteId : m.blackId, wc, 'checkmate', wc === 'w' ? '1-0' : '0-1');
-      } else if (chess.isGameOver()) {
+      } else if (pgnChess.isGameOver()) {
         if (m.isArmageddon && m.blackId) {
           advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'armageddon_draw', '0-1 (Draw Odds)');
         } else {
           m.status = 'finished'; m.winnerId = null; m.winnerColor = null;
-          m.endReason = chess.isInsufficientMaterial() ? 'insufficient_material' : chess.isThreefoldRepetition() ? 'threefold_repetition' : 'stalemate';
+          m.endReason = pgnChess.isInsufficientMaterial()
+            ? 'insufficient_material'
+            : pgnChess.isThreefoldRepetition()
+            ? 'threefold_repetition'
+            : pgnChess.isStalemate()
+            ? 'stalemate'
+            : pgnChess.isDraw()
+            ? 'fifty_move'
+            : 'stalemate';
           m.resultText = '½-½'; m.endedAt = now; m.lastMoveAt = null;
         }
       }
@@ -564,6 +577,10 @@ function applyAction(current, action, hostPassHash) {
     case 'RESPOND_DRAW': {
       const m = t.matches[action.matchId];
       if (m && m.status === 'live' && m.drawOfferFrom) {
+        const responder = m.whiteId === action.playerId ? 'w' : m.blackId === action.playerId ? 'b' : null;
+        if (!responder || responder === m.drawOfferFrom) {
+          return { error: 'Only the opponent can respond to a draw offer.' };
+        }
         if (action.accept) {
           if (m.isArmageddon && m.blackId) advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'armageddon_draw', '0-1');
           else { m.status = 'finished'; m.winnerId = null; m.resultText = '½-½'; m.endReason = 'draw_agreement'; m.endedAt = now; m.lastMoveAt = null; }
@@ -637,6 +654,9 @@ function applyAction(current, action, hostPassHash) {
       if (m) {
         if (!action.winnerId) { m.status = 'finished'; m.winnerId = null; m.endReason = action.reason || 'host_decision'; m.resultText = action.resultText || '½-½'; m.endedAt = now; m.lastMoveAt = null; }
         else {
+          if (action.winnerId !== m.whiteId && action.winnerId !== m.blackId) {
+            return { error: 'winnerId must be one of the match players.' };
+          }
           const wc = action.winnerId === m.whiteId ? 'w' : 'b';
           advanceMatchWinner(t.matches, m.id, action.winnerId, wc, action.reason || 'host_decision', action.resultText || (wc === 'w' ? '1-0 (Host)' : '0-1 (Host)'));
         }
@@ -646,6 +666,7 @@ function applyAction(current, action, hostPassHash) {
     case 'REMATCH_MATCH': {
       const m = t.matches[action.matchId];
       if (m && m.whiteId && m.blackId) {
+        if (m.status === 'live') return { error: 'Cannot start a rematch while the match is live.' };
         if (m.moves.length > 0) {
           m.previousGames = m.previousGames || [];
           m.previousGames.push({
@@ -745,6 +766,11 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const code = String(body.code || '').toUpperCase();
       if (!code) { res.writeHead(400); res.end(JSON.stringify({ error: 'Missing code' })); return; }
+      if (tournaments[code] && body.hostPassHash !== tournaments[code].hostPassHash) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Tournament already exists; matching hostPassHash required.' }));
+        return;
+      }
       tournaments[code] = body;
       scheduleSave();
       broadcast(code, { kind: 'tournament', code, tournament: body });
@@ -761,8 +787,9 @@ const server = http.createServer(async (req, res) => {
     const code = mGet[1].toUpperCase();
     const t = tournaments[code];
     if (!t) { res.writeHead(404); res.end(JSON.stringify({ error: 'Not found' })); return; }
+    const { hostPassHash: _omitted, ...publicTournament } = t;
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(t));
+    res.end(JSON.stringify(publicTournament));
     return;
   }
 
@@ -791,7 +818,7 @@ const server = http.createServer(async (req, res) => {
     let reqPath = decodeURIComponent(url.pathname);
     if (reqPath === '/') reqPath = '/index.html';
     const filePath = path.join(DIST_DIR, reqPath);
-    if (filePath.startsWith(DIST_DIR) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+    if (filePath.startsWith(DIST_DIR + path.sep) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
       const ext = path.extname(filePath).toLowerCase();
       res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
       fs.createReadStream(filePath).pipe(res);

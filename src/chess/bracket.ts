@@ -1,5 +1,6 @@
 import {
   AVATAR_COLORS,
+  DEFAULT_TOURNAMENT_TIME_CONTROL,
   EndReason,
   EntryTier,
   MatchGame,
@@ -10,7 +11,6 @@ import {
   TournamentRuntimeConfig,
 } from '../types/tournament';
 import {
-  computeStandingsAndPrizePool,
   formatTimeOddsLabel,
   isPlayerBannedOrDQ,
   suggestTimeOdds,
@@ -18,6 +18,128 @@ import {
 import { emailToDocKey, normalizeEmail } from '../config/tournamentConfig';
 
 export const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+
+export function getLeaguePairKey(whiteId: string, blackId: string): string {
+  return [whiteId, blackId].sort().join('__vs__');
+}
+
+export interface FormatSummary {
+  playerCount: number;
+  legs: 1 | 2 | 3;
+  opponentsPerPlayer: number;
+  gamesPerPair: number;
+  uniquePairings: number;
+  roundsPerLeg: number;
+  totalLeagueRounds: number;
+  matchesPerRound: number;
+  leagueGamesPerPlayer: number;
+  totalLeagueGames: number;
+  playoffMaxGames: number;
+  totalGamesNonQualifiers: number;
+  totalGamesSemiLoserMin: number;
+  totalGamesSemiLoserMax: number;
+  totalGamesFinalistMin: number;
+  totalGamesFinalistMax: number;
+  totalTournamentMaxGames: number;
+}
+
+export function computeFormatSummary(opts: {
+  playerCount: number;
+  legs: 1 | 2 | 3;
+  includeThirdPlace?: boolean;
+  semiBestOf?: number;
+  finalBestOf?: number;
+  thirdBestOf?: number;
+}): FormatSummary {
+  const playerCount = Math.max(0, Math.floor(opts.playerCount));
+  const legs = opts.legs;
+  const includeThirdPlace = opts.includeThirdPlace !== false;
+  const semiBestOf = Math.max(1, Math.floor(opts.semiBestOf ?? 3));
+  const finalBestOf = Math.max(1, Math.floor(opts.finalBestOf ?? 5));
+  const thirdBestOf = Math.max(1, Math.floor(opts.thirdBestOf ?? 1));
+
+  if (playerCount < 2) {
+    return {
+      playerCount,
+      legs,
+      opponentsPerPlayer: 0,
+      gamesPerPair: 0,
+      uniquePairings: 0,
+      roundsPerLeg: 0,
+      totalLeagueRounds: 0,
+      matchesPerRound: 0,
+      leagueGamesPerPlayer: 0,
+      totalLeagueGames: 0,
+      playoffMaxGames: 0,
+      totalGamesNonQualifiers: 0,
+      totalGamesSemiLoserMin: 0,
+      totalGamesSemiLoserMax: 0,
+      totalGamesFinalistMin: 0,
+      totalGamesFinalistMax: 0,
+      totalTournamentMaxGames: 0,
+    };
+  }
+
+  const opponentsPerPlayer = playerCount - 1;
+  const gamesPerPair = legs;
+  const uniquePairings = (playerCount * (playerCount - 1)) / 2;
+  const roundsPerLeg = playerCount % 2 === 0 ? playerCount - 1 : playerCount;
+  const totalLeagueRounds = roundsPerLeg * legs;
+  const matchesPerRound = Math.floor(playerCount / 2);
+  const leagueGamesPerPlayer = opponentsPerPlayer * legs;
+  const totalLeagueGames = uniquePairings * legs;
+
+  const finalMinGames = Math.floor(finalBestOf / 2) + 1;
+
+  if (playerCount < 4) {
+    // Direct Grand Final (#1 vs #2), no semifinals or 3rd place match
+    const playoffMaxGames = finalBestOf;
+    return {
+      playerCount,
+      legs,
+      opponentsPerPlayer,
+      gamesPerPair,
+      uniquePairings,
+      roundsPerLeg,
+      totalLeagueRounds,
+      matchesPerRound,
+      leagueGamesPerPlayer,
+      totalLeagueGames,
+      playoffMaxGames,
+      totalGamesNonQualifiers: playerCount > 2 ? leagueGamesPerPlayer : 0,
+      totalGamesSemiLoserMin: 0,
+      totalGamesSemiLoserMax: 0,
+      totalGamesFinalistMin: leagueGamesPerPlayer + finalMinGames,
+      totalGamesFinalistMax: leagueGamesPerPlayer + finalBestOf,
+      totalTournamentMaxGames: totalLeagueGames + playoffMaxGames,
+    };
+  }
+
+  const semiMinGames = Math.floor(semiBestOf / 2) + 1;
+  const thirdMinGames = includeThirdPlace ? Math.floor(thirdBestOf / 2) + 1 : 0;
+  const thirdMaxGames = includeThirdPlace ? thirdBestOf : 0;
+  const playoffMaxGames = semiBestOf * 2 + thirdMaxGames + finalBestOf;
+
+  return {
+    playerCount,
+    legs,
+    opponentsPerPlayer,
+    gamesPerPair,
+    uniquePairings,
+    roundsPerLeg,
+    totalLeagueRounds,
+    matchesPerRound,
+    leagueGamesPerPlayer,
+    totalLeagueGames,
+    playoffMaxGames,
+    totalGamesNonQualifiers: playerCount > 4 ? leagueGamesPerPlayer : 0,
+    totalGamesSemiLoserMin: leagueGamesPerPlayer + semiMinGames + thirdMinGames,
+    totalGamesSemiLoserMax: leagueGamesPerPlayer + semiBestOf + thirdMaxGames,
+    totalGamesFinalistMin: leagueGamesPerPlayer + semiMinGames + finalMinGames,
+    totalGamesFinalistMax: leagueGamesPerPlayer + semiBestOf + finalBestOf,
+    totalTournamentMaxGames: totalLeagueGames + playoffMaxGames,
+  };
+}
 
 export function uid(prefix = ''): string {
   const rand = Math.random().toString(36).slice(2, 8);
@@ -88,6 +210,7 @@ function makeMatchBase(opts: {
   tournamentId: string;
   stage: 'league' | 'playoffs';
   leg?: 1 | 2 | 3;
+  legRound?: number;
   round: number;
   roundName: string;
   position: number;
@@ -127,6 +250,7 @@ function makeMatchBase(opts: {
     tournamentId: opts.tournamentId,
     stage: opts.stage,
     ...(opts.leg !== undefined ? { leg: opts.leg } : {}),
+    ...(opts.legRound !== undefined ? { legRound: opts.legRound } : {}),
     round: opts.round,
     roundName: opts.roundName,
     position: opts.position,
@@ -155,6 +279,7 @@ function makeMatchBase(opts: {
     blackBaseMs: bBase,
     blackIncrementMs: bInc,
     oddsLabel,
+    isArmageddon: false,
     proctorPolicy: opts.proctorPolicy,
     fen: START_FEN,
     moves: [],
@@ -191,7 +316,7 @@ export function generateBergerRoundRobin(opts: {
   tournamentId: string;
   players: Player[];
   legs: 1 | 2 | 3;
-  defaultTimeControl: TimeControl;
+  defaultTimeControl?: TimeControl;
   proctorPolicy: ProctorPolicy;
   autoOdds?: boolean;
   shuffle?: boolean;
@@ -294,6 +419,7 @@ export function generateBergerRoundRobin(opts: {
   }
 
   const useAutoOdds = Boolean(opts.autoOdds);
+  const timeControl = opts.defaultTimeControl || { ...DEFAULT_TOURNAMENT_TIME_CONTROL };
 
   // Create Leg 1..N matches (Leg 2 reverses colors; Leg 3 flips back so every player stays within ±1 of 50/50)
   for (let legNum = 1 as 1 | 2 | 3; legNum <= opts.legs; legNum = (legNum + 1) as 1 | 2 | 3) {
@@ -307,12 +433,13 @@ export function generateBergerRoundRobin(opts: {
           tournamentId: opts.tournamentId,
           stage: 'league',
           leg: legNum,
+          legRound: rIdx + 1,
           round: roundNum,
-          roundName: opts.legs > 1 ? `Leg ${legNum} • Rd ${rIdx + 1}` : `League • Rd ${rIdx + 1}`,
+          roundName: opts.legs > 1 ? `Leg ${legNum}/${opts.legs} • Rd ${rIdx + 1}` : `League • Rd ${rIdx + 1}`,
           position: pos,
           whitePlayer: swapColors ? pair.black : pair.white,
           blackPlayer: swapColors ? pair.white : pair.black,
-          defaultTimeControl: opts.defaultTimeControl,
+          defaultTimeControl: timeControl,
           proctorPolicy: opts.proctorPolicy,
           autoOdds: useAutoOdds,
         });
@@ -331,6 +458,8 @@ export interface PlayoffSeriesSummary {
   seriesId: string;
   matches: MatchGame[];
   bestOf: number;
+  regulationBestOf?: number;
+  hasTiebreak?: boolean;
   targetPoints: number;
   playerAId: string | null; // Seed slot A (White in odd games)
   playerBId: string | null; // Seed slot B (White in even games)
@@ -361,8 +490,11 @@ export function computePlayoffSeriesSummary(
   if (seriesMatches.length === 0) return null;
 
   const first = seriesMatches[0];
-  const bestOf = first.seriesBestOf || seriesMatches.length || 1;
-  const targetPoints = Math.floor(bestOf / 2) + 1;
+  const regulationMatches = seriesMatches.filter((m) => !m.isTiebreak);
+  const regulationBestOf = first.seriesBestOf || regulationMatches.length || 1;
+  const hasTiebreak = seriesMatches.some((m) => Boolean(m.isTiebreak));
+  const bestOf = regulationBestOf;
+  const targetPoints = Math.floor(regulationBestOf / 2) + 1;
 
   // Game 1 defines canonical Slot A (White) & Slot B (Black)
   const playerAId = first.whiteId || null;
@@ -417,6 +549,8 @@ export function computePlayoffSeriesSummary(
     seriesId,
     matches: seriesMatches,
     bestOf,
+    regulationBestOf,
+    hasTiebreak,
     targetPoints,
     playerAId,
     playerBId,
@@ -780,7 +914,11 @@ export function recomputeTournamentStandings(t: Tournament): Tournament {
     }
   }
 
-  const completed = Boolean(championId && (!thirdSeries || Boolean(thirdPlaceId)));
+  const thirdResolved =
+    !thirdSeries ||
+    thirdSeries.clinched ||
+    Boolean(sf1Adv && sf2Adv && !sf1Adv.thirdId && !sf2Adv.thirdId);
+  const completed = Boolean(championId && thirdResolved);
 
   const nextStage: Tournament['stage'] = completed
     ? 'completed'
@@ -843,8 +981,6 @@ export function recomputeTournamentStandings(t: Tournament): Tournament {
     out.stage = 'league';
   }
 
-  // Touch standings computation to ensure integrity if needed
-  computeStandingsAndPrizePool(out);
   return out;
 }
 
@@ -891,13 +1027,7 @@ export function getLiveClocks(match: MatchGame, nowMs: number): { w: number; b: 
  */
 export function createEmptyTournament(
   config: TournamentRuntimeConfig,
-  defaultTimeControl: TimeControl = {
-    id: '10+0',
-    label: '10 | 0',
-    category: 'Rapid',
-    baseMs: 600_000,
-    incrementMs: 0,
-  }
+  defaultTimeControl: TimeControl = { ...DEFAULT_TOURNAMENT_TIME_CONTROL }
 ): Tournament {
   const t: Tournament = {
     id: `t_${config.code.toLowerCase()}`,

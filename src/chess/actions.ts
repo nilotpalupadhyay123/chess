@@ -20,6 +20,7 @@ import { emailToDocKey, isHostEmail, normalizeEmail } from '../config/tournament
 import {
   BanRecord,
   Color,
+  DEFAULT_TOURNAMENT_TIME_CONTROL,
   EndReason,
   EntryTier,
   IntegrityEvent,
@@ -73,6 +74,7 @@ export type TournamentAction =
   | { type: 'LINK_PLAYER_UID'; playerId: string; uid: string; email: string }
   | { type: 'BUILD_LEAGUE_SCHEDULE'; legs: 1 | 2 | 3; shuffle?: boolean; autoOdds?: boolean }
   | { type: 'AUTO_APPLY_TIME_ODDS' }
+  | { type: 'SET_ALL_MATCHES_TIME_CONTROL'; baseMs: number; incrementMs: number; includePlayoffs?: boolean }
   | { type: 'SEED_PLAYOFFS'; includeThirdPlace?: boolean; semiBestOf?: number; finalBestOf?: number; thirdBestOf?: number; autoOdds?: boolean }
   | { type: 'RESET_ALL_MATCHES' }
   | { type: 'START_TOURNAMENT' }
@@ -87,6 +89,7 @@ export type TournamentAction =
       whiteId?: string | null;
       blackId?: string | null;
       isArmageddon?: boolean;
+      scheduledLabel?: string;
     }
   | { type: 'SWAP_MATCH_COLORS'; matchId: string }
   | { type: 'OPEN_MATCH'; matchId: string }
@@ -126,6 +129,7 @@ export const HOST_ONLY_ACTIONS = new Set<TournamentAction['type']>([
   'CONVERT_ALL_TO_FREE',
   'BUILD_LEAGUE_SCHEDULE',
   'AUTO_APPLY_TIME_ODDS',
+  'SET_ALL_MATCHES_TIME_CONTROL',
   'SEED_PLAYOFFS',
   'RESET_ALL_MATCHES',
   'START_TOURNAMENT',
@@ -149,6 +153,41 @@ export const HOST_ONLY_ACTIONS = new Set<TournamentAction['type']>([
 
 function cloneTournament(t: Tournament): Tournament {
   return JSON.parse(JSON.stringify(t)) as Tournament;
+}
+
+function updateMatchPgnResult(
+  match: MatchGame,
+  tournamentName: string,
+  playersMap: Map<string, Player>
+) {
+  const pgnChess = new Chess();
+  for (const mv of match.moves) {
+    pgnChess.move({
+      from: mv.from,
+      to: mv.to,
+      promotion: mv.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
+    });
+  }
+  const wName = playersMap.get(match.whiteId || '')?.name || 'White';
+  const bName = playersMap.get(match.blackId || '')?.name || 'Black';
+  pgnChess.setHeader('Event', tournamentName);
+  pgnChess.setHeader('Round', match.roundName);
+  pgnChess.setHeader('White', wName);
+  pgnChess.setHeader('Black', bName);
+  pgnChess.setHeader('TimeControl', match.oddsLabel || match.timeControl.label);
+  pgnChess.setHeader(
+    'Result',
+    match.status === 'finished'
+      ? match.winnerColor === 'w'
+        ? '1-0'
+        : match.winnerColor === 'b'
+        ? '0-1'
+        : match.endReason === 'disqualification' || match.endReason === 'forfeit'
+        ? '*'
+        : '1/2-1/2'
+      : '*'
+  );
+  match.pgn = pgnChess.pgn();
 }
 
 function finalizeMatchFromChess(
@@ -634,6 +673,43 @@ export function applyTournamentAction(
       break;
     }
 
+    case 'SET_ALL_MATCHES_TIME_CONTROL': {
+      const baseMs = Number.isFinite(action.baseMs)
+        ? Math.max(30_000, Math.min(7_200_000, Math.round(action.baseMs)))
+        : DEFAULT_TOURNAMENT_TIME_CONTROL.baseMs;
+      const incrementMs = Number.isFinite(action.incrementMs)
+        ? Math.max(0, Math.min(120_000, Math.round(action.incrementMs)))
+        : DEFAULT_TOURNAMENT_TIME_CONTROL.incrementMs;
+      const includePlayoffs = action.includePlayoffs !== false;
+      const label = formatTimeOddsLabel(baseMs, incrementMs, baseMs, incrementMs);
+      const mins = Math.round(baseMs / 60_000);
+      const secs = Math.round(incrementMs / 1_000);
+      const category: TimeControl['category'] =
+        baseMs < 180_000 ? 'Bullet' : baseMs < 480_000 ? 'Blitz' : 'Rapid';
+      const tc: TimeControl = {
+        id: `${mins}+${secs}`,
+        label,
+        category,
+        baseMs,
+        incrementMs,
+      };
+      for (const m of Object.values(t.matches)) {
+        if (m.status === 'live' || m.status === 'finished') continue;
+        if (!includePlayoffs && m.stage !== 'league') continue;
+        m.isArmageddon = false;
+        m.whiteBaseMs = baseMs;
+        m.whiteIncrementMs = incrementMs;
+        m.blackBaseMs = baseMs;
+        m.blackIncrementMs = incrementMs;
+        m.whiteClockMs = baseMs;
+        m.blackClockMs = baseMs;
+        m.pausedRemainingMs = m.status === 'paused' ? { w: baseMs, b: baseMs } : null;
+        m.oddsLabel = label;
+        m.timeControl = { ...tc };
+      }
+      break;
+    }
+
     case 'SEED_PLAYOFFS': {
       const { top4PlayoffSeeds } = computeStandingsAndPrizePool(t);
       if (top4PlayoffSeeds.length < 2) {
@@ -733,7 +809,14 @@ export function applyTournamentAction(
           m.whiteClockMs = m.whiteBaseMs;
           m.blackClockMs = m.blackBaseMs;
         } else {
-          if (action.isArmageddon === false) m.isArmageddon = false;
+          const hasExplicitClock =
+            action.whiteBaseMs !== undefined ||
+            action.whiteIncrementMs !== undefined ||
+            action.blackBaseMs !== undefined ||
+            action.blackIncrementMs !== undefined;
+          if (action.isArmageddon === false || hasExplicitClock) {
+            m.isArmageddon = false;
+          }
           if (action.whiteBaseMs !== undefined && Number.isFinite(action.whiteBaseMs)) {
             m.whiteBaseMs = Math.max(30_000, Math.min(7_200_000, Math.round(action.whiteBaseMs)));
             m.whiteClockMs = m.whiteBaseMs;
@@ -764,6 +847,9 @@ export function applyTournamentAction(
         };
       }
       if (action.proctorPolicy) m.proctorPolicy = action.proctorPolicy;
+      if (action.scheduledLabel !== undefined) {
+        m.scheduledLabel = action.scheduledLabel.trim().slice(0, 80);
+      }
       break;
     }
 
@@ -773,24 +859,57 @@ export function applyTournamentAction(
       if ((m.status !== 'pending' && m.status !== 'waiting') || m.moves.length > 0) {
         return { tournament: current, error: 'Colors can only be swapped before a match starts.' };
       }
-      const tmp = m.whiteId;
-      m.whiteId = m.blackId;
-      m.blackId = tmp;
-      const tmpB = m.whiteBaseMs;
-      const tmpI = m.whiteIncrementMs;
-      m.whiteBaseMs = m.blackBaseMs;
-      m.whiteIncrementMs = m.blackIncrementMs;
-      m.blackBaseMs = tmpB;
-      m.blackIncrementMs = tmpI;
-      m.whiteClockMs = m.whiteBaseMs;
-      m.blackClockMs = m.blackBaseMs;
-      m.oddsLabel = formatTimeOddsLabel(m.whiteBaseMs, m.whiteIncrementMs, m.blackBaseMs, m.blackIncrementMs);
-      m.timeControl = {
-        ...m.timeControl,
-        label: m.oddsLabel,
-        baseMs: m.whiteBaseMs,
-        incrementMs: m.whiteIncrementMs,
+      const swapSingleMatch = (target: MatchGame, swapClocks: boolean) => {
+        const tmp = target.whiteId;
+        target.whiteId = target.blackId;
+        target.blackId = tmp;
+        if (swapClocks) {
+          const tmpB = target.whiteBaseMs;
+          const tmpI = target.whiteIncrementMs;
+          target.whiteBaseMs = target.blackBaseMs;
+          target.whiteIncrementMs = target.blackIncrementMs;
+          target.blackBaseMs = tmpB;
+          target.blackIncrementMs = tmpI;
+          target.whiteClockMs = target.whiteBaseMs;
+          target.blackClockMs = target.blackBaseMs;
+          target.oddsLabel = formatTimeOddsLabel(
+            target.whiteBaseMs,
+            target.whiteIncrementMs,
+            target.blackBaseMs,
+            target.blackIncrementMs
+          );
+          target.timeControl = {
+            ...target.timeControl,
+            label: target.oddsLabel,
+            baseMs: target.whiteBaseMs,
+            incrementMs: target.whiteIncrementMs,
+          };
+        }
       };
+
+      if (m.isArmageddon) {
+        swapSingleMatch(m, false);
+      } else if (m.stage === 'playoffs' && m.seriesId && (m.seriesBestOf || 1) > 1 && m.seriesGame === 1) {
+        const seriesGames = Object.values(t.matches).filter((gm) => gm.seriesId === m.seriesId);
+        const anyStarted = seriesGames.some(
+          (gm) =>
+            gm.moves.length > 0 ||
+            gm.status === 'live' ||
+            gm.status === 'paused' ||
+            gm.status === 'finished'
+        );
+        if (anyStarted) {
+          return {
+            tournament: current,
+            error: 'Cannot swap series colors after another game in this series has started or finished.',
+          };
+        }
+        for (const gm of seriesGames) {
+          swapSingleMatch(gm, !gm.isArmageddon);
+        }
+      } else {
+        swapSingleMatch(m, true);
+      }
       break;
     }
 
@@ -916,11 +1035,13 @@ export function applyTournamentAction(
       if (m.turn === 'w' && m.whiteClockMs - elapsed <= 0) {
         m.whiteClockMs = 0;
         advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'timeout', '0-1', playersMap);
+        if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
         break;
       }
       if (m.turn === 'b' && m.blackClockMs - elapsed <= 0) {
         m.blackClockMs = 0;
         advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'timeout', '1-0', playersMap);
+        if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
         break;
       }
 
@@ -1086,8 +1207,10 @@ export function applyTournamentAction(
       if (!m || (m.status !== 'live' && m.status !== 'paused')) break;
       if (m.whiteId === action.playerId) {
         advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'resignation', '0-1', playersMap);
+        if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
       } else if (m.blackId === action.playerId) {
         advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'resignation', '1-0', playersMap);
+        if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
       }
       break;
     }
@@ -1099,9 +1222,11 @@ export function applyTournamentAction(
       if (m.turn === 'w' && m.whiteClockMs - elapsed <= 0) {
         m.whiteClockMs = 0;
         advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'timeout', '0-1', playersMap);
+        if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
       } else if (m.turn === 'b' && m.blackClockMs - elapsed <= 0) {
         m.blackClockMs = 0;
         advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'timeout', '1-0', playersMap);
+        if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
       }
       break;
     }
@@ -1134,6 +1259,7 @@ export function applyTournamentAction(
           playersMap
         );
       }
+      if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
       break;
     }
 
@@ -1163,8 +1289,8 @@ export function applyTournamentAction(
         });
       }
       m.gameNumber += 1;
-      const isSeriesGame1 = Boolean(m.seriesBestOf && m.seriesBestOf > 1 && m.seriesGame === 1);
-      resetGameBoard(m, !isSeriesGame1, action.armageddon);
+      const isMultiGameSeries = Boolean(m.seriesBestOf && m.seriesBestOf > 1);
+      resetGameBoard(m, !isMultiGameSeries, action.armageddon);
       break;
     }
 
@@ -1183,26 +1309,40 @@ export function applyTournamentAction(
       }
       if (!first.whiteId || !first.blackId) return { tournament: current, error: 'Both players must be assigned first.' };
       const nextGameNum = Math.max(...seriesGames.map((g) => g.seriesGame ?? 1)) + 1;
-      const newBestOf = Math.max(first.seriesBestOf || seriesGames.length, nextGameNum);
+      const regulationBestOf =
+        first.seriesBestOf || seriesGames.filter((g) => !g.isTiebreak).length || 1;
       const id = `${action.seriesId}_g${nextGameNum}`;
       const isArmageddon = action.armageddon !== false;
       const swap = nextGameNum % 2 === 0;
       const baseName = first.roundName.split(' • ')[0] || 'Playoff Series';
-      const wBase = isArmageddon ? 300_000 : swap ? first.blackBaseMs : first.whiteBaseMs;
-      const wInc = isArmageddon ? 0 : swap ? first.blackIncrementMs : first.whiteIncrementMs;
-      const bBase = isArmageddon ? 240_000 : swap ? first.whiteBaseMs : first.blackBaseMs;
-      const bInc = isArmageddon ? 0 : swap ? first.whiteIncrementMs : first.blackIncrementMs;
+      const regWhiteBase = first.isArmageddon
+        ? DEFAULT_TOURNAMENT_TIME_CONTROL.baseMs
+        : first.whiteBaseMs;
+      const regWhiteInc = first.isArmageddon
+        ? DEFAULT_TOURNAMENT_TIME_CONTROL.incrementMs
+        : first.whiteIncrementMs;
+      const regBlackBase = first.isArmageddon
+        ? DEFAULT_TOURNAMENT_TIME_CONTROL.baseMs
+        : first.blackBaseMs;
+      const regBlackInc = first.isArmageddon
+        ? DEFAULT_TOURNAMENT_TIME_CONTROL.incrementMs
+        : first.blackIncrementMs;
+      const wBase = isArmageddon ? 300_000 : swap ? regBlackBase : regWhiteBase;
+      const wInc = isArmageddon ? 0 : swap ? regBlackInc : regWhiteInc;
+      const bBase = isArmageddon ? 240_000 : swap ? regWhiteBase : regBlackBase;
+      const bInc = isArmageddon ? 0 : swap ? regWhiteInc : regBlackInc;
       const label = isArmageddon ? 'Armageddon 5+0 vs 4+0' : formatTimeOddsLabel(wBase, wInc, bBase, bInc);
       for (const gm of seriesGames) {
         gm.seriesId = action.seriesId;
-        gm.seriesBestOf = newBestOf;
+        if (!gm.seriesBestOf) gm.seriesBestOf = regulationBestOf;
       }
       t.matches[id] = {
         ...first,
         id,
         seriesId: action.seriesId,
         seriesGame: nextGameNum,
-        seriesBestOf: newBestOf,
+        seriesBestOf: regulationBestOf,
+        isTiebreak: true,
         roundName: `${baseName} • Tiebreak G${nextGameNum}${isArmageddon ? ' (Armageddon)' : ''}`,
         position: Math.max(...seriesGames.map((g) => g.position)) + 1,
         whiteId: swap ? first.blackId : first.whiteId,
@@ -1217,9 +1357,17 @@ export function applyTournamentAction(
         blackClockMs: bBase,
         oddsLabel: label,
         timeControl: {
-          id: isArmageddon ? 'armageddon' : 'custom_tb',
+          id: isArmageddon
+            ? 'armageddon'
+            : wBase === bBase && wInc === bInc && wBase === DEFAULT_TOURNAMENT_TIME_CONTROL.baseMs && wInc === DEFAULT_TOURNAMENT_TIME_CONTROL.incrementMs
+            ? DEFAULT_TOURNAMENT_TIME_CONTROL.id
+            : 'custom_tb',
           label,
-          category: 'Custom',
+          category: isArmageddon
+            ? 'Custom'
+            : wBase === bBase && wInc === bInc && wBase === DEFAULT_TOURNAMENT_TIME_CONTROL.baseMs && wInc === DEFAULT_TOURNAMENT_TIME_CONTROL.incrementMs
+            ? DEFAULT_TOURNAMENT_TIME_CONTROL.category
+            : 'Custom',
           baseMs: wBase,
           incrementMs: wInc,
         },
@@ -1467,6 +1615,7 @@ export function applyTournamentAction(
             oppColor === 'w' ? '1-0 (DQ)' : '0-1 (DQ)',
             playersMap
           );
+          if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
         }
       }
 

@@ -548,7 +548,7 @@ export async function makeFriendlyMove(
       pgnChess.setHeader('White', next.whiteName || 'White');
       pgnChess.setHeader('Black', next.blackName || 'Black');
       pgnChess.setHeader('TimeControl', next.timeControlLabel);
-      finalizeFriendlyFromChess(next, chess, nowMs);
+      finalizeFriendlyFromChess(next, pgnChess, nowMs);
       pgnChess.setHeader(
         'Result',
         next.status === 'finished'
@@ -1239,7 +1239,7 @@ export async function makeRoomMove(
       pgnChess.setHeader('White', next.whiteName || 'White');
       pgnChess.setHeader('Black', next.blackName || 'Black');
       pgnChess.setHeader('TimeControl', next.timeControlLabel);
-      finalizeRoomFromChess(next, chess, nowMs);
+      finalizeRoomFromChess(next, pgnChess, nowMs);
       pgnChess.setHeader(
         'Result',
         next.status === 'finished'
