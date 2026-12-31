@@ -129,11 +129,14 @@ export function App() {
   const sheetFetchInFlightRef = useRef(false);
   const autoSyncAttemptKeyRef = useRef('');
   const rosterPruneAttemptKeyRef = useRef('');
+  const tournamentCodeRef = useRef('');
+  const effectiveConfigRef = useRef<TournamentRuntimeConfig | null>(null);
 
   const effectiveConfig = useMemo(
     () => getEffectiveTournamentConfig(remoteConfig),
     [remoteConfig]
   );
+  effectiveConfigRef.current = effectiveConfig;
 
   // Resolve the active Apps Script URL across Firestore config, local overrides, RTDB tournament, and defaults
   const activeAppsScriptUrl = useMemo(
@@ -141,7 +144,7 @@ export function App() {
     [effectiveConfig.appsScriptUrl, tournament?.appsScriptUrl]
   );
 
-  // Boot transport, Auth listener, and Firestore listeners
+  // Boot transport, Auth listener, and Firestore config/roster listeners
   useEffect(() => {
     let active = true;
     initializeTransport().then((tr) => {
@@ -153,9 +156,6 @@ export function App() {
     const unsubCfg = subscribeFirestoreConfig((cfg) => {
       if (active) setRemoteConfig(cfg);
     });
-    const unsubBans = subscribeFirestoreBans((bans) => {
-      if (active) setFirestoreBans(bans);
-    });
     const unsubRoster = subscribeFirestoreRoster((players) => {
       if (active) setFirestoreRoster(players);
     });
@@ -163,10 +163,22 @@ export function App() {
       active = false;
       unsubAuth();
       unsubCfg();
-      unsubBans();
       unsubRoster();
     };
   }, []);
+
+  // Role-aware Firestore bans listener: Hosts read collection; non-hosts read only their own doc + UID doc
+  const authIsHostForRules = Boolean(authUser && isHostEmail(authUser.email, effectiveConfig));
+  useEffect(() => {
+    if (!authUser) {
+      setFirestoreBans({});
+      return;
+    }
+    return subscribeFirestoreBans(
+      (bans) => setFirestoreBans(bans),
+      { email: authUser.email, uid: authUser.uid, isHost: authIsHostForRules }
+    );
+  }, [authUser, authIsHostForRules]);
 
   // Automatically fetch live Google Sheet registrations for ALL visitors (on load, focus, & every 30s)
   const refreshLiveSheet = useCallback(
@@ -238,6 +250,7 @@ export function App() {
   useEffect(() => {
     if (!transport) return;
     const code = effectiveConfig.code;
+    initAttemptedRef.current = false;
     setTournamentLoaded(false);
     setDbError(null);
     const unsub = transport.subscribeTournament(code, {
@@ -246,7 +259,7 @@ export function App() {
         setDbError(null);
         if (!t && !initAttemptedRef.current && transport.mode === 'local') {
           initAttemptedRef.current = true;
-          const fresh = createEmptyTournament(effectiveConfig);
+          const fresh = createEmptyTournament(effectiveConfigRef.current || effectiveConfig);
           transport.ensureTournamentExists(fresh).catch(() => {});
           setTournament(fresh);
           return;
@@ -501,10 +514,13 @@ export function App() {
     [transport, tournament, effectiveConfig.code, identity]
   );
 
-  // When Host is signed in, automatically persist newly registered Google Sheet players into RTDB + Firestore
+  tournamentCodeRef.current = tournament?.code || effectiveConfig.code;
+
+  // When Host is signed in, automatically persist newly registered Google Sheet players ONLY while registration is open (or roster is completely empty)
   useEffect(() => {
     if (!transport || !tournamentLoaded || !tournament || identity.role !== 'host') return;
     if (liveSheetRows.length === 0) return;
+    if (!effectiveConfig.registrationOpen && tournament.players.length > 0) return;
 
     const existingEmails = new Set(tournament.players.map((p) => normalizeEmail(p.email)));
     const removed = tournament.removedEmails || {};
@@ -529,9 +545,10 @@ export function App() {
       overwriteExistingTier: false,
       onlyAddNew: true,
     }).catch(() => {});
-  }, [transport, tournamentLoaded, tournament, identity.role, liveSheetRows, dispatch]);
+  }, [transport, tournamentLoaded, tournament, identity.role, liveSheetRows, effectiveConfig.registrationOpen, dispatch]);
 
   // When Host is signed in, automatically prune orphaned Firestore `roster` docs removed from RTDB & Sheets
+  // SAFETY: Only run full orphan prune when Sheet fetch succeeded (prevents wiping players during Sheet outage!)
   useEffect(() => {
     if (!transport || !tournamentLoaded || !tournament || identity.role !== 'host') return;
     if (firestoreRoster.length === 0) return;
@@ -547,9 +564,10 @@ export function App() {
       if (k && !removed[k]) keepKeys.add(k);
     }
 
+    const sheetHealthy = sheetLastSyncedAt !== null && !sheetSyncError;
     const orphanKeys = firestoreRoster
       .map((fp) => emailToDocKey(fp.email))
-      .filter((k) => !k || Boolean(removed[k]) || (tournament.players.length > 0 && !keepKeys.has(k)));
+      .filter((k) => !k || Boolean(removed[k]) || (sheetHealthy && tournament.players.length > 0 && !keepKeys.has(k)));
     if (orphanKeys.length === 0) {
       rosterPruneAttemptKeyRef.current = '';
       return;
@@ -559,7 +577,7 @@ export function App() {
     if (rosterPruneAttemptKeyRef.current === attemptKey) return;
     rosterPruneAttemptKeyRef.current = attemptKey;
 
-    if (tournament.players.length > 0) {
+    if (sheetHealthy && tournament.players.length > 0) {
       pruneOrphanedFirestoreRoster(keepKeys).then((res) => {
         if (res.error) console.warn('Firestore roster prune failed:', res.error);
       });
@@ -573,21 +591,36 @@ export function App() {
         }
       }
     }
-  }, [transport, tournamentLoaded, tournament, identity.role, firestoreRoster, liveSheetRows]);
+  }, [transport, tournamentLoaded, tournament, identity.role, firestoreRoster, liveSheetRows, sheetLastSyncedAt, sheetSyncError]);
 
   const handleSaveGlobalConfig = async (patch: Partial<TournamentRuntimeConfig>) => {
-    saveRuntimeConfigOverrides(patch);
-    setRemoteConfig((prev) => ({ ...(prev || {}), ...patch }));
-    await saveFirestoreConfig(patch).catch(() => {});
+    const cleanPatch: Partial<TournamentRuntimeConfig> = {
+      ...patch,
+      ...(Array.isArray(patch.hostEmails)
+        ? { hostEmails: Array.from(new Set(patch.hostEmails.map(normalizeEmail).filter(Boolean))) }
+        : {}),
+    };
+    saveRuntimeConfigOverrides(cleanPatch);
+    setRemoteConfig((prev) => ({ ...(prev || {}), ...cleanPatch }));
+    const res = await saveFirestoreConfig(cleanPatch);
+    if (!res.ok) {
+      console.warn('Firestore config save failed:', res.error);
+    }
   };
 
   const handleSendChat = (matchId: string, text: string) => {
     if (!transport || !tournament) return;
+    const m = tournament.matches[matchId];
+    const isMatchParticipant = Boolean(
+      m && identity.player && (m.whiteId === identity.player.id || m.blackId === identity.player.id)
+    );
+    const effectiveChatRole: 'host' | 'player' | 'spectator' =
+      identity.role === 'host' ? 'host' : isMatchParticipant ? 'player' : 'spectator';
     transport.sendChat(tournament.code, {
       matchId,
       senderName: identity.player?.name || identity.user?.displayName || 'Guest',
-      senderEmail: identity.user?.email,
-      senderRole: identity.role,
+      senderEmail: identity.user?.email || '',
+      senderRole: effectiveChatRole,
       text,
     });
   };
@@ -601,21 +634,34 @@ export function App() {
     });
   };
 
+  // Stable callbacks so WebRTC connections & 100ms clock timers NEVER tear down on every move/status update!
   const handleSendSignal = useCallback(
     (sig: Omit<WebRTCSignal, 'id' | 'timestamp'>) => {
-      if (!transport || !tournament) return;
-      transport.sendSignal(tournament.code, sig);
+      if (!transport || !tournamentCodeRef.current) return;
+      transport.sendSignal(tournamentCodeRef.current, sig);
     },
-    [transport, tournament]
+    [transport]
   );
 
   const handlePublishSnapshot = useCallback(
     (frame: Omit<ProctorSnapshotFrame, 'updatedAt'>) => {
-      if (!transport || !tournament) return;
-      transport.publishProctorSnapshot(tournament.code, frame);
+      if (!transport || !tournamentCodeRef.current) return;
+      transport.publishProctorSnapshot(tournamentCodeRef.current, frame);
     },
-    [transport, tournament]
+    [transport]
   );
+
+  const getServerNow = useCallback(
+    () => (transport ? transport.getServerNow() : Date.now()),
+    [transport]
+  );
+
+  // CRITICAL: Keep ALL hooks ABOVE any early return (fixes React Error #310 blank screen!).
+  const incomingFriendlyCount = useMemo(() => {
+    if (!authUser || engineLocked) return 0;
+    const myEmail = normalizeEmail(authUser.email);
+    return friendlyGames.filter((g) => g.status === 'pending' && g.opponentEmail === myEmail).length;
+  }, [authUser, engineLocked, friendlyGames]);
 
   const openMatch = (matchId: string) => {
     setActiveMatchId(matchId);
@@ -672,12 +718,6 @@ export function App() {
       />
     );
   }
-
-  const incomingFriendlyCount = useMemo(() => {
-    if (!authUser || engineLocked) return 0;
-    const myEmail = normalizeEmail(authUser.email);
-    return friendlyGames.filter((g) => g.status === 'pending' && g.opponentEmail === myEmail).length;
-  }, [authUser, engineLocked, friendlyGames]);
 
   // Build role-gated nav items (Host Panel COMPLETELY hidden from players & spectators!)
   const navItems: Array<{
@@ -785,7 +825,7 @@ export function App() {
               className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl bg-[#181d27] p-2.5 text-left transition hover:bg-[#202634]"
             >
               <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/20 text-xs font-extrabold text-emerald-300">
-                {(identity.player?.initials || identity.user.displayName.slice(0, 2)).toUpperCase()}
+                {(identity.player?.initials || (identity.user.displayName || identity.user.email || 'U').slice(0, 2)).toUpperCase()}
               </div>
               <div className="min-w-0">
                 <div className="truncate text-xs font-bold text-white">
@@ -959,6 +999,7 @@ export function App() {
           {tab === 'match' && (
             tournament && resolvedMatch ? (
               <MatchArena
+                key={resolvedMatch.id}
                 tournament={tournament}
                 match={resolvedMatch}
                 role={identity.role}
@@ -967,7 +1008,7 @@ export function App() {
                 hostId={hostClientIdRef.current}
                 themeId={themeId}
                 onThemeChange={handleThemeChange}
-                getServerNow={() => transport.getServerNow()}
+                getServerNow={getServerNow}
                 dispatch={dispatch}
                 chatMessages={chatMessages}
                 reactions={reactions}
@@ -1007,7 +1048,7 @@ export function App() {
                 games={friendlyGames}
                 initialRoomCode={initialRoomCode}
                 themeId={themeId}
-                getServerNow={() => transport.getServerNow()}
+                getServerNow={getServerNow}
                 onOpenAuth={() => setShowAuthModal(true)}
                 onReviewPgn={openBotReview}
               />

@@ -9,10 +9,12 @@ function parseEntryTier(raw: unknown): EntryTier {
     s === 'yes' ||
     s === 'true' ||
     s === '1' ||
+    s.startsWith('yes,') ||
     s.includes('paid') ||
-    s.includes('50') ||
     s.includes('₹50') ||
     s.includes('rs 50') ||
+    s.includes('rs. 50') ||
+    s.includes('50 inr') ||
     s.includes('verified')
   ) {
     return 'PAID';
@@ -21,7 +23,8 @@ function parseEntryTier(raw: unknown): EntryTier {
 }
 
 function parseElo(raw: unknown): number {
-  const num = parseInt(String(raw || '').replace(/[^\d]/g, ''), 10);
+  const cleaned = String(raw || '').replace(/[^\d.]/g, '');
+  const num = Math.round(parseFloat(cleaned));
   if (!Number.isFinite(num) || num < 100) return 1000;
   return Math.min(3500, num);
 }
@@ -169,7 +172,12 @@ export function parsePlayersCsv(csvText: string): SheetPlayerRow[] {
     for (let i = 0; i < line.length; i++) {
       const ch = line[i];
       if (ch === '"') {
-        inQuotes = !inQuotes;
+        if (inQuotes && line[i + 1] === '"') {
+          cur += '"';
+          i += 1;
+        } else {
+          inQuotes = !inQuotes;
+        }
       } else if (ch === ',' && !inQuotes) {
         out.push(cur.trim());
         cur = '';
@@ -243,29 +251,32 @@ export function mergeTournamentWithExternalPlayers(opts: {
   const isFree = Boolean(config.isFreeTournament);
   const registrationOpen = Boolean(config.registrationOpen);
 
-  for (const row of sheetRows) {
-    const email = normalizeEmail(row.email);
-    if (!email || !row.name?.trim() || seenEmails.has(email)) continue;
-    const key = emailToDocKey(email);
-    if (removed[key]) continue;
-    seenEmails.add(email);
-    maxSeed += 1;
-    const created = createPlayer({
-      name: row.name.trim(),
-      email,
-      className: row.className,
-      elo: row.elo,
-      entryTier: isFree ? 'FREE' : row.entryTier,
-      paymentRef: isFree ? '' : row.paymentRef,
-      seed: maxSeed,
-      syncedFromSheet: true,
-    });
-    if (bans[key]) {
-      created.disciplineStatus = bans[key].status;
-      created.disciplineReason = bans[key].reason;
-      created.disciplineAt = bans[key].issuedAt;
+  // Only auto-append brand-new Google Sheet rows while registration is open (or on initial empty view before DB/roster hydrates)
+  if (registrationOpen || !tournament || basePlayers.length === 0) {
+    for (const row of sheetRows) {
+      const email = normalizeEmail(row.email);
+      if (!email || !row.name?.trim() || seenEmails.has(email)) continue;
+      const key = emailToDocKey(email);
+      if (removed[key]) continue;
+      seenEmails.add(email);
+      maxSeed += 1;
+      const created = createPlayer({
+        name: row.name.trim(),
+        email,
+        className: row.className,
+        elo: row.elo,
+        entryTier: isFree ? 'FREE' : row.entryTier,
+        paymentRef: isFree ? '' : row.paymentRef,
+        seed: maxSeed,
+        syncedFromSheet: true,
+      });
+      if (bans[key]) {
+        created.disciplineStatus = bans[key].status;
+        created.disciplineReason = bans[key].reason;
+        created.disciplineAt = bans[key].issuedAt;
+      }
+      extraPlayers.push(created);
     }
-    extraPlayers.push(created);
   }
 
   if (extraPlayers.length === 0 && !tournament) {

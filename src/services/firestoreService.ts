@@ -40,60 +40,127 @@ export function subscribeFirestoreConfig(
   );
 }
 
-export async function saveFirestoreConfig(cfg: Partial<TournamentRuntimeConfig>): Promise<void> {
+export function stripUndefined<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+export async function saveFirestoreConfig(cfg: Partial<TournamentRuntimeConfig>): Promise<{ ok: boolean; error?: string }> {
   const bundle = getFirebaseBundle();
-  if (!bundle?.firestore) return;
-  await setDoc(
-    doc(bundle.firestore, 'config', 'tournament'),
-    { ...cfg, updatedAt: Date.now() },
-    { merge: true }
-  );
+  if (!bundle?.firestore) return { ok: true };
+  try {
+    const clean = stripUndefined({
+      ...cfg,
+      ...(Array.isArray(cfg.hostEmails)
+        ? { hostEmails: Array.from(new Set(cfg.hostEmails.map(normalizeEmail).filter(Boolean))) }
+        : {}),
+      updatedAt: Date.now(),
+    });
+    await setDoc(doc(bundle.firestore, 'config', 'tournament'), clean, { merge: true });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Failed to save Firestore config.' };
+  }
 }
 
 /**
- * Subscribe to Firestore `bans` collection (tied to both email key and UID).
+ * Subscribe to Firestore `bans`:
+ * - Hosts subscribe to the full `bans` collection.
+ * - Non-hosts subscribe ONLY to their own `bans/{emailKey}` and `bannedUids/{uid}` docs
+ *   so Firestore security rules never reject the listener with permission-denied!
  */
 export function subscribeFirestoreBans(
-  cb: (bans: Record<string, BanRecord>) => void
+  cb: (bans: Record<string, BanRecord>) => void,
+  viewer?: { email?: string | null; uid?: string | null; isHost?: boolean }
 ): () => void {
   const bundle = getFirebaseBundle();
   if (!bundle?.firestore) return () => {};
-  return onSnapshot(
-    collection(bundle.firestore, 'bans'),
-    (snap) => {
-      const out: Record<string, BanRecord> = {};
-      snap.forEach((d) => {
-        out[d.id] = d.data() as BanRecord;
-      });
-      cb(out);
-    },
-    () => {}
-  );
+
+  if (viewer?.isHost) {
+    return onSnapshot(
+      collection(bundle.firestore, 'bans'),
+      (snap) => {
+        const out: Record<string, BanRecord> = {};
+        snap.forEach((d) => {
+          out[d.id] = d.data() as BanRecord;
+        });
+        cb(out);
+      },
+      () => {}
+    );
+  }
+
+  const emailKey = viewer?.email ? emailToDocKey(viewer.email) : '';
+  const uid = viewer?.uid || '';
+  if (!emailKey && !uid) {
+    cb({});
+    return () => {};
+  }
+
+  const merged: Record<string, BanRecord> = {};
+  const emit = () => cb({ ...merged });
+  const unsubs: Array<() => void> = [];
+
+  if (emailKey) {
+    unsubs.push(
+      onSnapshot(
+        doc(bundle.firestore, 'bans', emailKey),
+        (snap) => {
+          if (snap.exists()) merged[snap.id] = snap.data() as BanRecord;
+          else delete merged[emailKey];
+          emit();
+        },
+        () => {}
+      )
+    );
+  }
+
+  if (uid) {
+    unsubs.push(
+      onSnapshot(
+        doc(bundle.firestore, 'bannedUids', uid),
+        (snap) => {
+          if (snap.exists()) merged[`uid_${uid}`] = snap.data() as BanRecord;
+          else delete merged[`uid_${uid}`];
+          emit();
+        },
+        () => {}
+      )
+    );
+  }
+
+  return () => {
+    for (const u of unsubs) u();
+  };
 }
 
 export async function persistBanToFirestore(ban: BanRecord): Promise<void> {
   const bundle = getFirebaseBundle();
   if (!bundle?.firestore) return;
   const emailKey = emailToDocKey(ban.email || ban.id);
-  const payload: BanRecord = {
+  const payload = stripUndefined<BanRecord>({
     ...ban,
     id: emailKey,
     email: normalizeEmail(ban.email),
     updatedAt: Date.now(),
-  };
+  });
   await setDoc(doc(bundle.firestore, 'bans', emailKey), payload, { merge: true });
   if (ban.uid) {
     await setDoc(doc(bundle.firestore, 'bannedUids', ban.uid), payload, { merge: true });
   }
 }
 
-export async function removeBanFromFirestore(email: string, uid?: string | null): Promise<void> {
+export async function removeBanFromFirestore(email: string, uid?: string | null): Promise<{ ok: boolean; error?: string }> {
   const bundle = getFirebaseBundle();
-  if (!bundle?.firestore) return;
+  if (!bundle?.firestore) return { ok: true };
   const emailKey = emailToDocKey(email);
-  await deleteDoc(doc(bundle.firestore, 'bans', emailKey)).catch(() => {});
-  if (uid) {
-    await deleteDoc(doc(bundle.firestore, 'bannedUids', uid)).catch(() => {});
+  try {
+    await deleteDoc(doc(bundle.firestore, 'bans', emailKey));
+    if (uid) {
+      await deleteDoc(doc(bundle.firestore, 'bannedUids', uid));
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Failed to remove Firestore ban record.' };
   }
 }
 
@@ -150,36 +217,38 @@ export function subscribeFirestoreRoster(
 export async function syncRosterToFirestore(players: Player[]): Promise<{ ok: boolean; error?: string }> {
   const bundle = getFirebaseBundle();
   if (!bundle?.firestore || players.length === 0) return { ok: true };
-  const batch = writeBatch(bundle.firestore);
-  for (const p of players) {
-    const key = emailToDocKey(p.email || p.id);
-    batch.set(
-      doc(bundle.firestore, 'roster', key),
-      {
-        id: p.id,
-        name: p.name,
-        email: normalizeEmail(p.email),
-        uid: p.uid || null,
-        className: p.className,
-        elo: p.elo,
-        entryTier: p.entryTier,
-        paymentRef: p.paymentRef || '',
-        seed: p.seed,
-        avatarColor: p.avatarColor || '#2563eb',
-        initials: p.initials || p.name.slice(0, 2).toUpperCase(),
-        disciplineStatus: p.disciplineStatus || 'active',
-        disciplineReason: p.disciplineReason || '',
-        warningsCount: p.warningsCount || 0,
-        suspicionScore: p.suspicionScore || 0,
-        eliminated: Boolean(p.eliminated),
-        syncedFromSheet: Boolean(p.syncedFromSheet),
-        updatedAt: Date.now(),
-      },
-      { merge: true }
-    );
-  }
   try {
-    await batch.commit();
+    for (let i = 0; i < players.length; i += 400) {
+      const batch = writeBatch(bundle.firestore);
+      for (const p of players.slice(i, i + 400)) {
+        const key = emailToDocKey(p.email || p.id);
+        batch.set(
+          doc(bundle.firestore, 'roster', key),
+          stripUndefined({
+            id: p.id,
+            name: p.name,
+            email: normalizeEmail(p.email),
+            uid: p.uid || null,
+            className: p.className,
+            elo: p.elo,
+            entryTier: p.entryTier,
+            paymentRef: p.paymentRef || '',
+            seed: p.seed,
+            avatarColor: p.avatarColor || '#2563eb',
+            initials: p.initials || p.name.slice(0, 2).toUpperCase(),
+            disciplineStatus: p.disciplineStatus || 'active',
+            disciplineReason: p.disciplineReason || '',
+            warningsCount: p.warningsCount || 0,
+            suspicionScore: p.suspicionScore || 0,
+            eliminated: Boolean(p.eliminated),
+            syncedFromSheet: Boolean(p.syncedFromSheet),
+            updatedAt: Date.now(),
+          }),
+          { merge: true }
+        );
+      }
+      await batch.commit();
+    }
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Failed to sync Firestore roster.' };
@@ -237,7 +306,7 @@ export async function pruneOrphanedFirestoreRoster(
 export async function persistBrilliancyToFirestore(award: BrilliantMoveAward): Promise<void> {
   const bundle = getFirebaseBundle();
   if (!bundle?.firestore) return;
-  await setDoc(doc(bundle.firestore, 'brilliancies', award.id), award, { merge: true }).catch(() => {});
+  await setDoc(doc(bundle.firestore, 'brilliancies', award.id), stripUndefined(award), { merge: true }).catch(() => {});
 }
 
 export async function deleteBrilliancyFromFirestore(awardId: string): Promise<void> {

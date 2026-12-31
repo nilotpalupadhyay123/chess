@@ -1,9 +1,10 @@
 import { Chess } from 'chess.js';
-import { onValue, ref, runTransaction, set } from 'firebase/database';
+import { get, onValue, ref, runTransaction, set } from 'firebase/database';
 import { START_FEN, uid } from '../chess/bracket';
 import { isPlayerBannedOrDQ } from '../chess/scoring';
-import { normalizeEmail } from '../config/tournamentConfig';
+import { getModePreference, normalizeEmail } from '../config/tournamentConfig';
 import { getFirebaseBundle } from './firebaseApp';
+import { stripUndefined } from './firestoreService';
 import {
   Color,
   FriendlyGame,
@@ -126,8 +127,14 @@ function emitLocal(code: string) {
   window.dispatchEvent(new CustomEvent('nyca-local-friendly', { detail: { code } }));
 }
 
+function getFriendlyRtdb() {
+  const pref = getModePreference();
+  if (pref === 'local' || pref === 'ws') return null;
+  return getFirebaseBundle()?.rtdb || null;
+}
+
 function isUsingFirebase(): boolean {
-  return Boolean(getFirebaseBundle()?.rtdb);
+  return Boolean(getFriendlyRtdb());
 }
 
 export function subscribeFriendlyGames(
@@ -135,10 +142,10 @@ export function subscribeFriendlyGames(
   cb: (games: FriendlyGame[]) => void
 ): () => void {
   const code = rawCode.toUpperCase();
-  const bundle = getFirebaseBundle();
-  if (bundle?.rtdb) {
+  const rtdb = getFriendlyRtdb();
+  if (rtdb) {
     return onValue(
-      ref(bundle.rtdb, `friendly/${code}`),
+      ref(rtdb, `friendly/${code}`),
       (snap) => {
         const val = snap.val() as Record<string, FriendlyGame> | null;
         const list = val
@@ -150,8 +157,7 @@ export function subscribeFriendlyGames(
         cb(list);
       },
       () => {
-        // Silent fallback if rules haven't been updated yet
-        cb([]);
+        // Keep existing games on transient permission/offline errors instead of wiping UI.
       }
     );
   }
@@ -199,15 +205,20 @@ async function mutateFriendlyGame(
   getServerNow: () => number
 ): Promise<{ ok: boolean; error?: string; game?: FriendlyGame }> {
   const code = rawCode.toUpperCase();
-  const bundle = getFirebaseBundle();
+  const rtdb = getFriendlyRtdb();
   const nowMs = getServerNow();
 
-  if (bundle?.rtdb) {
+  if (rtdb) {
     let errorMsg: string | undefined;
     let committed = false;
     try {
+      const nodeRef = ref(rtdb, `friendly/${code}/${gameId}`);
+      const pre = await get(nodeRef);
+      if (!pre.exists()) {
+        return { ok: false, error: 'Friendly game not found.' };
+      }
       const tx = await runTransaction(
-        ref(bundle.rtdb, `friendly/${code}/${gameId}`),
+        nodeRef,
         (raw: FriendlyGame | null) => {
           if (!raw) {
             errorMsg = 'Friendly game not found.';
@@ -221,7 +232,7 @@ async function mutateFriendlyGame(
             return undefined;
           }
           committed = true;
-          return { ...res.game, updatedAt: nowMs };
+          return stripUndefined({ ...res.game, updatedAt: nowMs });
         }
       );
       if (!committed || !tx.committed) {
@@ -342,10 +353,10 @@ export async function createFriendlyChallenge(opts: {
     updatedAt: nowMs,
   };
 
-  const bundle = getFirebaseBundle();
-  if (bundle?.rtdb) {
+  const rtdb = getFriendlyRtdb();
+  if (rtdb) {
     try {
-      await set(ref(bundle.rtdb, `friendly/${code}/${id}`), game);
+      await set(ref(rtdb, `friendly/${code}/${id}`), stripUndefined(game));
       return { ok: true, game };
     } catch (err) {
       return {
@@ -498,7 +509,7 @@ export async function makeFriendlyMove(
         uci: `${moved.from}${moved.to}${moved.promotion || ''}`,
         from: moved.from,
         to: moved.to,
-        promotion: moved.promotion,
+        ...(moved.promotion ? { promotion: moved.promotion } : {}),
         color: moved.color,
         fen: next.fen,
         timestamp: nowMs,
@@ -604,10 +615,10 @@ export async function respondFriendlyDraw(
     code,
     gameId,
     (g, nowMs) => {
-      if (g.status !== 'active' || !g.drawOfferFrom) return { game: g };
+      if (g.status !== 'active' || !g.drawOfferFrom) return { game: g, error: 'No draw offer to respond to.' };
       const myColor: Color | null =
         email === g.whiteEmail ? 'w' : email === g.blackEmail ? 'b' : null;
-      if (!myColor || myColor === g.drawOfferFrom) return { game: g };
+      if (!myColor || myColor === g.drawOfferFrom) return { game: g, error: 'Invalid draw response.' };
       if (!accept) return { game: { ...g, drawOfferFrom: null } };
       return {
         game: {
@@ -636,7 +647,9 @@ export async function claimFriendlyTimeout(
     code,
     gameId,
     (g, nowMs) => {
-      if (g.status !== 'active' || !g.lastMoveAt || g.moves.length === 0) return { game: g };
+      if (g.status !== 'active' || !g.lastMoveAt || g.moves.length === 0) {
+        return { game: g, error: 'Clock not running.' };
+      }
       const elapsed = Math.max(0, nowMs - g.lastMoveAt);
       if (g.turn === 'w' && g.whiteClockMs - elapsed <= 0) {
         return {
@@ -670,7 +683,7 @@ export async function claimFriendlyTimeout(
           },
         };
       }
-      return { game: g };
+      return { game: g, error: 'Clock has not expired yet.' };
     },
     getServerNow
   );
@@ -791,15 +804,17 @@ export function subscribeFriendlyRoom(
     cb(null);
     return () => {};
   }
-  const bundle = getFirebaseBundle();
-  if (bundle?.rtdb) {
+  const rtdb = getFriendlyRtdb();
+  if (rtdb) {
     return onValue(
-      ref(bundle.rtdb, `friendlyRooms/${roomCode}`),
+      ref(rtdb, `friendlyRooms/${roomCode}`),
       (snap) => {
         const val = snap.val() as FriendlyRoom | null;
         cb(val ? normalizeRoom(val) : null);
       },
-      () => cb(null)
+      () => {
+        // Keep current room view on transient read errors
+      }
     );
   }
 
@@ -841,15 +856,20 @@ async function mutateRoom(
   getServerNow: () => number
 ): Promise<{ ok: boolean; error?: string; room?: FriendlyRoom }> {
   const roomCode = normalizeRoomCode(rawRoomCode);
-  const bundle = getFirebaseBundle();
+  const rtdb = getFriendlyRtdb();
   const nowMs = getServerNow();
 
-  if (bundle?.rtdb) {
+  if (rtdb) {
     let errorMsg: string | undefined;
     let committed = false;
     try {
+      const nodeRef = ref(rtdb, `friendlyRooms/${roomCode}`);
+      const pre = await get(nodeRef);
+      if (!pre.exists()) {
+        return { ok: false, error: `Room ${roomCode} not found.` };
+      }
       const tx = await runTransaction(
-        ref(bundle.rtdb, `friendlyRooms/${roomCode}`),
+        nodeRef,
         (raw: FriendlyRoom | null) => {
           if (!raw) {
             errorMsg = `Room ${roomCode} not found.`;
@@ -863,7 +883,7 @@ async function mutateRoom(
             return undefined;
           }
           committed = true;
-          return { ...res.room, updatedAt: nowMs };
+          return stripUndefined({ ...res.room, updatedAt: nowMs });
         }
       );
       if (!committed || !tx.committed) {
@@ -940,10 +960,10 @@ export async function createFriendlyRoom(opts: {
     updatedAt: nowMs,
   };
 
-  const bundle = getFirebaseBundle();
-  if (bundle?.rtdb) {
+  const rtdb = getFriendlyRtdb();
+  if (rtdb) {
     try {
-      await set(ref(bundle.rtdb, `friendlyRooms/${roomCode}`), room);
+      await set(ref(rtdb, `friendlyRooms/${roomCode}`), stripUndefined(room));
       return { ok: true, room };
     } catch (err) {
       return {
@@ -1113,7 +1133,7 @@ export async function makeRoomMove(
         uci: `${moved.from}${moved.to}${moved.promotion || ''}`,
         from: moved.from,
         to: moved.to,
-        promotion: moved.promotion,
+        ...(moved.promotion ? { promotion: moved.promotion } : {}),
         color: moved.color,
         fen: next.fen,
         timestamp: nowMs,
@@ -1210,10 +1230,10 @@ export async function respondRoomDraw(
   return mutateRoom(
     roomCode,
     (r, nowMs) => {
-      if (r.status !== 'active' || !r.drawOfferFrom) return { room: r };
+      if (r.status !== 'active' || !r.drawOfferFrom) return { room: r, error: 'No draw offer to respond to.' };
       const myColor: Color | null =
         playerId === r.whiteId ? 'w' : playerId === r.blackId ? 'b' : null;
-      if (!myColor || myColor === r.drawOfferFrom) return { room: r };
+      if (!myColor || myColor === r.drawOfferFrom) return { room: r, error: 'Invalid draw response.' };
       if (!accept) return { room: { ...r, drawOfferFrom: null } };
       return {
         room: {
@@ -1240,7 +1260,9 @@ export async function claimRoomTimeout(
   return mutateRoom(
     roomCode,
     (r, nowMs) => {
-      if (r.status !== 'active' || !r.lastMoveAt || r.moves.length === 0) return { room: r };
+      if (r.status !== 'active' || !r.lastMoveAt || r.moves.length === 0) {
+        return { room: r, error: 'Clock not running.' };
+      }
       const elapsed = Math.max(0, nowMs - r.lastMoveAt);
       if (r.turn === 'w' && r.whiteClockMs - elapsed <= 0) {
         return {
@@ -1274,7 +1296,7 @@ export async function claimRoomTimeout(
           },
         };
       }
-      return { room: r };
+      return { room: r, error: 'Clock has not expired yet.' };
     },
     getServerNow
   );

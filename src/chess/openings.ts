@@ -108,9 +108,11 @@ export function detectOpening(sanHistory: string[]): { eco: string; name: string
   return best;
 }
 
+const MAX_BOOK_PLY = OPENING_BOOK.reduce((max, e) => Math.max(max, e.moves.length), 10);
+
 export function isBookPly(sanHistory: string[], plyIndexZeroBased: number): boolean {
   const prefix = sanHistory.slice(0, plyIndexZeroBased + 1);
-  if (prefix.length > 10) return false;
+  if (prefix.length > MAX_BOOK_PLY) return false;
   for (const entry of OPENING_BOOK) {
     if (entry.moves.length < prefix.length) continue;
     let match = true;

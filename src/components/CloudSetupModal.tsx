@@ -25,7 +25,9 @@ const RTDB_RULES_SNIPPET = `{
   "rules": {
     "tournaments": {
       ".read": true,
-      ".write": "auth != null"
+      "$code": {
+        ".write": "auth != null"
+      }
     },
     "index": {
       ".read": true,
@@ -33,19 +35,39 @@ const RTDB_RULES_SNIPPET = `{
     },
     "chat": {
       ".read": true,
-      ".write": "auth != null"
+      "$code": {
+        ".write": "auth != null"
+      }
     },
     "reactions": {
       ".read": true,
-      ".write": "auth != null"
+      "$code": {
+        ".write": "auth != null"
+      }
     },
     "signals": {
-      ".read": "auth != null",
-      ".write": "auth != null"
+      "$code": {
+        ".read": "auth != null",
+        ".write": "auth != null"
+      }
     },
     "proctorSnapshots": {
       ".read": true,
-      ".write": "auth != null"
+      "$code": {
+        ".write": "auth != null"
+      }
+    },
+    "friendly": {
+      ".read": true,
+      "$code": {
+        ".write": "auth != null"
+      }
+    },
+    "friendlyRooms": {
+      ".read": true,
+      "$roomCode": {
+        ".write": true
+      }
     }
   }
 }`;
@@ -171,7 +193,7 @@ export const CloudSetupModal: React.FC<CloudSetupModalProps> = ({ activeMode, on
               <button
                 type="button"
                 onClick={() => {
-                  navigator.clipboard.writeText(RTDB_RULES_SNIPPET);
+                  navigator.clipboard?.writeText(RTDB_RULES_SNIPPET)?.catch(() => {});
                   setCopiedRules(true);
                   setTimeout(() => setCopiedRules(false), 1800);
                 }}

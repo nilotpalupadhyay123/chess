@@ -19,21 +19,26 @@ export function getFirebaseBundle(explicitCfg?: FirebaseConfigJson | null): {
   const cfg = explicitCfg || getSavedFirebaseConfig();
   if (!cfg || !cfg.apiKey) return null;
 
-  if (!cachedApp) {
-    cachedApp = getApps()[0] || initializeApp(cfg);
-  }
-  if (!cachedAuth) {
-    cachedAuth = getAuth(cachedApp);
-  }
-  if (!cachedDb && cfg.databaseURL) {
-    try {
-      cachedDb = getDatabase(cachedApp);
-    } catch {
-      cachedDb = null;
+  try {
+    if (!cachedApp) {
+      cachedApp = getApps()[0] || initializeApp(cfg);
     }
-  }
-  if (!cachedFs) {
-    cachedFs = getFirestore(cachedApp);
+    if (!cachedAuth) {
+      cachedAuth = getAuth(cachedApp);
+    }
+    if (!cachedDb && cfg.databaseURL) {
+      try {
+        cachedDb = getDatabase(cachedApp);
+      } catch {
+        cachedDb = null;
+      }
+    }
+    if (!cachedFs) {
+      cachedFs = getFirestore(cachedApp);
+    }
+  } catch (err) {
+    console.warn('Firebase initialization failed; falling back to local mode:', err);
+    return null;
   }
 
   return {

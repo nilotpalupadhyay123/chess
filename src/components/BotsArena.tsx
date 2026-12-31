@@ -138,8 +138,8 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
   };
 
   const applyMove = (from: string, to: string, promotion?: string): boolean => {
-    const c = new Chess(fen);
     try {
+      const c = new Chess(fen);
       const moved = c.move({ from, to, promotion: (promotion as 'q' | 'r' | 'b' | 'n' | undefined) || undefined });
       if (!moved) return false;
       const nextFen = c.fen();
@@ -182,8 +182,9 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
       await new Promise((r) => setTimeout(r, 260 + Math.random() * 240));
       if (cancelled) return;
       const pick = await engineRef.current.pickBotMove(fen, selectedBot);
-      if (cancelled || !pick) return;
+      if (cancelled) return;
       setBotThinking(false);
+      if (!pick) return;
       applyMove(pick.from, pick.to, pick.promotion);
     };
 
@@ -220,18 +221,26 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
     setBotLine(BOT_STATUS_LINES.takeback[Math.floor(Math.random() * BOT_STATUS_LINES.takeback.length)]);
   };
 
+  const hintSeqRef = useRef(0);
   const handleShowHint = async () => {
     if (gameOverText || chess.turn() !== playerColor) return;
-    if (!hintEngineRef.current) hintEngineRef.current = new StockfishClient();
-    const res = await hintEngineRef.current.evaluate(fen, 10, 500);
-    if (res.bestMoveUci && res.bestMoveUci.length >= 4) {
-      setHintArrow([
-        {
-          from: res.bestMoveUci.slice(0, 2),
-          to: res.bestMoveUci.slice(2, 4),
-          color: 'rgba(16, 185, 129, 0.92)',
-        },
-      ]);
+    const seq = ++hintSeqRef.current;
+    const targetFen = fen;
+    try {
+      if (!hintEngineRef.current) hintEngineRef.current = new StockfishClient();
+      const res = await hintEngineRef.current.evaluate(targetFen, 10, 500);
+      if (seq !== hintSeqRef.current) return;
+      if (res.bestMoveUci && res.bestMoveUci.length >= 4) {
+        setHintArrow([
+          {
+            from: res.bestMoveUci.slice(0, 2),
+            to: res.bestMoveUci.slice(2, 4),
+            color: 'rgba(16, 185, 129, 0.92)',
+          },
+        ]);
+      }
+    } catch {
+      // ignore hint failure cleanly
     }
   };
 

@@ -48,7 +48,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
   const effectiveCashOnly = !isFree && cashOnly;
 
   const playerMap = useMemo(
-    () => new Map<string, Player>(tournament.players.map((p) => [p.id, p])),
+    () => new Map<string, Player>((tournament.players || []).map((p) => [p.id, p])),
     [tournament.players]
   );
 
@@ -73,6 +73,12 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
     () => Array.from(new Set(leagueMatches.map((m) => m.leg || 1))).sort((a, b) => a - b),
     [leagueMatches]
   );
+
+  // Reset stale filters if the Host rebuilds the schedule (e.g. 3x -> 1x)
+  React.useEffect(() => {
+    if (legFilter !== 'all' && !(leagueLegs as number[]).includes(legFilter)) setLegFilter('all');
+    if (roundFilter !== 'all' && !leagueRounds.includes(roundFilter)) setRoundFilter('all');
+  }, [leagueLegs, leagueRounds, legFilter, roundFilter]);
 
   const filteredLeague = leagueMatches.filter((m) => {
     if (legFilter !== 'all' && (m.leg || 1) !== legFilter) return false;
@@ -134,7 +140,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
           </div>
           <span className="font-mono-tabular inline-flex items-center gap-1 text-slate-400">
             <Clock className="h-3 w-3" />
-            {m.oddsLabel || m.timeControl.label}
+            {m.oddsLabel || m.timeControl?.label || '10+0'}
           </span>
         </div>
 
@@ -217,7 +223,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                 {isLive ? 'Watch Live' : isHost ? 'Control Match' : 'Match Room'}
               </button>
             )}
-            {isDone && m.moves.length > 0 && (
+            {isDone && (m.moves || []).length > 0 && (
               <button
                 type="button"
                 onClick={() => onReviewMatch(m.id)}
@@ -632,7 +638,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                     </div>
                     <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
                       {s.matches.map((m) => (
-                        <div key={m.id} className={s.clinched && m.status === 'pending' && m.moves.length === 0 ? 'opacity-60' : ''}>
+                        <div key={m.id} className={s.clinched && m.status === 'pending' && (m.moves || []).length === 0 ? 'opacity-60' : ''}>
                           {renderMatchCard(m)}
                         </div>
                       ))}

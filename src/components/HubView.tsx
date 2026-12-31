@@ -556,9 +556,9 @@ export const HubView: React.FC<HubViewProps> = ({
 
           <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
             {[
-              { label: '1st Paid', amount: pool.firstPaidPayout, sub: '₹50 base + 50% surplus', highlight: true },
-              { label: '2nd Paid', amount: pool.secondPaidPayout, sub: '₹50 base + 30% surplus', highlight: false },
-              { label: '3rd Paid', amount: pool.thirdPaidPayout, sub: '₹50 base + 20% surplus', highlight: false },
+              { label: '1st Paid', amount: pool.firstPaidPayout, sub: `${sym}${pool.entryFee} base + 50% surplus`, highlight: true },
+              { label: '2nd Paid', amount: pool.secondPaidPayout, sub: `${sym}${pool.entryFee} base + 30% surplus`, highlight: false },
+              { label: '3rd Paid', amount: pool.thirdPaidPayout, sub: `${sym}${pool.entryFee} base + 20% surplus`, highlight: false },
               { label: '4th–5th Paid', amount: pool.fourthFifthPaidPayout, sub: 'Break-even guarantee', highlight: false },
               { label: '6th+ Paid', amount: pool.sixthPlusPaidPayout, sub: '50% entry refund', highlight: false },
             ].map((tier) => (
@@ -704,7 +704,7 @@ export const HubView: React.FC<HubViewProps> = ({
                   <div className="min-w-0 space-y-1">
                     <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider text-emerald-400">
                       <span>{m.roundName}</span>
-                      <span className="font-mono-tabular text-slate-400">• {m.oddsLabel || m.timeControl.label}</span>
+                      <span className="font-mono-tabular text-slate-400">• {m.oddsLabel || m.timeControl?.label || '10+0'}</span>
                     </div>
                     <div className="truncate text-sm font-bold text-white">
                       {wp?.name || 'TBD'} <span className="text-slate-500">vs</span> {bp?.name || 'TBD'}
@@ -842,7 +842,7 @@ export const HubView: React.FC<HubViewProps> = ({
                         {row.player.elo}
                       </td>
                       <td className="px-4 py-3">
-                        <EntryTierBadge tier={row.player.entryTier} />
+                        <EntryTierBadge tier={isFree ? 'FREE' : row.player.entryTier} />
                       </td>
                       <td className="px-4 py-3">
                         <TrustBadge trust={row.trust} />

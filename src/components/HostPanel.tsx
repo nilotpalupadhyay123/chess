@@ -156,6 +156,37 @@ export const HostPanel: React.FC<HostPanelProps> = ({
   const [cfgFee, setCfgFee] = useState(String(isFree ? 0 : tournament.entryFeePaid ?? 0));
   const [cfgIsFree, setCfgIsFree] = useState(isFree);
   const [cfgRegOpen, setCfgRegOpen] = useState(regOpen);
+  const cfgDirtyRef = useRef(false);
+  const flashTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (cfgDirtyRef.current) return;
+    setCfgName(tournament.name);
+    setCfgDates(tournament.datesLabel);
+    setCfgStart(tournament.startIso);
+    setCfgEnd(tournament.endIso);
+    setCfgFormUrl(tournament.googleFormUrl || '');
+    setCfgHostEmails((tournament.hostEmails || []).join(', '));
+    setCfgFee(String(isFree ? 0 : tournament.entryFeePaid ?? 0));
+    setCfgIsFree(isFree);
+    setCfgRegOpen(regOpen);
+  }, [
+    tournament.name,
+    tournament.datesLabel,
+    tournament.startIso,
+    tournament.endIso,
+    tournament.googleFormUrl,
+    tournament.hostEmails,
+    tournament.entryFeePaid,
+    isFree,
+    regOpen,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    };
+  }, []);
 
   // Proctor wall WebRTC
   const [remoteStreams, setRemoteStreams] = useState<Record<string, RemotePlayerStreams>>({});
@@ -198,14 +229,19 @@ export const HostPanel: React.FC<HostPanelProps> = ({
 
   const flash = (text: string, kind: 'ok' | 'err' = 'ok') => {
     setNotice({ kind, text });
-    window.setTimeout(() => setNotice(null), 4000);
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => setNotice(null), 4000);
   };
 
-  const runAction = async (action: TournamentAction, okMsg?: string) => {
+  const runAction = async (action: TournamentAction, okMsg?: string): Promise<boolean> => {
     const res = await dispatch(action);
-    if (!res.ok) flash(res.error || 'Action failed', 'err');
-    else if (res.warning) flash(res.warning, 'err');
+    if (!res.ok) {
+      flash(res.error || 'Action failed', 'err');
+      return false;
+    }
+    if (res.warning) flash(res.warning, 'err');
     else if (okMsg) flash(okMsg, 'ok');
+    return true;
   };
 
   const effectiveForPool = useMemo(
@@ -227,16 +263,19 @@ export const HostPanel: React.FC<HostPanelProps> = ({
     [effectiveForPool]
   );
 
+  const playersList = tournament.players || [];
+  const rrLegs = tournament.roundRobinLegs || 3;
+
   const rawPaidCount = useMemo(
-    () => tournament.players.filter((p) => p.entryTier === 'PAID').length,
-    [tournament.players]
+    () => playersList.filter((p) => p.entryTier === 'PAID').length,
+    [playersList]
   );
   const needsDbFreeCleanup =
-    isFree && (rawPaidCount > 0 || (tournament.entryFeePaid ?? 0) > 0 || !tournament.isFreeTournament || tournament.registrationOpen !== false);
+    isFree && (rawPaidCount > 0 || (tournament.entryFeePaid ?? 0) > 0 || !tournament.isFreeTournament);
 
   const playerMap = useMemo(
-    () => new Map(tournament.players.map((p) => [p.id, p])),
-    [tournament.players]
+    () => new Map(playersList.map((p) => [p.id, p])),
+    [playersList]
   );
 
   const allMatches = useMemo(
@@ -247,19 +286,29 @@ export const HostPanel: React.FC<HostPanelProps> = ({
     [tournament.matches]
   );
 
-  const activeMatches = allMatches.filter(
-    (m) => m.status === 'live' || m.status === 'waiting' || m.status === 'paused'
+  const activeMatches = useMemo(
+    () =>
+      allMatches.filter(
+        (m) => m.status === 'live' || m.status === 'waiting' || m.status === 'paused'
+      ),
+    [allMatches]
   );
+  const hasActiveMatches = activeMatches.length > 0;
+  const activeMatchesRef = useRef(activeMatches);
+  activeMatchesRef.current = activeMatches;
+  const remoteStreamsRef = useRef(remoteStreams);
+  remoteStreamsRef.current = remoteStreams;
 
   // Auto-request player WebRTC feeds & relay snapshots to all spectators while Proctor Console is open!
   useEffect(() => {
     if (subTab !== 'proctor' || !receiverRef.current) return;
+    const statuses = tournament.proctorStatuses || {};
     for (const m of activeMatches) {
       for (const pid of [m.whiteId, m.blackId]) {
         if (!pid) continue;
         const key = `${m.id}:${pid}`;
-        const existing = remoteStreams[key];
-        const status = tournament.proctorStatuses[key];
+        const existing = remoteStreamsRef.current[key];
+        const status = statuses[key];
         if (
           (status?.screenActive || status?.cameraActive) &&
           (!existing || existing.connectionState === 'failed' || existing.connectionState === 'closed')
@@ -268,16 +317,15 @@ export const HostPanel: React.FC<HostPanelProps> = ({
         }
       }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subTab, tournament.proctorStatuses, activeMatches.length]);
+  }, [subTab, tournament.proctorStatuses, activeMatches]);
 
   useEffect(() => {
-    if (activeMatches.length === 0) return;
+    if (!hasActiveMatches) return;
     const timer = window.setInterval(async () => {
-      for (const m of activeMatches) {
+      for (const m of activeMatchesRef.current) {
         for (const pid of [m.whiteId, m.blackId]) {
           if (!pid) continue;
-          const remote = remoteStreams[`${m.id}:${pid}`];
+          const remote = remoteStreamsRef.current[`${m.id}:${pid}`];
           if (!remote?.screen && !remote?.camera) continue;
           const [scr, cam] = await Promise.all([
             captureCompressedSnapshot(remote.screen, 560, 315, 0.48),
@@ -296,7 +344,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
       }
     }, 3500);
     return () => clearInterval(timer);
-  }, [activeMatches, remoteStreams, onPublishSnapshot]);
+  }, [hasActiveMatches, onPublishSnapshot]);
 
   const totalAlerts = allMatches.reduce(
     (sum, m) => sum + (m.integrityEvents || []).filter((e) => e.severity !== 'info').length,
@@ -367,7 +415,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/8 bg-[#181d27] p-2">
         <div className="flex flex-wrap gap-1.5">
           {[
-            { id: 'roster' as const, icon: Users, label: `Roster & Sync (${tournament.players.length})` },
+            { id: 'roster' as const, icon: Users, label: `Roster & Sync (${playersList.length})` },
             { id: 'proctor' as const, icon: Video, label: `Live Proctor${totalAlerts ? ` (${totalAlerts})` : ''}` },
             { id: 'matches' as const, icon: Shield, label: `Matches & Clocks (${allMatches.length})` },
             { id: 'prizes' as const, icon: Gift, label: isFree ? 'Awards & Config' : 'Prizes & Config' },
@@ -475,15 +523,20 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                   />
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       const rows = parsePlayersCsv(csvText);
                       if (!rows.length) {
                         flash('No valid CSV rows found. Include header row with Email and Name.', 'err');
                         return;
                       }
-                      runAction({ type: 'SYNC_SHEET_PLAYERS', rows, overwriteExistingTier: false }, `Imported ${rows.length} players from CSV`);
-                      setCsvText('');
-                      setShowCsv(false);
+                      const ok = await runAction(
+                        { type: 'SYNC_SHEET_PLAYERS', rows, overwriteExistingTier: false },
+                        `Imported ${rows.length} players from CSV`
+                      );
+                      if (ok) {
+                        setCsvText('');
+                        setShowCsv(false);
+                      }
                     }}
                     className="btn-chess-secondary w-full py-1.5 text-xs"
                   >
@@ -495,9 +548,9 @@ export const HostPanel: React.FC<HostPanelProps> = ({
 
             {/* Manual Add Player */}
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
-                runAction(
+                const ok = await runAction(
                   {
                     type: 'ADD_PLAYER',
                     name: pName,
@@ -509,10 +562,12 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                   },
                   `Added ${pName}`
                 );
-                setPName('');
-                setPEmail('');
-                setPClass('');
-                setPRef('');
+                if (ok) {
+                  setPName('');
+                  setPEmail('');
+                  setPClass('');
+                  setPRef('');
+                }
               }}
               className="surface-card space-y-2.5 p-4"
             >
@@ -522,7 +577,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                   Add Player Manually
                 </div>
                 <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono-tabular text-[10px] font-bold text-emerald-300">
-                  {tournament.players.length} total
+                  {playersList.length} total
                 </span>
               </div>
               <p className="text-[11px] leading-relaxed text-slate-400">
@@ -599,7 +654,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                       )
                     }
                     className={`cursor-pointer rounded-xl border px-2 py-2 text-xs font-bold ${
-                      tournament.roundRobinLegs === legs
+                      rrLegs === legs
                         ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200'
                         : 'border-white/10 bg-[#131720] text-slate-300 hover:border-white/25'
                     }`}
@@ -612,14 +667,14 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                 type="button"
                 onClick={() =>
                   runAction(
-                    { type: 'BUILD_LEAGUE_SCHEDULE', legs: tournament.roundRobinLegs, shuffle: true, autoOdds: false },
-                    `League (${tournament.roundRobinLegs}×) reshuffled with balanced colors!`
+                    { type: 'BUILD_LEAGUE_SCHEDULE', legs: rrLegs, shuffle: true, autoOdds: false },
+                    `League (${rrLegs}×) reshuffled with balanced colors!`
                   )
                 }
                 className="btn-chess-secondary flex w-full items-center justify-center gap-1.5 py-2 text-xs"
               >
                 <Shuffle className="h-3.5 w-3.5 text-[#fcd34d]" />
-                Shuffle &amp; Rebuild ({tournament.roundRobinLegs}× RR)
+                Shuffle &amp; Rebuild ({rrLegs}× RR)
               </button>
               <button
                 type="button"
@@ -656,7 +711,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 px-4 py-3">
               <div>
                 <h3 className="text-sm font-extrabold text-white">
-                  Registered Roster ({tournament.players.length})
+                  Registered Roster ({playersList.length})
                 </h3>
                 <div className="font-mono-tabular text-[11px] text-slate-400">
                   {isFree ? (
@@ -681,14 +736,14 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                   onClick={async () => {
                     await onSaveGlobalConfig({
                       isFreeTournament: true,
-                      registrationOpen: false,
+                      registrationOpen: regOpen,
                       entryFeePaid: 0,
                       brilliancyPrizeAmount: 0,
                       brilliancyUnlockPaidCount: 0,
                     });
                     await runAction(
                       { type: 'CONVERT_ALL_TO_FREE' },
-                      'All players & database config updated to 100% Free Mode (Registration Closed)!'
+                      'All players & database config updated to 100% Free Mode!'
                     );
                   }}
                   className="btn-chess-primary px-3 py-1.5 text-[11px]"
@@ -698,7 +753,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               )}
             </div>
 
-            {tournament.players.length === 0 ? (
+            {playersList.length === 0 ? (
               <div className="p-12 text-center text-xs text-slate-400">
                 No players yet. Use <strong>Sync from Google Sheet</strong> or add players manually on the left.
               </div>
@@ -850,7 +905,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               <Video className="mx-auto mb-2 h-8 w-8 text-slate-500" />
               <div className="text-sm font-bold text-white">No active matches to proctor</div>
               <p className="mt-1 text-xs text-slate-400">
-                Open Check-In on any match inside <strong>Matches &amp; Odds</strong> to monitor live Entire Screen + Webcam feeds.
+                Open Check-In on any match inside <strong>Matches &amp; Clocks</strong> to monitor live Entire Screen + Webcam feeds.
               </p>
             </div>
           ) : (
@@ -903,7 +958,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                     const p = playerMap.get(pid);
                     if (!p) return null;
                     const key = `${m.id}:${pid}`;
-                    const st = tournament.proctorStatuses[key];
+                    const st = (tournament.proctorStatuses || {})[key];
                     const remote = remoteStreams[key];
                     const trust = computePlayerTrust(p, allMatches, tournament.proctorStatuses || {});
                     return (
@@ -1089,7 +1144,13 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => runAction({ type: 'AUTO_APPLY_TIME_ODDS' }, 'Applied optional Elo-based Time Odds to pending matches!')}
+                onClick={async () => {
+                  const ok = await runAction(
+                    { type: 'AUTO_APPLY_TIME_ODDS' },
+                    'Applied optional Elo-based Time Odds to pending matches!'
+                  );
+                  if (ok) setClockDrafts({});
+                }}
                 className="btn-chess-secondary px-3 py-1.5 text-[11px]"
                 title="Optional: auto-assign asymmetric Elo time odds"
               >
@@ -1139,7 +1200,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               const series = m.stage === 'playoffs' && m.seriesId && (m.seriesBestOf || 1) > 1
                 ? computePlayoffSeriesSummary(tournament.matches, m.seriesId)
                 : null;
-              const isClinchedUnused = Boolean(series?.clinched && m.status === 'pending' && m.moves.length === 0);
+              const isClinchedUnused = Boolean(series?.clinched && m.status === 'pending' && (m.moves || []).length === 0);
               const draft = clockDrafts[m.id] || {
                 wMin: String(Math.round((m.whiteBaseMs || 600_000) / 60_000)),
                 wInc: String(Math.round((m.whiteIncrementMs || 0) / 1000)),
@@ -1269,19 +1330,32 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                         />
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            const wMin = Math.min(120, Math.max(1, Math.round(Number(draft.wMin) || 10)));
+                            const wInc = Math.min(60, Math.max(0, Math.round(Number(draft.wInc) || 0)));
+                            const bMin = Math.min(120, Math.max(1, Math.round(Number(draft.bMin) || 10)));
+                            const bInc = Math.min(60, Math.max(0, Math.round(Number(draft.bInc) || 0)));
+                            setClockDrafts((d) => ({
+                              ...d,
+                              [m.id]: {
+                                wMin: String(wMin),
+                                wInc: String(wInc),
+                                bMin: String(bMin),
+                                bInc: String(bInc),
+                              },
+                            }));
                             runAction(
                               {
                                 type: 'CONFIGURE_MATCH',
                                 matchId: m.id,
-                                whiteBaseMs: (Number(draft.wMin) || 10) * 60_000,
-                                whiteIncrementMs: (Number(draft.wInc) || 0) * 1000,
-                                blackBaseMs: (Number(draft.bMin) || 10) * 60_000,
-                                blackIncrementMs: (Number(draft.bInc) || 0) * 1000,
+                                whiteBaseMs: wMin * 60_000,
+                                whiteIncrementMs: wInc * 1000,
+                                blackBaseMs: bMin * 60_000,
+                                blackIncrementMs: bInc * 1000,
                               },
                               'Agreed time control saved!'
-                            )
-                          }
+                            );
+                          }}
                           className="cursor-pointer rounded bg-emerald-500/20 px-2.5 py-1 font-bold text-emerald-300 hover:bg-emerald-500/35"
                         >
                           Apply Custom
@@ -1290,6 +1364,15 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                           type="button"
                           onClick={() => {
                             const sug = suggestTimeOdds(w.elo, b.elo);
+                            setClockDrafts((d) => ({
+                              ...d,
+                              [m.id]: {
+                                wMin: String(Math.round(sug.whiteBaseMs / 60_000)),
+                                wInc: String(Math.round(sug.whiteIncrementMs / 1000)),
+                                bMin: String(Math.round(sug.blackBaseMs / 60_000)),
+                                bInc: String(Math.round(sug.blackIncrementMs / 1000)),
+                              },
+                            }));
                             runAction(
                               {
                                 type: 'CONFIGURE_MATCH',
@@ -1334,7 +1417,20 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                     )}
                     {w && b && m.status !== 'live' && (
                       <>
-                        <button type="button" onClick={() => runAction({ type: 'SWAP_MATCH_COLORS', matchId: m.id })} className="btn-chess-secondary px-3 py-1.5 text-xs">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const ok = await runAction({ type: 'SWAP_MATCH_COLORS', matchId: m.id });
+                            if (ok) {
+                              setClockDrafts((d) => {
+                                const next = { ...d };
+                                delete next[m.id];
+                                return next;
+                              });
+                            }
+                          }}
+                          className="btn-chess-secondary px-3 py-1.5 text-xs"
+                        >
                           Swap Colors
                         </button>
                         <button
@@ -1360,7 +1456,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                         </button>
                       </>
                     )}
-                    {m.moves.length > 0 && (
+                    {(m.moves || []).length > 0 && (
                       <button type="button" onClick={() => onReviewMatch(m.id)} className="btn-chess-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs text-teal-300">
                         <Sparkles className="h-3.5 w-3.5" /> Review
                       </button>
@@ -1483,7 +1579,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                   </div>
                   <div className="flex justify-between border-t border-white/10 pt-1.5 font-bold text-white">
                     <span>Total Players</span>
-                    <span>{tournament.players.length}</span>
+                    <span>{playersList.length}</span>
                   </div>
                 </div>
                 {needsDbFreeCleanup && (
@@ -1492,7 +1588,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                     onClick={async () => {
                       await onSaveGlobalConfig({
                         isFreeTournament: true,
-                        registrationOpen: false,
+                        registrationOpen: regOpen,
                         entryFeePaid: 0,
                         brilliancyPrizeAmount: 0,
                         brilliancyUnlockPaidCount: 0,
@@ -1563,7 +1659,11 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                 ...(cfgIsFree ? { brilliancyPrizeAmount: 0, brilliancyUnlockPaidCount: 0 } : {}),
               };
               await onSaveGlobalConfig(patch);
-              await runAction({ type: 'UPDATE_META', ...patch }, 'Tournament config saved & synced!');
+              const ok = await runAction({ type: 'UPDATE_META', ...patch }, 'Tournament config saved & synced!');
+              if (ok && cfgIsFree) {
+                await runAction({ type: 'CONVERT_ALL_TO_FREE' }, 'Tournament config saved & roster converted to Free!');
+              }
+              if (ok) cfgDirtyRef.current = false;
             }}
             className="surface-card space-y-3 p-4"
           >
@@ -1574,12 +1674,12 @@ export const HostPanel: React.FC<HostPanelProps> = ({
             <div className="space-y-2.5 text-xs">
               <div>
                 <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Tournament Name</label>
-                <input value={cfgName} onChange={(e) => setCfgName(e.target.value)} className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
+                <input value={cfgName} onChange={(e) => { cfgDirtyRef.current = true; setCfgName(e.target.value); }} className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Dates Label</label>
-                  <input value={cfgDates} onChange={(e) => setCfgDates(e.target.value)} className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
+                  <input value={cfgDates} onChange={(e) => { cfgDirtyRef.current = true; setCfgDates(e.target.value); }} className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
                 </div>
                 <div>
                   <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">
@@ -1590,7 +1690,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                     min={0}
                     disabled={cfgIsFree}
                     value={cfgIsFree ? '0' : cfgFee}
-                    onChange={(e) => setCfgFee(e.target.value)}
+                    onChange={(e) => { cfgDirtyRef.current = true; setCfgFee(e.target.value); }}
                     className="font-mono-tabular w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white disabled:opacity-50"
                   />
                 </div>
@@ -1598,20 +1698,20 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Start ISO</label>
-                  <input value={cfgStart} onChange={(e) => setCfgStart(e.target.value)} className="font-mono-tabular w-full rounded-xl border border-white/12 bg-[#0e1117] px-2.5 py-2 text-[11px] text-white" />
+                  <input value={cfgStart} onChange={(e) => { cfgDirtyRef.current = true; setCfgStart(e.target.value); }} className="font-mono-tabular w-full rounded-xl border border-white/12 bg-[#0e1117] px-2.5 py-2 text-[11px] text-white" />
                 </div>
                 <div>
                   <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">End ISO</label>
-                  <input value={cfgEnd} onChange={(e) => setCfgEnd(e.target.value)} className="font-mono-tabular w-full rounded-xl border border-white/12 bg-[#0e1117] px-2.5 py-2 text-[11px] text-white" />
+                  <input value={cfgEnd} onChange={(e) => { cfgDirtyRef.current = true; setCfgEnd(e.target.value); }} className="font-mono-tabular w-full rounded-xl border border-white/12 bg-[#0e1117] px-2.5 py-2 text-[11px] text-white" />
                 </div>
               </div>
               <div>
                 <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Google Form Registration URL</label>
-                <input type="url" value={cfgFormUrl} onChange={(e) => setCfgFormUrl(e.target.value)} placeholder="https://forms.gle/..." className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
+                <input type="url" value={cfgFormUrl} onChange={(e) => { cfgDirtyRef.current = true; setCfgFormUrl(e.target.value); }} placeholder="https://forms.gle/..." className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
               </div>
               <div>
                 <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Host Email Allowlist (comma-separated)</label>
-                <input value={cfgHostEmails} onChange={(e) => setCfgHostEmails(e.target.value)} placeholder="organizer@gmail.com" className="font-mono-tabular w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
+                <input value={cfgHostEmails} onChange={(e) => { cfgDirtyRef.current = true; setCfgHostEmails(e.target.value); }} placeholder="organizer@gmail.com" className="font-mono-tabular w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
               </div>
             </div>
 
@@ -1619,6 +1719,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  cfgDirtyRef.current = true;
                   const next = !cfgIsFree;
                   setCfgIsFree(next);
                   if (next) setCfgFee('0');
@@ -1633,7 +1734,10 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setCfgRegOpen((v) => !v)}
+                onClick={() => {
+                  cfgDirtyRef.current = true;
+                  setCfgRegOpen((v) => !v);
+                }}
                 className={`cursor-pointer rounded-xl border px-3 py-1.5 text-xs font-bold ${
                   cfgRegOpen
                     ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'

@@ -1,5 +1,6 @@
 import {
   Database,
+  get,
   onChildAdded,
   onValue,
   push,
@@ -19,6 +20,7 @@ import {
   normalizeEmail,
 } from '../config/tournamentConfig';
 import { getFirebaseBundle } from '../services/firebaseApp';
+import { stripUndefined } from '../services/firestoreService';
 import {
   ChatMessage,
   FirebaseConfigJson,
@@ -64,20 +66,25 @@ export interface TournamentTransport {
   ) => () => void;
 }
 
+function toDenseArray<T>(raw: unknown): T[] {
+  if (!raw) return [];
+  return (Array.isArray(raw) ? raw : Object.values(raw as Record<string, T>)).filter(Boolean) as T[];
+}
+
 function normalizeTournamentArrays(val: Tournament): Tournament {
-  val.players = Array.isArray(val.players) ? val.players : Object.values(val.players || {});
-  val.hostEmails = Array.isArray(val.hostEmails)
-    ? val.hostEmails.map(normalizeEmail).filter(Boolean)
-    : Object.values(val.hostEmails || {}).map((e) => normalizeEmail(String(e))).filter(Boolean);
+  val.players = toDenseArray(val.players);
+  val.hostEmails = toDenseArray<string>(val.hostEmails)
+    .map((e) => normalizeEmail(String(e)))
+    .filter(Boolean);
   val.matches = val.matches || {};
-  for (const m of Object.values(val.matches)) {
-    m.moves = Array.isArray(m.moves) ? m.moves : Object.values(m.moves || {});
-    m.integrityEvents = Array.isArray(m.integrityEvents)
-      ? m.integrityEvents
-      : Object.values(m.integrityEvents || {});
-    m.previousGames = Array.isArray(m.previousGames)
-      ? m.previousGames
-      : Object.values(m.previousGames || {});
+  for (const [k, m] of Object.entries(val.matches)) {
+    if (!m) {
+      delete val.matches[k];
+      continue;
+    }
+    m.moves = toDenseArray(m.moves);
+    m.integrityEvents = toDenseArray(m.integrityEvents);
+    m.previousGames = toDenseArray(m.previousGames);
     m.stage = m.stage || 'league';
     m.whiteBaseMs = m.whiteBaseMs ?? m.timeControl?.baseMs ?? 600_000;
     m.whiteIncrementMs = m.whiteIncrementMs ?? m.timeControl?.incrementMs ?? 0;
@@ -293,34 +300,35 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
 
     async createTournament(t) {
       const code = t.code.toUpperCase();
-      await set(ref(db, `tournaments/${code}`), t);
-      await set(ref(db, `index/${code}`), {
+      await set(ref(db, `tournaments/${code}`), stripUndefined(t));
+      await set(ref(db, `index/${code}`), stripUndefined({
         code,
         name: t.name,
         players: t.players.length,
         started: t.started,
         updatedAt: t.updatedAt,
-      }).catch(() => {});
+      })).catch(() => {});
     },
 
     async ensureTournamentExists(t) {
       const code = t.code.toUpperCase();
+      const cleanT = stripUndefined(t);
       try {
         // Atomic create-only-if-missing: NEVER overwrites an existing tournament document!
         const tx = await runTransaction(ref(db, `tournaments/${code}`), (currentRaw: Tournament | null) => {
           if (currentRaw !== null) {
             return undefined; // Already exists on server — abort safely!
           }
-          return t;
+          return cleanT;
         });
         if (tx.committed) {
-          await set(ref(db, `index/${code}`), {
+          await set(ref(db, `index/${code}`), stripUndefined({
             code,
-            name: t.name,
-            players: t.players.length,
-            started: t.started,
-            updatedAt: t.updatedAt,
-          }).catch(() => {});
+            name: cleanT.name,
+            players: cleanT.players.length,
+            started: cleanT.started,
+            updatedAt: cleanT.updatedAt,
+          })).catch(() => {});
           return { created: true };
         }
         return { created: false };
@@ -349,21 +357,49 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
         }
       );
 
-      const joinTime = Date.now() + serverOffsetMs - 2000;
+      const joinTime = Date.now();
 
-      const unsubChat = onChildAdded(query(ref(db, `chat/${code}`), limitToLast(50)), (snap) => {
-        const msg = snap.val() as ChatMessage | null;
-        if (msg) cb.onChat(msg);
-      });
+      const unsubChat = onChildAdded(
+        query(ref(db, `chat/${code}`), limitToLast(50)),
+        (snap) => {
+          const msg = snap.val() as ChatMessage | null;
+          if (msg) cb.onChat(msg);
+        },
+        () => {}
+      );
 
-      const unsubRx = onChildAdded(query(ref(db, `reactions/${code}`), limitToLast(20)), (snap) => {
-        const rx = snap.val() as ReactionBurst | null;
-        if (rx && rx.timestamp >= joinTime) cb.onReaction(rx);
-      });
+      const unsubRx = onChildAdded(
+        query(ref(db, `reactions/${code}`), limitToLast(20)),
+        (snap) => {
+          const rx = snap.val() as ReactionBurst | null;
+          const nowServer = joinTime + serverOffsetMs;
+          if (rx && rx.timestamp >= nowServer - 5000) cb.onReaction(rx);
+        },
+        () => {}
+      );
 
-      const unsubSig = onChildAdded(query(ref(db, `signals/${code}`), limitToLast(60)), (snap) => {
-        const sig = snap.val() as WebRTCSignal | null;
-        if (sig && sig.timestamp >= joinTime - 15000) cb.onSignal(sig);
+      // Only subscribe to signals when authenticated (database.rules.json requires auth != null for /signals)
+      let unsubSig: (() => void) | null = null;
+      const attachSignals = () => {
+        if (unsubSig || !bundle.auth.currentUser) return;
+        unsubSig = onChildAdded(
+          query(ref(db, `signals/${code}`), limitToLast(60)),
+          (snap) => {
+            const sig = snap.val() as WebRTCSignal | null;
+            const nowServer = joinTime + serverOffsetMs;
+            if (sig && sig.timestamp >= nowServer - 20000) cb.onSignal(sig);
+          },
+          () => {}
+        );
+      };
+      attachSignals();
+      const unsubAuthForSig = bundle.auth.onAuthStateChanged(() => {
+        if (bundle.auth.currentUser) {
+          attachSignals();
+        } else if (unsubSig) {
+          unsubSig();
+          unsubSig = null;
+        }
       });
 
       return () => {
@@ -371,7 +407,8 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
         unsubT();
         unsubChat();
         unsubRx();
-        unsubSig();
+        unsubAuthForSig();
+        if (unsubSig) unsubSig();
       };
     },
 
@@ -381,11 +418,18 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
       let committed = false;
 
       try {
-        const tx = await runTransaction(ref(db, `tournaments/${code}`), (currentRaw: Tournament | null) => {
+        // Hydrate server value before runTransaction so cold cache never aborts falsely on null!
+        const nodeRef = ref(db, `tournaments/${code}`);
+        const pre = await get(nodeRef);
+        if (!pre.exists()) {
+          return { ok: false, error: 'Tournament document not initialized yet.' };
+        }
+
+        const tx = await runTransaction(nodeRef, (currentRaw: Tournament | null) => {
           if (!currentRaw) {
             errorMsg = 'Tournament document not initialized yet.';
             committed = false;
-            return undefined; // MUST return undefined (never null) to avoid deleting node on cold cache!
+            return undefined; // Never return null!
           }
           const normalized = normalizeTournamentArrays(currentRaw);
           const res = applyTournamentAction(normalized, action, Date.now() + serverOffsetMs, actor);
@@ -395,7 +439,7 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
             return undefined;
           }
           committed = true;
-          return res.tournament;
+          return stripUndefined(res.tournament);
         });
 
         if (!committed || !tx.committed) {
@@ -413,27 +457,58 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
 
     sendChat(rawCode, msg) {
       const code = rawCode.toUpperCase();
-      const payload: ChatMessage = { ...msg, id: uid('msg'), timestamp: Date.now() + serverOffsetMs };
-      push(ref(db, `chat/${code}`), payload).catch(() => {});
+      try {
+        const payload = stripUndefined<ChatMessage>({
+          ...msg,
+          id: uid('msg'),
+          timestamp: Date.now() + serverOffsetMs,
+        });
+        push(ref(db, `chat/${code}`), payload).catch(() => {});
+      } catch {
+        // ignore synchronous validation error
+      }
     },
 
     sendReaction(rawCode, rx) {
       const code = rawCode.toUpperCase();
-      const payload: ReactionBurst = { ...rx, id: uid('rx'), timestamp: Date.now() + serverOffsetMs };
-      push(ref(db, `reactions/${code}`), payload).catch(() => {});
+      try {
+        const payload = stripUndefined<ReactionBurst>({
+          ...rx,
+          id: uid('rx'),
+          timestamp: Date.now() + serverOffsetMs,
+        });
+        push(ref(db, `reactions/${code}`), payload).catch(() => {});
+      } catch {
+        // ignore
+      }
     },
 
     sendSignal(rawCode, sig) {
       const code = rawCode.toUpperCase();
-      const payload: WebRTCSignal = { ...sig, id: uid('sig'), timestamp: Date.now() + serverOffsetMs };
-      push(ref(db, `signals/${code}`), payload).catch(() => {});
+      try {
+        const payload = stripUndefined<WebRTCSignal>({
+          ...sig,
+          id: uid('sig'),
+          timestamp: Date.now() + serverOffsetMs,
+        });
+        push(ref(db, `signals/${code}`), payload).catch(() => {});
+      } catch {
+        // ignore
+      }
     },
 
     publishProctorSnapshot(rawCode, frame) {
       const code = rawCode.toUpperCase();
-      const payload: ProctorSnapshotFrame = { ...frame, updatedAt: Date.now() + serverOffsetMs };
-      // Overwrites a single node per player so RTDB storage NEVER bloats!
-      set(ref(db, `proctorSnapshots/${code}/${frame.matchId}/${frame.playerId}`), payload).catch(() => {});
+      try {
+        const payload = stripUndefined<ProctorSnapshotFrame>({
+          ...frame,
+          updatedAt: Date.now() + serverOffsetMs,
+        });
+        // Overwrites a single node per player so RTDB storage NEVER bloats!
+        set(ref(db, `proctorSnapshots/${code}/${frame.matchId}/${frame.playerId}`), payload).catch(() => {});
+      } catch {
+        // ignore
+      }
     },
 
     subscribeProctorSnapshots(rawCode, matchId, cb) {

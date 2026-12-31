@@ -105,13 +105,13 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
   );
   const availableMatches = useMemo(() => {
     if (!tournament) return [];
-    return Object.values(tournament.matches).filter((m) => m.moves.length > 0);
+    return Object.values(tournament.matches || {}).filter((m) => (m.moves || []).length > 0);
   }, [tournament]);
 
   const [selectedMatchId, setSelectedMatchId] = useState<string>(
     initialPgn
       ? 'custom'
-      : initialMatchId && tournament?.matches[initialMatchId]?.moves.length
+      : initialMatchId && (tournament?.matches?.[initialMatchId]?.moves || []).length
       ? initialMatchId
       : availableMatches[0]?.id || 'custom'
   );
@@ -170,7 +170,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     const out: Array<{ ply: number; san: string; from: string; to: string; color: Color; fen: string }> = [];
     const replay = new Chess();
     if (activeMatch) {
-      for (const m of activeMatch.moves) {
+      for (const m of activeMatch.moves || []) {
         try {
           const mv = replay.move({
             from: m.from,
@@ -302,9 +302,10 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
 
   // Make ANY alternative move on the board (creates/extends sandbox variation!)
   const handleExploreMove = (from: string, to: string, promotion?: string): boolean => {
-    const chess = new Chess(displayFen);
+    let chess: Chess;
     let moved;
     try {
+      chess = new Chess(displayFen);
       moved = chess.move({
         from,
         to,
@@ -351,7 +352,12 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
   /** Plays a UCI or SAN continuation starting from either current position or a specific base ply (e.g. clicking Best Move!) */
   const playEngineContinuation = (baseIdx: number, sanMoves: string[], startFromReal = false) => {
     const baseFen = startFromReal ? getGameFenAt(baseIdx) : displayFen;
-    const chess = new Chess(baseFen);
+    let chess: Chess;
+    try {
+      chess = new Chess(baseFen);
+    } catch {
+      return;
+    }
     const played: SandboxMove[] = startFromReal ? [] : sandboxMoves.slice(0, sandboxIdx + 1);
     for (const san of sanMoves) {
       try {
@@ -402,7 +408,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     try {
       const res = await runGameReview({
         pgnOrMoves: activeMatch
-          ? activeMatch.moves.map((m) => ({ from: m.from, to: m.to, promotion: m.promotion }))
+          ? (activeMatch.moves || []).map((m) => ({ from: m.from, to: m.to, promotion: m.promotion }))
           : customPgn,
         depth,
         variant: engineVariant,
@@ -747,7 +753,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  navigator.clipboard.writeText(exportPgn());
+                  navigator.clipboard?.writeText(exportPgn())?.catch(() => {});
                   setCopiedPgn(true);
                   setTimeout(() => setCopiedPgn(false), 1600);
                 }}
@@ -787,11 +793,14 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      if (sandboxMoves.length <= 1) exitSandbox();
+                      if (sandboxIdx <= 0 || sandboxMoves.length <= 1) exitSandbox();
                       else {
-                        const next = sandboxMoves.slice(0, Math.max(0, sandboxIdx));
-                        setSandboxMoves(next);
-                        setSandboxIdx(next.length - 1);
+                        const next = sandboxMoves.slice(0, sandboxIdx);
+                        if (next.length === 0) exitSandbox();
+                        else {
+                          setSandboxMoves(next);
+                          setSandboxIdx(next.length - 1);
+                        }
                       }
                     }}
                     className="btn-chess-secondary flex items-center gap-1 px-2.5 py-1 text-[11px]"
@@ -1064,7 +1073,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                               const moverId =
                                 currentMove.color === 'w' ? activeMatch.whiteId : activeMatch.blackId;
                               if (!moverId) return;
-                              await dispatch({
+                              const res = await dispatch({
                                 type: 'AWARD_BRILLIANT_MOVE',
                                 matchId: activeMatch.id,
                                 playerId: moverId,
@@ -1073,18 +1082,22 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                                 note: `${CLASSIFICATION_META[currentMove.classification].label}: ${currentMove.san}`,
                                 nominateForCash: !isFree,
                               });
+                              if (!res.ok) setError(res.error || 'Failed to save Brilliant award.');
                             }}
                             className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-teal-400/40 bg-teal-500/20 px-2.5 py-1.5 text-[11px] font-bold text-teal-200 hover:bg-teal-500/35"
                           >
                             <Sparkles className="h-3.5 w-3.5" />
                             {isFree
                               ? 'Award +1.0 Brilliant & Nominate Best Move'
-                              : `Award +1.0 Brilliant & Nominate (₹${tournament?.brilliancyPrizeAmount ?? 25})`}
+                              : `Award +1.0 Brilliant & Nominate (${tournament?.currencySymbol || '₹'}${tournament?.brilliancyPrizeAmount ?? 25})`}
                           </button>
                           {activeMatch.brilliantAward && (
                             <button
                               type="button"
-                              onClick={() => dispatch({ type: 'REMOVE_BRILLIANT_AWARD', matchId: activeMatch.id })}
+                              onClick={async () => {
+                                const res = await dispatch({ type: 'REMOVE_BRILLIANT_AWARD', matchId: activeMatch.id });
+                                if (!res.ok) setError(res.error || 'Failed to clear award.');
+                              }}
                               className="cursor-pointer text-[10px] font-semibold text-red-300 hover:underline"
                             >
                               Clear Award ({activeMatch.brilliantAward.san})

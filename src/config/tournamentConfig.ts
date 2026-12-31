@@ -76,7 +76,9 @@ export function getSavedRuntimeConfigOverrides(): Partial<TournamentRuntimeConfi
   try {
     const raw = localStorage.getItem(LS_RUNTIME_CFG);
     if (!raw) return {};
-    return JSON.parse(raw) as Partial<TournamentRuntimeConfig>;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Partial<TournamentRuntimeConfig>;
   } catch {
     return {};
   }
@@ -98,11 +100,14 @@ export function getEffectiveTournamentConfig(
   remote?: Partial<TournamentRuntimeConfig> | null
 ): TournamentRuntimeConfig {
   const local = getSavedRuntimeConfigOverrides();
-  const hostEmailSet = new Set<string>([
-    ...DEFAULT_TOURNAMENT_CONFIG.hostEmails.map(normalizeEmail),
-    ...(local.hostEmails || []).map(normalizeEmail),
-    ...(remote?.hostEmails || []).map(normalizeEmail),
-  ].filter(Boolean));
+  // SECURITY: Never trust local.hostEmails from localStorage (prevents client-side Host escalation / ban bypass).
+  const remoteHostEmails = Array.isArray(remote?.hostEmails) ? remote!.hostEmails : [];
+  const hostEmailSet = new Set<string>(
+    [
+      ...DEFAULT_TOURNAMENT_CONFIG.hostEmails.map(normalizeEmail),
+      ...remoteHostEmails.map(normalizeEmail),
+    ].filter(Boolean)
+  );
 
   const isFreeTournament =
     remote?.isFreeTournament ??
@@ -129,6 +134,9 @@ export function getEffectiveTournamentConfig(
       DEFAULT_TOURNAMENT_CONFIG.brilliancyPrizeAmount
   );
 
+  const pickStr = (r: string | undefined, l: string | undefined, d: string): string =>
+    r !== undefined ? r.trim() : l !== undefined ? l.trim() : d;
+
   return {
     ...DEFAULT_TOURNAMENT_CONFIG,
     ...local,
@@ -139,28 +147,32 @@ export function getEffectiveTournamentConfig(
     datesLabel: (remote?.datesLabel || local.datesLabel || DEFAULT_TOURNAMENT_CONFIG.datesLabel).trim(),
     startIso: remote?.startIso || local.startIso || DEFAULT_TOURNAMENT_CONFIG.startIso,
     endIso: remote?.endIso || local.endIso || DEFAULT_TOURNAMENT_CONFIG.endIso,
-    googleFormUrl: (
-      remote?.googleFormUrl?.trim() ||
-      local.googleFormUrl?.trim() ||
+    googleFormUrl: pickStr(
+      remote?.googleFormUrl,
+      local.googleFormUrl,
       DEFAULT_TOURNAMENT_CONFIG.googleFormUrl
-    ).trim(),
-    appsScriptUrl: (
-      remote?.appsScriptUrl?.trim() ||
-      local.appsScriptUrl?.trim() ||
+    ),
+    appsScriptUrl: pickStr(
+      remote?.appsScriptUrl,
+      local.appsScriptUrl,
       DEFAULT_TOURNAMENT_CONFIG.appsScriptUrl
-    ).trim(),
+    ),
     hostEmails: Array.from(hostEmailSet),
     isFreeTournament: Boolean(isFreeTournament),
     registrationOpen: Boolean(registrationOpen),
-    entryFeePaid: isFreeTournament ? 0 : Number.isFinite(rawFee) && rawFee >= 0 ? rawFee : 50,
+    entryFeePaid: isFreeTournament
+      ? 0
+      : Number.isFinite(rawFee) && rawFee > 0
+      ? rawFee
+      : 50,
     brilliancyUnlockPaidCount: isFreeTournament
       ? 0
-      : Number.isFinite(rawUnlock) && rawUnlock >= 0
+      : Number.isFinite(rawUnlock) && rawUnlock > 0
       ? rawUnlock
       : 7,
     brilliancyPrizeAmount: isFreeTournament
       ? 0
-      : Number.isFinite(rawBrilPrize) && rawBrilPrize >= 0
+      : Number.isFinite(rawBrilPrize) && rawBrilPrize > 0
       ? rawBrilPrize
       : 25,
     roundRobinLegs: (

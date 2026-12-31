@@ -115,7 +115,11 @@ export async function signInWithEmail(email: string, password: string): Promise<
       displayName: cleanEmail.split('@')[0],
       provider: 'local',
     };
-    localStorage.setItem(LS_LOCAL_USER, JSON.stringify(localUser));
+    try {
+      localStorage.setItem(LS_LOCAL_USER, JSON.stringify(localUser));
+    } catch {
+      return { ok: false, error: 'Browser storage is blocked or full.' };
+    }
     window.dispatchEvent(new Event('nyca-local-auth'));
     return { ok: true };
   }
@@ -147,7 +151,11 @@ export async function registerWithEmail(
       displayName: cleanName,
       provider: 'local',
     };
-    localStorage.setItem(LS_LOCAL_USER, JSON.stringify(localUser));
+    try {
+      localStorage.setItem(LS_LOCAL_USER, JSON.stringify(localUser));
+    } catch {
+      return { ok: false, error: 'Browser storage is blocked or full.' };
+    }
     window.dispatchEvent(new Event('nyca-local-auth'));
     return { ok: true };
   }
@@ -156,6 +164,13 @@ export async function registerWithEmail(
     const cred = await createUserWithEmailAndPassword(bundle.auth, cleanEmail, password);
     if (cleanName) {
       await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
+      if (bundle.firestore) {
+        await setDoc(
+          doc(bundle.firestore, 'users', cred.user.uid),
+          { displayName: cleanName, email: cleanEmail, uid: cred.user.uid, lastSeenAt: Date.now() },
+          { merge: true }
+        ).catch(() => {});
+      }
     }
     return { ok: true };
   } catch (err) {

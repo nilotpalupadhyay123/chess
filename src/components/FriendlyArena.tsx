@@ -131,6 +131,8 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
   const [selectedOpponent, setSelectedOpponent] = useState<string>('');
   const [baseMin, setBaseMin] = useState(5);
   const [incSec, setIncSec] = useState(3);
+  const [baseMinText, setBaseMinText] = useState('5');
+  const [incSecText, setIncSecText] = useState('3');
   const [colorPref, setColorPref] = useState<'random' | 'w' | 'b'>('random');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -158,7 +160,9 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
   }, [initialRoomCode]);
 
   useEffect(() => {
-    if (!selectedOpponent && opponents.length > 0) {
+    if (opponents.length === 0) {
+      if (selectedOpponent) setSelectedOpponent('');
+    } else if (!selectedOpponent || !opponents.some((m) => m.email === selectedOpponent)) {
       setSelectedOpponent(opponents[0].email);
     }
   }, [opponents, selectedOpponent]);
@@ -606,8 +610,12 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
                     type="button"
                     onClick={() =>
                       isRoomView
-                        ? respondRoomDraw(activeRoom!.roomCode, roomPlayerId, true, getServerNow)
-                        : respondFriendlyDraw(tournamentCode, activeGame!.id, myEmail, true, getServerNow)
+                        ? respondRoomDraw(activeRoom!.roomCode, roomPlayerId, true, getServerNow).then((r) => {
+                            if (!r.ok) flash(r.error || 'Could not accept draw.', 'err');
+                          })
+                        : respondFriendlyDraw(tournamentCode, activeGame!.id, myEmail, true, getServerNow).then((r) => {
+                            if (!r.ok) flash(r.error || 'Could not accept draw.', 'err');
+                          })
                     }
                     className="cursor-pointer rounded-lg bg-emerald-500 px-2.5 py-1 font-bold text-white"
                   >
@@ -617,8 +625,12 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
                     type="button"
                     onClick={() =>
                       isRoomView
-                        ? respondRoomDraw(activeRoom!.roomCode, roomPlayerId, false, getServerNow)
-                        : respondFriendlyDraw(tournamentCode, activeGame!.id, myEmail, false, getServerNow)
+                        ? respondRoomDraw(activeRoom!.roomCode, roomPlayerId, false, getServerNow).then((r) => {
+                            if (!r.ok) flash(r.error || 'Could not decline draw.', 'err');
+                          })
+                        : respondFriendlyDraw(tournamentCode, activeGame!.id, myEmail, false, getServerNow).then((r) => {
+                            if (!r.ok) flash(r.error || 'Could not decline draw.', 'err');
+                          })
                     }
                     className="cursor-pointer rounded-lg bg-white/10 px-2.5 py-1 font-bold text-slate-200"
                   >
@@ -634,8 +646,12 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
                   type="button"
                   onClick={() =>
                     isRoomView
-                      ? offerRoomDraw(activeRoom!.roomCode, roomPlayerId, getServerNow)
-                      : offerFriendlyDraw(tournamentCode, activeGame!.id, myEmail, getServerNow)
+                      ? offerRoomDraw(activeRoom!.roomCode, roomPlayerId, getServerNow).then((r) => {
+                          if (!r.ok) flash(r.error || 'Could not offer draw.', 'err');
+                        })
+                      : offerFriendlyDraw(tournamentCode, activeGame!.id, myEmail, getServerNow).then((r) => {
+                          if (!r.ok) flash(r.error || 'Could not offer draw.', 'err');
+                        })
                   }
                   className="btn-chess-secondary inline-flex flex-1 items-center justify-center gap-1.5 px-3 py-2 text-xs"
                 >
@@ -646,10 +662,12 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
                   <div className="flex flex-1 gap-1.5">
                     <button
                       type="button"
-                      onClick={() => {
-                        if (isRoomView) resignFriendlyRoom(activeRoom!.roomCode, roomPlayerId, getServerNow);
-                        else resignFriendlyGame(tournamentCode, activeGame!.id, myEmail, getServerNow);
+                      onClick={async () => {
+                        const r = isRoomView
+                          ? await resignFriendlyRoom(activeRoom!.roomCode, roomPlayerId, getServerNow)
+                          : await resignFriendlyGame(tournamentCode, activeGame!.id, myEmail, getServerNow);
                         setResignConfirm(false);
+                        if (!r.ok) flash(r.error || 'Could not resign.', 'err');
                       }}
                       className="btn-chess-danger flex-1 py-2 text-xs"
                     >
@@ -684,7 +702,7 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
                     onClick={() => {
                       if (isRoomView) {
                         rematchFriendlyRoom(activeRoom!.roomCode, roomPlayerId, getServerNow).then((r) => {
-                          if (!r.ok && r.error) flash(r.error, 'err');
+                          if (!r.ok) flash(r.error || 'Rematch failed.', 'err');
                           else flash('Rematch started (colors swapped)!');
                         });
                       } else {
@@ -829,7 +847,7 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
                 <button
                   key={p.label}
                   type="button"
-                  onClick={() => { setBaseMin(p.min); setIncSec(p.inc); }}
+                  onClick={() => { setBaseMin(p.min); setIncSec(p.inc); setBaseMinText(String(p.min)); setIncSecText(String(p.inc)); }}
                   className={`cursor-pointer rounded-lg border px-2 py-1 font-mono-tabular text-[11px] font-bold ${
                     baseMin === p.min && incSec === p.inc
                       ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
@@ -972,8 +990,17 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
                       type="number"
                       min={1}
                       max={120}
-                      value={baseMin}
-                      onChange={(e) => setBaseMin(Math.max(1, Math.min(120, Number(e.target.value) || 5)))}
+                      value={baseMinText}
+                      onChange={(e) => {
+                        setBaseMinText(e.target.value);
+                        const n = Number(e.target.value);
+                        if (Number.isFinite(n) && n >= 1) setBaseMin(Math.min(120, Math.round(n)));
+                      }}
+                      onBlur={() => {
+                        const clamped = Math.max(1, Math.min(120, Math.round(Number(baseMinText) || 5)));
+                        setBaseMin(clamped);
+                        setBaseMinText(String(clamped));
+                      }}
                       className="font-mono-tabular w-full rounded-lg border border-white/12 bg-[#0e1117] px-2.5 py-1.5 text-white"
                     />
                   </div>
@@ -983,8 +1010,17 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
                       type="number"
                       min={0}
                       max={60}
-                      value={incSec}
-                      onChange={(e) => setIncSec(Math.max(0, Math.min(60, Number(e.target.value) || 0)))}
+                      value={incSecText}
+                      onChange={(e) => {
+                        setIncSecText(e.target.value);
+                        const n = Number(e.target.value);
+                        if (Number.isFinite(n) && n >= 0) setIncSec(Math.min(60, Math.round(n)));
+                      }}
+                      onBlur={() => {
+                        const clamped = Math.max(0, Math.min(60, Math.round(Number(incSecText) || 0)));
+                        setIncSec(clamped);
+                        setIncSecText(String(clamped));
+                      }}
                       className="font-mono-tabular w-full rounded-lg border border-white/12 bg-[#0e1117] px-2.5 py-1.5 text-white"
                     />
                   </div>
@@ -1031,7 +1067,10 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => respondFriendlyChallenge(tournamentCode, g.id, myEmail, 'decline', getServerNow)}
+                        onClick={async () => {
+                          const r = await respondFriendlyChallenge(tournamentCode, g.id, myEmail, 'decline', getServerNow);
+                          if (!r.ok) flash(r.error || 'Could not decline.', 'err');
+                        }}
                         className="btn-chess-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs text-red-300"
                       >
                         <X className="h-3.5 w-3.5" /> Decline
@@ -1055,7 +1094,10 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
                     </span>
                     <button
                       type="button"
-                      onClick={() => respondFriendlyChallenge(tournamentCode, g.id, myEmail, 'cancel', getServerNow)}
+                      onClick={async () => {
+                        const r = await respondFriendlyChallenge(tournamentCode, g.id, myEmail, 'cancel', getServerNow);
+                        if (!r.ok) flash(r.error || 'Could not cancel.', 'err');
+                      }}
                       className="cursor-pointer rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-bold text-slate-300 hover:text-white"
                     >
                       Cancel

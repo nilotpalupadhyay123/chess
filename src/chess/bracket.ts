@@ -126,16 +126,16 @@ function makeMatchBase(opts: {
     id: opts.id,
     tournamentId: opts.tournamentId,
     stage: opts.stage,
-    leg: opts.leg,
+    ...(opts.leg !== undefined ? { leg: opts.leg } : {}),
     round: opts.round,
     roundName: opts.roundName,
     position: opts.position,
-    isThirdPlace: opts.isThirdPlace,
-    isFinal: opts.isFinal,
-    isSemifinal: opts.isSemifinal,
+    isThirdPlace: Boolean(opts.isThirdPlace),
+    isFinal: Boolean(opts.isFinal),
+    isSemifinal: Boolean(opts.isSemifinal),
     seriesId: opts.seriesId || null,
-    seriesGame: opts.seriesGame,
-    seriesBestOf: opts.seriesBestOf,
+    ...(opts.seriesGame !== undefined ? { seriesGame: opts.seriesGame } : {}),
+    ...(opts.seriesBestOf !== undefined ? { seriesBestOf: opts.seriesBestOf } : {}),
     nextMatchId: opts.nextMatchId || null,
     nextSlot: opts.nextSlot || null,
     loserNextMatchId: opts.loserNextMatchId || null,
@@ -273,15 +273,15 @@ export function generateBergerRoundRobin(opts: {
     slots.splice(0, slots.length, fixed, ...tail);
   }
 
-  // Balance pass: flip any pairing (W, B) where whiteBalance(W) - whiteBalance(B) >= 2
-  // Guarantees every player is within ±1 of an exact 50/50 White/Black split!
+  // Balance pass: flip any pairing (W, B) where whiteBalance(W) - whiteBalance(B) > 2
+  // Guarantees every player is within ±1 of an exact 50/50 White/Black split without oscillating!
   const flatPairs = leg1Pairings.flat();
   for (let iter = 0; iter < 120; iter++) {
     let improved = false;
     for (const pair of flatPairs) {
       const balW = colorBalance.get(pair.white.id) || 0;
       const balB = colorBalance.get(pair.black.id) || 0;
-      if (balW - balB >= 2) {
+      if (balW - balB > 2) {
         const tmp = pair.white;
         pair.white = pair.black;
         pair.black = tmp;
@@ -378,7 +378,7 @@ export function computePlayoffSeriesSummary(
     if (m.winnerId) {
       if (playerAId && m.winnerId === playerAId) scoreA += 1;
       else if (playerBId && m.winnerId === playerBId) scoreB += 1;
-    } else if (m.endReason !== 'bye') {
+    } else if (m.endReason !== 'bye' && m.endReason !== 'disqualification' && m.endReason !== 'forfeit') {
       if (playerAId) scoreA += 0.5;
       if (playerBId) scoreB += 0.5;
     }
@@ -670,6 +670,7 @@ export function recomputeTournamentStandings(t: Tournament): Tournament {
   const allLeagueDone = leagueMatches.length > 0 && leagueMatches.every((m) => m.status === 'finished');
 
   // Evaluate Best-of-N playoff series & populate Final / 3rd Place slots without overwriting agreed clocks
+  const pMap = new Map((t.players || []).map((p) => [p.id, p]));
   const sf1Series = computePlayoffSeriesSummary(t.matches || {}, 'pf_sf_1');
   const sf2Series = computePlayoffSeriesSummary(t.matches || {}, 'pf_sf_2');
   const finalSeriesBefore = computePlayoffSeriesSummary(t.matches || {}, 'pf_final');
@@ -680,7 +681,7 @@ export function recomputeTournamentStandings(t: Tournament): Tournament {
     slot: 'A' | 'B',
     playerId: string | null
   ) => {
-    if (!targetSeries || !playerId) return;
+    if (!targetSeries) return;
     for (const gm of targetSeries.matches) {
       if (gm.status !== 'pending' || gm.moves.length > 0) continue;
       const gNum = gm.seriesGame ?? 1;
@@ -690,13 +691,67 @@ export function recomputeTournamentStandings(t: Tournament): Tournament {
     }
   };
 
-  if (sf1Series?.clinched && sf1Series.winnerId) {
-    assignSeriesSlot(finalSeriesBefore, 'A', sf1Series.winnerId);
-    if (sf1Series.loserId) assignSeriesSlot(thirdSeriesBefore, 'A', sf1Series.loserId);
+  const resolveSafeAdvancement = (series: PlayoffSeriesSummary | null) => {
+    if (!series?.clinched || !series.winnerId) return null;
+    const winBanned = isPlayerBannedOrDQ(pMap.get(series.winnerId), t);
+    const loseBanned = series.loserId ? isPlayerBannedOrDQ(pMap.get(series.loserId), t) : true;
+    if (!winBanned) {
+      return {
+        finalistId: series.winnerId,
+        thirdId: series.loserId && !loseBanned ? series.loserId : null,
+      };
+    }
+    // Disqualified SF winner cannot advance into the Grand Final; promote non-banned SF opponent instead
+    return {
+      finalistId: series.loserId && !loseBanned ? series.loserId : null,
+      thirdId: null,
+    };
+  };
+
+  const sf1Adv = resolveSafeAdvancement(sf1Series);
+  if (sf1Adv) {
+    assignSeriesSlot(finalSeriesBefore, 'A', sf1Adv.finalistId);
+    assignSeriesSlot(thirdSeriesBefore, 'A', sf1Adv.thirdId);
   }
-  if (sf2Series?.clinched && sf2Series.winnerId) {
-    assignSeriesSlot(finalSeriesBefore, 'B', sf2Series.winnerId);
-    if (sf2Series.loserId) assignSeriesSlot(thirdSeriesBefore, 'B', sf2Series.loserId);
+  const sf2Adv = resolveSafeAdvancement(sf2Series);
+  if (sf2Adv) {
+    assignSeriesSlot(finalSeriesBefore, 'B', sf2Adv.finalistId);
+    assignSeriesSlot(thirdSeriesBefore, 'B', sf2Adv.thirdId);
+  }
+
+  // Prevent 3rd-place soft-lock when one or both losers are already banned/DQ
+  if (thirdSeriesBefore) {
+    for (const gm of thirdSeriesBefore.matches) {
+      if (gm.status !== 'pending' && gm.status !== 'waiting') continue;
+      if (!gm.whiteId || !gm.blackId) continue;
+      const wBan = isPlayerBannedOrDQ(pMap.get(gm.whiteId), t);
+      const bBan = isPlayerBannedOrDQ(pMap.get(gm.blackId), t);
+      if (wBan && !bBan) {
+        gm.status = 'finished';
+        gm.winnerId = gm.blackId;
+        gm.winnerColor = 'b';
+        gm.endReason = 'disqualification';
+        gm.resultText = '0-1 (DQ)';
+        gm.endedAt = gm.endedAt || Date.now();
+        gm.lastMoveAt = null;
+      } else if (bBan && !wBan) {
+        gm.status = 'finished';
+        gm.winnerId = gm.whiteId;
+        gm.winnerColor = 'w';
+        gm.endReason = 'disqualification';
+        gm.resultText = '1-0 (DQ)';
+        gm.endedAt = gm.endedAt || Date.now();
+        gm.lastMoveAt = null;
+      } else if (wBan && bBan) {
+        gm.status = 'finished';
+        gm.winnerId = null;
+        gm.winnerColor = null;
+        gm.endReason = 'disqualification';
+        gm.resultText = 'DQ';
+        gm.endedAt = gm.endedAt || Date.now();
+        gm.lastMoveAt = null;
+      }
+    }
   }
 
   const finalSeries = computePlayoffSeriesSummary(t.matches || {}, 'pf_final');

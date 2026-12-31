@@ -171,6 +171,12 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   const drawTapOriginRef = useRef<string | null>(null);
 
   React.useEffect(() => {
+    setPromotionPending(null);
+    setDragState(null);
+    setSelected(null);
+  }, [fen, interactive]);
+
+  React.useEffect(() => {
     if (clearArrowsSignal > 0) {
       setUserArrows([]);
       setUserHighlights({});
@@ -439,7 +445,14 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
         }
         // In drawMode allow tap-tap arrow drawing (tap origin -> tap target), or highlight same square
         if (!isRight && drawTapOriginRef.current && drawTapOriginRef.current !== fromSq) {
-          toggleArrow(drawTapOriginRef.current, fromSq, color);
+          const origin = drawTapOriginRef.current;
+          toggleArrow(origin, fromSq, color);
+          setUserHighlights((prev) => {
+            if (!prev[origin]) return prev;
+            const next = { ...prev };
+            delete next[origin];
+            return next;
+          });
           drawTapOriginRef.current = null;
           return;
         }
@@ -484,6 +497,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
         className="chess-board-no-select relative grid aspect-square w-full grid-cols-8 grid-rows-8 overflow-hidden rounded-[6px] shadow-[0_12px_36px_rgba(0,0,0,0.45)]"
         onPointerMove={handleBoardPointerMove}
         onPointerUp={handleBoardPointerUp}
+        onPointerCancel={handleBoardPointerUp}
         onContextMenu={(e) => e.preventDefault()}
       >
         {renderedRanks.map((rank, rIdx) =>

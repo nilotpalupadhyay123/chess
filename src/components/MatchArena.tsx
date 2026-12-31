@@ -198,13 +198,17 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const [proctorError, setProctorError] = useState('');
   const [suspicionLocal, setSuspicionLocal] = useState(0);
 
+  const matchMoves = useMemo(() => match.moves || [], [match.moves]);
+  const matchIntegrityEvents = match.integrityEvents || [];
+  const proctorStatusesMap = tournament.proctorStatuses || {};
+
   const broadcasterRef = useRef<PlayerProctorBroadcaster | null>(null);
   const tabSwitchCountRef = useRef(0);
   const blurCountRef = useRef(0);
   const awayStartRef = useRef<number | null>(null);
   const totalAwayMsRef = useRef(0);
   const lastProcessedSignalRef = useRef<Set<string>>(new Set());
-  const prevPlyRef = useRef(match.moves.length);
+  const prevPlyRef = useRef(matchMoves.length);
   const prevStatusRef = useRef(match.status);
   const lowTimeBeepedRef = useRef(false);
   const timeoutClaimedRef = useRef(false);
@@ -229,8 +233,24 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const proctorReady = screenOk && cameraOk && !blockedNotMonitor;
 
   const myProctorStatus: ProctorStatus | undefined = myId
-    ? tournament.proctorStatuses[`${match.id}:${myId}`]
+    ? (tournament.proctorStatuses || {})[`${match.id}:${myId}`]
     : undefined;
+
+  // Refs mirrored on every render so async track.onended / telemetry / interval handlers never read stale state!
+  const matchStatusRef = useRef(match.status);
+  matchStatusRef.current = match.status;
+  const movesLenRef = useRef((match.moves || []).length);
+  movesLenRef.current = (match.moves || []).length;
+  const suspicionRef = useRef(suspicionLocal);
+  suspicionRef.current = suspicionLocal;
+  const displaySurfaceRef = useRef(displaySurface);
+  displaySurfaceRef.current = displaySurface;
+  const blockedNotMonitorRef = useRef(blockedNotMonitor);
+  blockedNotMonitorRef.current = blockedNotMonitor;
+  const myWarningRef = useRef<string | null>(myProctorStatus?.warningMessage || null);
+  myWarningRef.current = myProctorStatus?.warningMessage || null;
+  const myReadyRef = useRef(playerColor === 'w' ? match.whiteReady : match.blackReady);
+  myReadyRef.current = playerColor === 'w' ? match.whiteReady : match.blackReady;
 
   const allMatches = useMemo(() => Object.values(tournament.matches || {}), [tournament.matches]);
   const whiteTrust = useMemo(
@@ -274,7 +294,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
 
   // Auto-claim timeout when either player's independent clock hits 0 (participants/Host only, with retry on blip)
   useEffect(() => {
-    if (match.status !== 'live' || match.moves.length === 0) {
+    if (match.status !== 'live' || matchMoves.length === 0) {
       timeoutClaimedRef.current = false;
       return;
     }
@@ -289,7 +309,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
         }
       });
     }
-  }, [clocks.w, clocks.b, match.status, match.moves.length, match.id, isActiveParticipant, isHost, dispatch]);
+  }, [clocks.w, clocks.b, match.status, matchMoves.length, match.id, isActiveParticipant, isHost, dispatch]);
 
   // Low-time beep
   useEffect(() => {
@@ -312,8 +332,8 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     }
     prevStatusRef.current = match.status;
 
-    if (match.moves.length > prevPlyRef.current) {
-      const last = match.moves[match.moves.length - 1];
+    if (matchMoves.length > prevPlyRef.current) {
+      const last = matchMoves[matchMoves.length - 1];
       if (last.san.includes('#') || last.san.includes('+')) playCheckSound();
       else if (last.san.includes('=')) playPromoteSound();
       else if (last.san === 'O-O' || last.san === 'O-O-O') playCastleSound();
@@ -322,8 +342,8 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       setViewPly(null);
       moveListEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
-    prevPlyRef.current = match.moves.length;
-  }, [match.moves.length, match.status, match.moves]);
+    prevPlyRef.current = matchMoves.length;
+  }, [matchMoves.length, match.status, matchMoves]);
 
   // Host warning alert sound
   const prevWarningRef = useRef<string | null | undefined>(null);
@@ -340,8 +360,8 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     if (match.turn !== playerColor || premoves.length === 0) return;
 
     const [nextPm, ...rest] = premoves;
-    const chess = new Chess(match.fen);
     try {
+      const chess = new Chess(match.fen);
       const legal = chess.move({
         from: nextPm.from,
         to: nextPm.to,
@@ -499,19 +519,19 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       playerId: myId,
       matchId: match.id,
       screenActive: Boolean(screenStreamRef.current?.getVideoTracks().some((t) => t.readyState === 'live')),
-      displaySurface,
+      displaySurface: displaySurfaceRef.current,
       cameraActive: Boolean(cameraStreamRef.current?.getVideoTracks().some((t) => t.readyState === 'live')),
       tabVisible: !document.hidden,
       fullscreen: Boolean(document.fullscreenElement),
       tabSwitchCount: tabSwitchCountRef.current,
       blurCount: blurCountRef.current,
       totalAwayMs: totalAwayMsRef.current,
-      suspicionPoints: suspicionLocal,
-      ready: playerColor === 'w' ? match.whiteReady : match.blackReady,
+      suspicionPoints: suspicionRef.current,
+      ready: myReadyRef.current,
       updatedAt: Date.now(),
       online: true,
-      warningMessage: myProctorStatus?.warningMessage || null,
-      blockedReason: blockedNotMonitor ? 'Entire screen required — single tab/window blocked.' : null,
+      warningMessage: myWarningRef.current,
+      blockedReason: blockedNotMonitorRef.current ? 'Entire screen required — single tab/window blocked.' : null,
       ...overrides,
     };
     dispatch({ type: 'UPDATE_PROCTOR_STATUS', status });
@@ -547,7 +567,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
           message,
           suspicionDelta,
           timestamp: Date.now(),
-          ply: match.moves.length,
+          ply: movesLenRef.current,
         },
       });
     };
@@ -650,10 +670,10 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
             message: `Blocked single-${res.displaySurface} share attempt (+25 suspicion pts)`,
             suspicionDelta: 25,
             timestamp: Date.now(),
-            ply: match.moves.length,
+            ply: movesLenRef.current,
           },
         });
-        if (match.status === 'live') {
+        if (matchStatusRef.current === 'live') {
           await dispatch({
             type: 'PAUSE_MATCH',
             matchId: match.id,
@@ -701,10 +721,10 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
               message: 'Stopped sharing Entire Screen mid-match (+30 suspicion pts)',
               suspicionDelta: 30,
               timestamp: Date.now(),
-              ply: match.moves.length,
+              ply: movesLenRef.current,
             },
           });
-          if (match.status === 'live') {
+          if (matchStatusRef.current === 'live') {
             dispatch({
               type: 'PAUSE_MATCH',
               matchId: match.id,
@@ -745,7 +765,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
               message: 'Webcam disconnected mid-match (+20 suspicion pts)',
               suspicionDelta: 20,
               timestamp: Date.now(),
-              ply: match.moves.length,
+              ply: movesLenRef.current,
             },
           });
           pushProctorStatus({ cameraActive: false });
@@ -777,18 +797,18 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   };
 
   // Board display
-  const shownFen = viewPly === null ? match.fen : match.moves[viewPly]?.fen || match.fen;
+  const shownFen = viewPly === null ? match.fen : matchMoves[viewPly]?.fen || match.fen;
   const lastMoveObj =
     viewPly === null
-      ? match.moves.length
-        ? { from: match.moves[match.moves.length - 1].from, to: match.moves[match.moves.length - 1].to }
+      ? matchMoves.length
+        ? { from: matchMoves[matchMoves.length - 1].from, to: matchMoves[matchMoves.length - 1].to }
         : null
-      : viewPly >= 0 && match.moves[viewPly]
-      ? { from: match.moves[viewPly].from, to: match.moves[viewPly].to }
+      : viewPly >= 0 && matchMoves[viewPly]
+      ? { from: matchMoves[viewPly].from, to: matchMoves[viewPly].to }
       : null;
 
   const mat = useMemo(() => getMaterialDiff(shownFen), [shownFen]);
-  const opening = useMemo(() => detectOpening(match.moves.map((m) => m.san)), [match.moves]);
+  const opening = useMemo(() => detectOpening(matchMoves.map((m) => m.san)), [matchMoves]);
 
   const topColor: Color = orientation === 'w' ? 'b' : 'w';
   const bottomColor: Color = orientation;
@@ -807,9 +827,17 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
 
   const rawMatchChat = chatMessages.filter((c) => c.matchId === match.id);
   const hideSpectatorComms = isActiveParticipant && match.status !== 'finished';
-  // Fair Play Isolation: active players NEVER see spectator chat or spectator reaction bursts while playing!
+  // Fair Play Isolation: active players ONLY see Host + the two match participants (NEVER third-party roster spectators!)
+  const participantEmails = new Set(
+    [whitePlayer?.email, blackPlayer?.email].map((e) => (e || '').trim().toLowerCase()).filter(Boolean)
+  );
   const matchChat = hideSpectatorComms
-    ? rawMatchChat.filter((c) => c.senderRole === 'host' || c.senderRole === 'player')
+    ? rawMatchChat.filter((c) => {
+        if (c.senderRole === 'host') return true;
+        if (c.senderRole !== 'player') return false;
+        const em = (c.senderEmail || '').trim().toLowerCase();
+        return Boolean(em && participantEmails.has(em));
+      })
     : rawMatchChat;
   const matchReactions = hideSpectatorComms
     ? []
@@ -825,7 +853,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     adv: number
   ) => {
     const lowTime = clockMs < 20_000;
-    const pStatus = player ? tournament.proctorStatuses[`${match.id}:${player.id}`] : undefined;
+    const pStatus = player ? (tournament.proctorStatuses || {})[`${match.id}:${player.id}`] : undefined;
     const baseMin = Math.round(
       ((color === 'w' ? match.whiteBaseMs : match.blackBaseMs) || 600_000) / 60_000
     );
@@ -895,7 +923,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     if (!player) return null;
     const remote = isHost ? hostRemoteStreams[player.id] : null;
     const snap = snapshots[player.id];
-    const st = tournament.proctorStatuses[`${match.id}:${player.id}`];
+    const st = proctorStatusesMap[`${match.id}:${player.id}`];
     const frameAgeSec = snap ? Math.max(0, Math.round((Date.now() - snap.updatedAt) / 1000)) : null;
 
     return (
@@ -989,8 +1017,8 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   }
 
   const moveRows: Array<{ num: number; w?: MatchGame['moves'][0]; b?: MatchGame['moves'][0] }> = [];
-  for (let i = 0; i < match.moves.length; i += 2) {
-    moveRows.push({ num: Math.floor(i / 2) + 1, w: match.moves[i], b: match.moves[i + 1] });
+  for (let i = 0; i < matchMoves.length; i += 2) {
+    moveRows.push({ num: Math.floor(i / 2) + 1, w: matchMoves[i], b: matchMoves[i + 1] });
   }
 
   const showProctorGate =
@@ -1015,7 +1043,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     isActiveParticipant &&
     match.status === 'live' &&
     tournament.allowTakebacks &&
-    match.moves.some((mv) => mv.color === playerColor);
+    matchMoves.some((mv) => mv.color === playerColor);
 
   return (
     <div className="space-y-3">
@@ -1382,7 +1410,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                       <div>
                         <h3 className="text-base font-extrabold text-white">Pre-Match Fair Play Gate</h3>
                         <p className="text-[11px] text-slate-400">
-                          Mode: <span className="font-bold capitalize text-emerald-300">{match.proctorPolicy.replace('-', ' ')}</span>
+                          Mode: <span className="font-bold capitalize text-emerald-300">{(match.proctorPolicy || 'strict').replace('-', ' ')}</span>
                         </p>
                       </div>
                     </div>
@@ -1499,7 +1527,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                     </div>
 
                     <div className="mt-4 flex flex-col gap-2">
-                      {match.moves.length > 0 && (
+                      {matchMoves.length > 0 && (
                         <button
                           type="button"
                           onClick={() => onReviewGame(match.id)}
@@ -1595,7 +1623,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
             {[
               { id: 'moves' as const, label: 'Moves' },
               { id: 'chat' as const, label: `Chat (${matchChat.length})` },
-              { id: 'info' as const, label: `Fair Play (${match.integrityEvents.length})` },
+              { id: 'info' as const, label: `Fair Play (${matchIntegrityEvents.length})` },
             ].map((t) => (
               <button
                 key={t.id}
@@ -1614,7 +1642,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
 
           {sidebarTab === 'moves' && (
             <div className="flex-1 overflow-y-auto p-3">
-              {match.moves.length === 0 ? (
+              {matchMoves.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center py-10 text-center text-xs text-slate-500">
                   {match.status === 'live'
                     ? 'White to make move 1. Clock starts ticking after move 1.'
@@ -1635,7 +1663,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                         onClick={() => row.w && setViewPly(row.w.ply - 1)}
                         className={`cursor-pointer rounded px-2 py-0.5 text-left font-bold ${
                           viewPly === (row.w?.ply ?? -9) - 1 ||
-                          (viewPly === null && row.w?.ply === match.moves.length)
+                          (viewPly === null && row.w?.ply === matchMoves.length)
                             ? 'bg-emerald-500/25 text-white'
                             : 'text-slate-200 hover:bg-white/10'
                         }`}
@@ -1648,7 +1676,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                         className={`cursor-pointer rounded px-2 py-0.5 text-left font-bold ${
                           row.b &&
                           (viewPly === row.b.ply - 1 ||
-                            (viewPly === null && row.b.ply === match.moves.length))
+                            (viewPly === null && row.b.ply === matchMoves.length))
                             ? 'bg-emerald-500/25 text-white'
                             : 'text-slate-200 hover:bg-white/10'
                         }`}
@@ -1769,7 +1797,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                 ]
                   .filter((x) => x.p)
                   .map(({ p, trust }) => {
-                    const st = tournament.proctorStatuses[`${match.id}:${p!.id}`];
+                    const st = proctorStatusesMap[`${match.id}:${p!.id}`];
                     return (
                       <div key={p!.id} className="mb-2 space-y-1 border-b border-white/5 pb-2 last:mb-0 last:border-0 last:pb-0">
                         <div className="flex items-center justify-between gap-2">
@@ -1792,13 +1820,13 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
 
               <div className="rounded-xl bg-[#131720] p-3">
                 <div className="mb-2 font-extrabold text-white">
-                  Integrity Log ({match.integrityEvents.length})
+                  Integrity Log ({matchIntegrityEvents.length})
                 </div>
-                {match.integrityEvents.length === 0 ? (
+                {matchIntegrityEvents.length === 0 ? (
                   <div className="text-emerald-400">Clean match — zero violations logged.</div>
                 ) : (
                   <div className="space-y-1.5">
-                    {[...match.integrityEvents].reverse().slice(0, 25).map((ev) => (
+                    {[...matchIntegrityEvents].reverse().slice(0, 25).map((ev) => (
                       <div
                         key={ev.id}
                         className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
@@ -1882,7 +1910,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                 </>
               )}
 
-              {match.moves.length > 0 && (
+              {matchMoves.length > 0 && (
                 <>
                   <button
                     type="button"

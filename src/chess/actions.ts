@@ -1,5 +1,6 @@
 import { Chess } from 'chess.js';
 import {
+  computePlayoffSeriesSummary,
   START_FEN,
   advanceMatchWinner,
   createPlayer,
@@ -387,7 +388,7 @@ export function applyTournamentAction(
       const name = action.name.trim();
       const email = normalizeEmail(action.email);
       if (!name || !email) return { tournament: current, error: 'Name and registered Email ID are required.' };
-      if (t.players.some((p) => normalizeEmail(p.email) === email)) {
+      if (t.players.some((p) => normalizeEmail(p.email) === email || p.id === `p_${emailToDocKey(email)}`.slice(0, 48))) {
         return { tournament: current, error: `Player with email ${email} already exists.` };
       }
       const p = createPlayer({
@@ -419,6 +420,7 @@ export function applyTournamentAction(
     case 'SYNC_SHEET_PLAYERS': {
       if (!Array.isArray(action.rows)) break;
       const byEmail = new Map(t.players.map((p) => [normalizeEmail(p.email), p]));
+      const usedIds = new Set(t.players.map((p) => p.id));
       let addedCount = 0;
       let updatedCount = 0;
       for (const row of action.rows) {
@@ -454,6 +456,8 @@ export function applyTournamentAction(
             seed: t.players.length + 1,
             syncedFromSheet: true,
           });
+          if (usedIds.has(created.id)) continue;
+          usedIds.add(created.id);
           if (t.bans[emailKey]) {
             created.disciplineStatus = t.bans[emailKey].status;
             created.disciplineReason = t.bans[emailKey].reason;
@@ -482,11 +486,13 @@ export function applyTournamentAction(
 
     case 'REMOVE_PLAYER': {
       const removed = t.players.find((p) => p.id === action.playerId);
-      const hasPlayed = Object.values(t.matches).some(
-        (m) => (m.whiteId === action.playerId || m.blackId === action.playerId) && m.moves.length > 0
+      const hasLockedMatch = Object.values(t.matches).some(
+        (m) =>
+          (m.whiteId === action.playerId || m.blackId === action.playerId) &&
+          (m.moves.length > 0 || m.status !== 'pending' || m.stage === 'playoffs')
       );
-      if (hasPlayed) {
-        return { tournament: current, error: 'Player already has played games. Ban/Disqualify instead of deleting.' };
+      if (hasLockedMatch) {
+        return { tournament: current, error: 'Player has active, completed, or playoff matches. Ban/Disqualify instead of deleting.' };
       }
       if (removed?.email) {
         t.removedEmails[emailToDocKey(removed.email)] = nowMs;
@@ -504,16 +510,28 @@ export function applyTournamentAction(
     }
 
     case 'UPDATE_PLAYER': {
+      const targetEmail = action.email !== undefined ? normalizeEmail(action.email) : undefined;
+      if (
+        targetEmail &&
+        t.players.some((other) => other.id !== action.playerId && normalizeEmail(other.email) === targetEmail)
+      ) {
+        return { tournament: current, error: `Another player already uses ${targetEmail}.` };
+      }
       t.players = t.players.map((p) => {
         if (p.id !== action.playerId) return p;
+        const nextEmail = targetEmail || p.email;
+        const banRec = t.bans[emailToDocKey(nextEmail)];
         return {
           ...p,
           name: action.name !== undefined ? action.name.trim() || p.name : p.name,
-          email: action.email !== undefined ? normalizeEmail(action.email) || p.email : p.email,
+          email: nextEmail,
           className: action.className !== undefined ? action.className.trim() || p.className : p.className,
           elo: action.elo !== undefined && Number.isFinite(action.elo) ? Math.max(100, Math.min(3500, Math.round(action.elo))) : p.elo,
-          entryTier: action.entryTier !== undefined ? action.entryTier : p.entryTier,
-          paymentRef: action.paymentRef !== undefined ? action.paymentRef.trim() : p.paymentRef,
+          entryTier: t.isFreeTournament ? 'FREE' : action.entryTier !== undefined ? action.entryTier : p.entryTier,
+          paymentRef: t.isFreeTournament ? '' : action.paymentRef !== undefined ? action.paymentRef.trim() : p.paymentRef,
+          ...(banRec
+            ? { disciplineStatus: banRec.status, disciplineReason: banRec.reason, disciplineAt: banRec.issuedAt }
+            : {}),
         };
       });
       break;
@@ -581,6 +599,9 @@ export function applyTournamentAction(
       t.championId = null;
       t.runnerUpId = null;
       t.thirdPlaceId = null;
+      t.brilliancyWinnerId = null;
+      t.brilliancyWinnerAwardId = null;
+      t.brilliancyPaid = false;
       t.proctorStatuses = {};
       t.stage = 'league';
       t.started = false;
@@ -618,12 +639,14 @@ export function applyTournamentAction(
       if (top4PlayoffSeeds.length < 2) {
         return { tournament: current, error: 'Need at least 2 eligible (non-DQ) players to seed Playoffs.' };
       }
-      // Remove any previous unstarted playoffs before re-seeding
-      for (const [mid, m] of Object.entries(t.matches)) {
-        if (m.stage === 'playoffs') {
-          if (m.status === 'live') return { tournament: current, error: 'Cannot re-seed while a playoff match is live.' };
-          delete t.matches[mid];
+      // Reject re-seeding if any playoff match already started, is waiting, or has moves
+      for (const m of Object.values(t.matches)) {
+        if (m.stage === 'playoffs' && (m.status !== 'pending' || m.moves.length > 0)) {
+          return { tournament: current, error: 'Cannot re-seed playoffs after a playoff match has opened or been played.' };
         }
+      }
+      for (const [mid, m] of Object.entries(t.matches)) {
+        if (m.stage === 'playoffs') delete t.matches[mid];
       }
       const leagueRounds = Object.values(t.matches)
         .filter((m) => m.stage === 'league')
@@ -666,16 +689,21 @@ export function applyTournamentAction(
     }
 
     case 'START_TOURNAMENT': {
-      if (t.players.length < 2) return { tournament: current, error: 'Add or sync at least 2 players first.' };
+      const activePlayers = t.players.filter((p) => !isPlayerBannedOrDQ(p, t));
+      if (activePlayers.length < 2) {
+        return { tournament: current, error: 'Need at least 2 active (non-DQ) players first.' };
+      }
       if (Object.keys(t.matches).length === 0) {
         const sched = generateBergerRoundRobin({
           tournamentId: t.id,
-          players: t.players.filter((p) => !isPlayerBannedOrDQ(p, t)),
+          players: activePlayers,
           legs: t.roundRobinLegs,
           defaultTimeControl: t.defaultTimeControl,
           proctorPolicy: t.proctorPolicy,
           autoOdds: false,
         });
+        const bannedPlayers = t.players.filter((p) => isPlayerBannedOrDQ(p, t));
+        t.players = [...sched.players, ...bannedPlayers.map((p, idx) => ({ ...p, seed: sched.players.length + idx + 1 }))];
         t.matches = sched.matches;
         t.totalRounds = sched.totalRounds;
       }
@@ -688,21 +716,42 @@ export function applyTournamentAction(
       const m = t.matches[action.matchId];
       if (!m) return { tournament: current, error: 'Match not found.' };
       if (m.status !== 'live') {
-        if (action.whiteBaseMs !== undefined) {
-          m.whiteBaseMs = Math.max(30_000, action.whiteBaseMs);
+        const nextWhite = action.whiteId !== undefined ? action.whiteId : m.whiteId;
+        const nextBlack = action.blackId !== undefined ? action.blackId : m.blackId;
+        if (nextWhite && nextBlack && nextWhite === nextBlack) {
+          return { tournament: current, error: 'A player cannot play against themselves.' };
+        }
+        if (action.whiteId !== undefined) m.whiteId = action.whiteId;
+        if (action.blackId !== undefined) m.blackId = action.blackId;
+
+        if (action.isArmageddon === true) {
+          m.isArmageddon = true;
+          m.whiteBaseMs = 300_000;
+          m.whiteIncrementMs = 0;
+          m.blackBaseMs = 240_000;
+          m.blackIncrementMs = 0;
           m.whiteClockMs = m.whiteBaseMs;
-        }
-        if (action.whiteIncrementMs !== undefined) {
-          m.whiteIncrementMs = Math.max(0, action.whiteIncrementMs);
-        }
-        if (action.blackBaseMs !== undefined) {
-          m.blackBaseMs = Math.max(30_000, action.blackBaseMs);
           m.blackClockMs = m.blackBaseMs;
+        } else {
+          if (action.isArmageddon === false) m.isArmageddon = false;
+          if (action.whiteBaseMs !== undefined && Number.isFinite(action.whiteBaseMs)) {
+            m.whiteBaseMs = Math.max(30_000, Math.min(7_200_000, Math.round(action.whiteBaseMs)));
+            m.whiteClockMs = m.whiteBaseMs;
+          }
+          if (action.whiteIncrementMs !== undefined && Number.isFinite(action.whiteIncrementMs)) {
+            m.whiteIncrementMs = Math.max(0, Math.min(120_000, Math.round(action.whiteIncrementMs)));
+          }
+          if (action.blackBaseMs !== undefined && Number.isFinite(action.blackBaseMs)) {
+            m.blackBaseMs = Math.max(30_000, Math.min(7_200_000, Math.round(action.blackBaseMs)));
+            m.blackClockMs = m.blackBaseMs;
+          }
+          if (action.blackIncrementMs !== undefined && Number.isFinite(action.blackIncrementMs)) {
+            m.blackIncrementMs = Math.max(0, Math.min(120_000, Math.round(action.blackIncrementMs)));
+          }
         }
-        if (action.blackIncrementMs !== undefined) {
-          m.blackIncrementMs = Math.max(0, action.blackIncrementMs);
+        if (m.status === 'paused') {
+          m.pausedRemainingMs = { w: m.whiteClockMs, b: m.blackClockMs };
         }
-        m.isArmageddon = Boolean(action.isArmageddon);
         m.oddsLabel = m.isArmageddon
           ? 'Armageddon 5+0 vs 4+0'
           : formatTimeOddsLabel(m.whiteBaseMs, m.whiteIncrementMs, m.blackBaseMs, m.blackIncrementMs);
@@ -715,15 +764,15 @@ export function applyTournamentAction(
         };
       }
       if (action.proctorPolicy) m.proctorPolicy = action.proctorPolicy;
-      if (action.whiteId !== undefined) m.whiteId = action.whiteId;
-      if (action.blackId !== undefined) m.blackId = action.blackId;
       break;
     }
 
     case 'SWAP_MATCH_COLORS': {
       const m = t.matches[action.matchId];
       if (!m) return { tournament: current, error: 'Match not found.' };
-      if (m.status === 'live') return { tournament: current, error: 'Cannot swap colors during a live match.' };
+      if ((m.status !== 'pending' && m.status !== 'waiting') || m.moves.length > 0) {
+        return { tournament: current, error: 'Colors can only be swapped before a match starts.' };
+      }
       const tmp = m.whiteId;
       m.whiteId = m.blackId;
       m.blackId = tmp;
@@ -764,9 +813,19 @@ export function applyTournamentAction(
     case 'PLAYER_READY': {
       const m = t.matches[action.matchId];
       if (!m || m.status === 'finished') break;
+      if (m.whiteId !== action.playerId && m.blackId !== action.playerId) {
+        return { tournament: current, error: 'You are not assigned to this match.' };
+      }
+      if (!m.whiteId || !m.blackId) {
+        return { tournament: current, error: 'Both players must be assigned first.' };
+      }
       const p = playersMap.get(action.playerId);
       if (isPlayerBannedOrDQ(p, t)) return { tournament: current, error: 'Banned player cannot check in.' };
       if (p?.disciplineStatus === 'suspended') return { tournament: current, error: 'Suspended player cannot check in.' };
+      const oppId = m.whiteId === action.playerId ? m.blackId : m.whiteId;
+      if (isPlayerBannedOrDQ(playersMap.get(oppId), t)) {
+        return { tournament: current, error: 'Opponent is disqualified.' };
+      }
 
       if (m.whiteId === action.playerId) m.whiteReady = action.ready;
       if (m.blackId === action.playerId) m.blackReady = action.ready;
@@ -801,8 +860,12 @@ export function applyTournamentAction(
       const m = t.matches[action.matchId];
       if (!m || m.status !== 'live') break;
       // Allow Host OR active participant triggering anti-cheat monitor block pause
-      if (actor && actor.role === 'player' && m.whiteId !== actor.playerId && m.blackId !== actor.playerId) {
-        return { tournament: current, error: 'Not authorized to pause this match.' };
+      if (actor) {
+        const actorEmail = normalizeEmail(actor.email);
+        const isHostActor = actor.role === 'host' || (actorEmail && isHostEmail(actorEmail, current));
+        if (!isHostActor && m.whiteId !== actor.playerId && m.blackId !== actor.playerId) {
+          return { tournament: current, error: 'Not authorized to pause this match.' };
+        }
       }
       if (m.lastMoveAt && m.moves.length > 0) {
         const elapsed = Math.max(0, nowMs - m.lastMoveAt);
@@ -894,7 +957,7 @@ export function applyTournamentAction(
         uci: `${moved.from}${moved.to}${moved.promotion || ''}`,
         from: moved.from,
         to: moved.to,
-        promotion: moved.promotion,
+        ...(moved.promotion ? { promotion: moved.promotion } : {}),
         color: moverColor,
         fen: m.fen,
         timestamp: nowMs,
@@ -917,7 +980,8 @@ export function applyTournamentAction(
       m.pgn = pgnChess.pgn();
 
       checkSuspiciousTiming(m, action.playerId, moverColor, playersMap.get(action.playerId));
-      finalizeMatchFromChess(t.matches, m, chess, playersMap);
+      // Pass pgnChess (full move history) so Threefold Repetition actually triggers!
+      finalizeMatchFromChess(t.matches, m, pgnChess, playersMap);
       break;
     }
 
@@ -1036,7 +1100,11 @@ export function applyTournamentAction(
         m.endedAt = nowMs;
         m.lastMoveAt = null;
         m.drawOfferFrom = null;
+        m.takebackOfferFrom = null;
       } else {
+        if (action.winnerId !== m.whiteId && action.winnerId !== m.blackId) {
+          return { tournament: current, error: 'Winner must be one of the two assigned players.' };
+        }
         const wc: Color = action.winnerId === m.whiteId ? 'w' : 'b';
         advanceMatchWinner(
           t.matches,
@@ -1054,6 +1122,14 @@ export function applyTournamentAction(
     case 'REMATCH_MATCH': {
       const m = t.matches[action.matchId];
       if (!m || !m.whiteId || !m.blackId) break;
+      if (m.status === 'live') {
+        return { tournament: current, error: 'Cannot rematch while the match is live.' };
+      }
+      if (m.brilliantAward && t.brilliancyWinnerAwardId === m.brilliantAward.id) {
+        t.brilliancyWinnerAwardId = null;
+        t.brilliancyWinnerId = null;
+      }
+      m.brilliantAward = null;
       if (m.moves.length > 0) {
         m.previousGames = m.previousGames || [];
         m.previousGames.push({
@@ -1069,7 +1145,8 @@ export function applyTournamentAction(
         });
       }
       m.gameNumber += 1;
-      resetGameBoard(m, true, action.armageddon);
+      const isSeriesGame1 = Boolean(m.seriesBestOf && m.seriesBestOf > 1 && m.seriesGame === 1);
+      resetGameBoard(m, !isSeriesGame1, action.armageddon);
       break;
     }
 
@@ -1079,6 +1156,13 @@ export function applyTournamentAction(
         .sort((a, b) => (a.seriesGame ?? 1) - (b.seriesGame ?? 1));
       if (seriesGames.length === 0) return { tournament: current, error: 'Playoff series not found.' };
       const first = seriesGames[0];
+      if (first.stage !== 'playoffs') {
+        return { tournament: current, error: 'Tiebreak games can only be added to playoff series.' };
+      }
+      const summary = computePlayoffSeriesSummary(t.matches, action.seriesId);
+      if (!summary || !summary.isTiedAfterAllGames) {
+        return { tournament: current, error: 'Tiebreak game can only be added when the series is finished and tied.' };
+      }
       if (!first.whiteId || !first.blackId) return { tournament: current, error: 'Both players must be assigned first.' };
       const nextGameNum = Math.max(...seriesGames.map((g) => g.seriesGame ?? 1)) + 1;
       const newBestOf = Math.max(first.seriesBestOf || seriesGames.length, nextGameNum);
@@ -1086,10 +1170,10 @@ export function applyTournamentAction(
       const isArmageddon = action.armageddon !== false;
       const swap = nextGameNum % 2 === 0;
       const baseName = first.roundName.split(' • ')[0] || 'Playoff Series';
-      const wBase = isArmageddon ? 300_000 : first.whiteBaseMs;
-      const wInc = isArmageddon ? 0 : first.whiteIncrementMs;
-      const bBase = isArmageddon ? 240_000 : first.blackBaseMs;
-      const bInc = isArmageddon ? 0 : first.blackIncrementMs;
+      const wBase = isArmageddon ? 300_000 : swap ? first.blackBaseMs : first.whiteBaseMs;
+      const wInc = isArmageddon ? 0 : swap ? first.blackIncrementMs : first.whiteIncrementMs;
+      const bBase = isArmageddon ? 240_000 : swap ? first.whiteBaseMs : first.blackBaseMs;
+      const bInc = isArmageddon ? 0 : swap ? first.whiteIncrementMs : first.blackIncrementMs;
       const label = isArmageddon ? 'Armageddon 5+0 vs 4+0' : formatTimeOddsLabel(wBase, wInc, bBase, bInc);
       for (const gm of seriesGames) {
         gm.seriesId = action.seriesId;
@@ -1148,12 +1232,25 @@ export function applyTournamentAction(
     case 'RESET_MATCH': {
       const m = t.matches[action.matchId];
       if (!m) break;
+      if (m.brilliantAward && t.brilliancyWinnerAwardId === m.brilliantAward.id) {
+        t.brilliancyWinnerAwardId = null;
+        t.brilliancyWinnerId = null;
+      }
+      m.brilliantAward = null;
       m.integrityEvents = [];
       resetGameBoard(m, false, false);
       break;
     }
 
     case 'UPDATE_PROCTOR_STATUS': {
+      if (actor) {
+        const actorEmail = normalizeEmail(actor.email);
+        const isHostActor = actor.role === 'host' || (actorEmail && isHostEmail(actorEmail, current));
+        const m = t.matches[action.status.matchId];
+        if (!isHostActor && (!m || actor.playerId !== action.status.playerId || (m.whiteId !== actor.playerId && m.blackId !== actor.playerId))) {
+          return { tournament: current, error: 'Not authorized to update this proctor status.' };
+        }
+      }
       const key = `${action.status.matchId}:${action.status.playerId}`;
       const prev = t.proctorStatuses[key];
       t.proctorStatuses[key] = {
@@ -1165,6 +1262,14 @@ export function applyTournamentAction(
     }
 
     case 'ADD_INTEGRITY_EVENT': {
+      if (actor) {
+        const actorEmail = normalizeEmail(actor.email);
+        const isHostActor = actor.role === 'host' || (actorEmail && isHostEmail(actorEmail, current));
+        const m = t.matches[action.event.matchId];
+        if (!isHostActor && (!m || actor.playerId !== action.event.playerId || (m.whiteId !== actor.playerId && m.blackId !== actor.playerId))) {
+          return { tournament: current, error: 'Not authorized to log events for this player.' };
+        }
+      }
       const m = t.matches[action.event.matchId];
       if (!m) break;
       const delta = action.event.suspicionDelta ?? getSuspicionDeltaForEvent(action.event.type);
@@ -1264,6 +1369,7 @@ export function applyTournamentAction(
             else m.blackClockMs = Math.max(0, m.blackClockMs - elapsed);
           }
           m.lastMoveAt = null;
+          m.pausedRemainingMs = { w: m.whiteClockMs, b: m.blackClockMs };
           m.status = 'paused';
           m.integrityEvents.push({
             id: uid('ev'),
@@ -1315,7 +1421,14 @@ export function applyTournamentAction(
         if (!inMatch) continue;
         if (m.status !== 'finished') {
           const oppId = m.whiteId === p.id ? m.blackId : m.whiteId;
-          const oppColor: Color | null = oppId ? (oppId === m.whiteId ? 'w' : 'b') : null;
+          if (!oppId) {
+            // Unpopulated Final/3rd-place slot: clear banned player's slot instead of soft-locking as finished DQ!
+            if (m.whiteId === p.id) m.whiteId = null;
+            if (m.blackId === p.id) m.blackId = null;
+            m.status = 'pending';
+            continue;
+          }
+          const oppColor: Color = oppId === m.whiteId ? 'w' : 'b';
           m.integrityEvents.push({
             id: uid('ev'),
             matchId: m.id,
@@ -1333,7 +1446,7 @@ export function applyTournamentAction(
             oppId,
             oppColor,
             'disqualification',
-            oppColor === 'w' ? '1-0 (DQ)' : oppColor === 'b' ? '0-1 (DQ)' : 'DQ',
+            oppColor === 'w' ? '1-0 (DQ)' : '0-1 (DQ)',
             playersMap
           );
         }
@@ -1352,6 +1465,7 @@ export function applyTournamentAction(
       p.disciplineStatus = 'active';
       p.disciplineReason = '';
       p.eliminated = false;
+      p.suspicionScore = 0;
       const banKey = emailToDocKey(p.email || p.id);
       delete t.bans[banKey];
       const activeMatch = Object.values(t.matches).find(
@@ -1377,6 +1491,9 @@ export function applyTournamentAction(
       if (!m) return { tournament: current, error: 'Match not found.' };
       const p = playersMap.get(action.playerId);
       if (!p) return { tournament: current, error: 'Player not found.' };
+      if (m.whiteId !== p.id && m.blackId !== p.id) {
+        return { tournament: current, error: 'Selected player is not a participant in this match.' };
+      }
       if (isPlayerBannedOrDQ(p, t)) {
         return { tournament: current, error: 'Disqualified players are not eligible for Brilliant Move awards.' };
       }

@@ -141,47 +141,50 @@ export function captureCompressedSnapshot(
     const cleanup = (result: string | null) => {
       if (settled) return;
       settled = true;
+      clearTimeout(guard);
+      video.onloadeddata = null;
+      video.onerror = null;
+      try {
+        video.pause();
+      } catch {
+        // ignore
+      }
       video.srcObject = null;
       resolve(result);
     };
 
-    const guard = window.setTimeout(() => cleanup(null), 1200);
+    const guard = window.setTimeout(() => cleanup(null), 1500);
 
-    video.onloadedmetadata = () => {
-      video.play().then(() => {
-        try {
-          const vw = video.videoWidth || maxWidth;
-          const vh = video.videoHeight || maxHeight;
-          const scale = Math.min(maxWidth / vw, maxHeight / vh, 1);
-          const cw = Math.max(1, Math.round(vw * scale));
-          const ch = Math.max(1, Math.round(vh * scale));
-          const canvas = document.createElement('canvas');
-          canvas.width = cw;
-          canvas.height = ch;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            clearTimeout(guard);
-            cleanup(null);
-            return;
-          }
-          ctx.drawImage(video, 0, 0, cw, ch);
-          const dataUrl = canvas.toDataURL('image/jpeg', quality);
-          clearTimeout(guard);
-          cleanup(dataUrl);
-        } catch {
-          clearTimeout(guard);
+    const drawFrame = () => {
+      if (settled) return;
+      try {
+        const vw = video.videoWidth || maxWidth;
+        const vh = video.videoHeight || maxHeight;
+        const scale = Math.min(maxWidth / vw, maxHeight / vh, 1);
+        const cw = Math.max(1, Math.round(vw * scale));
+        const ch = Math.max(1, Math.round(vh * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = cw;
+        canvas.height = ch;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
           cleanup(null);
+          return;
         }
-      }).catch(() => {
-        clearTimeout(guard);
+        ctx.drawImage(video, 0, 0, cw, ch);
+        cleanup(canvas.toDataURL('image/jpeg', quality));
+      } catch {
         cleanup(null);
-      });
+      }
     };
 
-    video.onerror = () => {
-      clearTimeout(guard);
-      cleanup(null);
+    video.onloadeddata = () => {
+      if (video.readyState >= 2) drawFrame();
+      else video.play().then(drawFrame).catch(() => cleanup(null));
     };
+
+    video.onerror = () => cleanup(null);
+    video.play().catch(() => {});
   });
 }
 
@@ -191,6 +194,7 @@ export function captureCompressedSnapshot(
  */
 export class PlayerProctorBroadcaster {
   private pcs = new Map<string, RTCPeerConnection>();
+  private pendingIce = new Map<string, RTCIceCandidateInit[]>();
   private screenStream: MediaStream | null = null;
   private cameraStream: MediaStream | null = null;
 
@@ -207,8 +211,9 @@ export class PlayerProctorBroadcaster {
   setStreams(screen: MediaStream | null, camera: MediaStream | null) {
     this.screenStream = screen;
     this.cameraStream = camera;
-    for (const hostPeerId of this.pcs.keys()) {
-      this.startOfferToHost(hostPeerId);
+    if (!screen && !camera) return;
+    for (const hostPeerId of Array.from(this.pcs.keys())) {
+      this.startOfferToHost(hostPeerId).catch(() => {});
     }
   }
 
@@ -216,7 +221,25 @@ export class PlayerProctorBroadcaster {
     if (sig.matchId !== this.matchId || sig.toPeerId !== this.myPeerId) return;
 
     if (sig.kind === 'request_stream') {
-      await this.startOfferToHost(sig.fromPeerId);
+      await this.startOfferToHost(sig.fromPeerId).catch(() => {});
+      return;
+    }
+
+    if (sig.kind === 'ice') {
+      const cand = sig.payload as RTCIceCandidateInit;
+      if (!cand) return;
+      const pc = this.pcs.get(sig.fromPeerId);
+      if (pc && pc.remoteDescription) {
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(cand));
+        } catch {
+          // ignore stale candidate
+        }
+      } else {
+        const buf = this.pendingIce.get(sig.fromPeerId) || [];
+        buf.push(cand);
+        this.pendingIce.set(sig.fromPeerId, buf.slice(-25));
+      }
       return;
     }
 
@@ -225,24 +248,30 @@ export class PlayerProctorBroadcaster {
 
     if (sig.kind === 'answer') {
       const desc = sig.payload as RTCSessionDescriptionInit;
+      if (!desc?.type || !desc?.sdp) return;
       if (pc.signalingState === 'have-local-offer') {
         await pc.setRemoteDescription(new RTCSessionDescription(desc));
-      }
-    } else if (sig.kind === 'ice') {
-      const cand = sig.payload as RTCIceCandidateInit;
-      if (cand) {
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(cand));
-        } catch {
-          // ignore stale candidate
+        const queued = this.pendingIce.get(sig.fromPeerId) || [];
+        this.pendingIce.delete(sig.fromPeerId);
+        for (const c of queued) {
+          try {
+            await pc.addIceCandidate(new RTCIceCandidate(c));
+          } catch {
+            // ignore
+          }
         }
       }
     }
   }
 
   private async startOfferToHost(hostPeerId: string) {
+    if (!this.screenStream && !this.cameraStream) return;
     const old = this.pcs.get(hostPeerId);
-    if (old) old.close();
+    if (old) {
+      old.onicecandidate = null;
+      old.close();
+    }
+    this.pendingIce.delete(hostPeerId);
 
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     this.pcs.set(hostPeerId, pc);
@@ -255,7 +284,7 @@ export class PlayerProctorBroadcaster {
     }
 
     pc.onicecandidate = (e) => {
-      if (e.candidate) {
+      if (e.candidate && this.pcs.get(hostPeerId) === pc) {
         this.sendSignal({
           matchId: this.matchId,
           fromPeerId: this.myPeerId,
@@ -267,7 +296,9 @@ export class PlayerProctorBroadcaster {
     };
 
     const offer = await pc.createOffer();
+    if (this.pcs.get(hostPeerId) !== pc) return;
     await pc.setLocalDescription(offer);
+    if (this.pcs.get(hostPeerId) !== pc) return;
 
     this.sendSignal({
       matchId: this.matchId,
@@ -283,8 +314,12 @@ export class PlayerProctorBroadcaster {
   }
 
   destroy() {
-    for (const pc of this.pcs.values()) pc.close();
+    for (const pc of this.pcs.values()) {
+      pc.onicecandidate = null;
+      pc.close();
+    }
     this.pcs.clear();
+    this.pendingIce.clear();
   }
 }
 
@@ -299,6 +334,7 @@ export interface RemotePlayerStreams {
  */
 export class HostProctorReceiver {
   private pcs = new Map<string, RTCPeerConnection>();
+  private pendingIce = new Map<string, RTCIceCandidateInit[]>();
   private streamMeta = new Map<string, { screenId: string | null; cameraId: string | null }>();
   private streams = new Map<string, RemotePlayerStreams>();
 
@@ -330,17 +366,25 @@ export class HostProctorReceiver {
 
     if (sig.kind === 'offer') {
       const data = sig.payload as {
-        sdp: RTCSessionDescriptionInit;
-        screenStreamId: string | null;
-        cameraStreamId: string | null;
+        sdp?: RTCSessionDescriptionInit;
+        screenStreamId?: string | null;
+        cameraStreamId?: string | null;
       };
+      if (!data?.sdp?.type || !data?.sdp?.sdp) return;
+
       this.streamMeta.set(key, {
-        screenId: data.screenStreamId,
-        cameraId: data.cameraStreamId,
+        screenId: data.screenStreamId || null,
+        cameraId: data.cameraStreamId || null,
       });
 
       const old = this.pcs.get(key);
-      if (old) old.close();
+      if (old) {
+        old.ontrack = null;
+        old.onicecandidate = null;
+        old.onconnectionstatechange = null;
+        old.close();
+      }
+      this.pendingIce.delete(key);
 
       const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
       this.pcs.set(key, pc);
@@ -354,6 +398,7 @@ export class HostProctorReceiver {
       this.onStreamsChange(sig.matchId, playerId, { ...state });
 
       pc.ontrack = (ev) => {
+        if (this.pcs.get(key) !== pc) return;
         const meta = this.streamMeta.get(key);
         const s = ev.streams[0] || new MediaStream([ev.track]);
         const current = this.streams.get(key) || {
@@ -365,6 +410,8 @@ export class HostProctorReceiver {
           current.screen = s;
         } else if (meta?.cameraId && s.id === meta.cameraId) {
           current.camera = s;
+        } else if (!meta?.screenId && meta?.cameraId) {
+          current.camera = s;
         } else if (!current.screen) {
           current.screen = s;
         } else {
@@ -375,6 +422,7 @@ export class HostProctorReceiver {
       };
 
       pc.onconnectionstatechange = () => {
+        if (this.pcs.get(key) !== pc) return;
         const current = this.streams.get(key);
         if (current) {
           current.connectionState = pc.connectionState;
@@ -383,7 +431,7 @@ export class HostProctorReceiver {
       };
 
       pc.onicecandidate = (e) => {
-        if (e.candidate) {
+        if (e.candidate && this.pcs.get(key) === pc) {
           this.sendSignal({
             matchId: sig.matchId,
             fromPeerId: this.myPeerId,
@@ -395,8 +443,22 @@ export class HostProctorReceiver {
       };
 
       await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+      if (this.pcs.get(key) !== pc) return;
+
+      const queued = this.pendingIce.get(key) || [];
+      this.pendingIce.delete(key);
+      for (const c of queued) {
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(c));
+        } catch {
+          // ignore
+        }
+      }
+
       const answer = await pc.createAnswer();
+      if (this.pcs.get(key) !== pc) return;
       await pc.setLocalDescription(answer);
+      if (this.pcs.get(key) !== pc) return;
 
       this.sendSignal({
         matchId: sig.matchId,
@@ -406,21 +468,33 @@ export class HostProctorReceiver {
         payload: answer,
       });
     } else if (sig.kind === 'ice') {
-      const pc = this.pcs.get(key);
       const cand = sig.payload as RTCIceCandidateInit;
-      if (pc && cand) {
+      if (!cand) return;
+      const pc = this.pcs.get(key);
+      if (pc && pc.remoteDescription) {
         try {
           await pc.addIceCandidate(new RTCIceCandidate(cand));
         } catch {
           // ignore
         }
+      } else {
+        const buf = this.pendingIce.get(key) || [];
+        buf.push(cand);
+        this.pendingIce.set(key, buf.slice(-25));
       }
     }
   }
 
   destroy() {
-    for (const pc of this.pcs.values()) pc.close();
+    for (const pc of this.pcs.values()) {
+      pc.ontrack = null;
+      pc.onicecandidate = null;
+      pc.onconnectionstatechange = null;
+      pc.close();
+    }
     this.pcs.clear();
+    this.pendingIce.clear();
+    this.streamMeta.clear();
     this.streams.clear();
   }
 }

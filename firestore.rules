@@ -16,6 +16,7 @@ service cloud.firestore {
         userEmail() in ['nilotpalupadhyay123@gmail.com'] ||
         (
           exists(/databases/$(database)/documents/config/tournament) &&
+          'hostEmails' in get(/databases/$(database)/documents/config/tournament).data &&
           userEmail() in get(/databases/$(database)/documents/config/tournament).data.hostEmails
         )
       );
@@ -38,6 +39,7 @@ service cloud.firestore {
     match /bans/{emailKey} {
       allow read: if isHost() || (
         isSignedIn() && (
+          resource == null ||
           resource.data.email == userEmail() ||
           resource.data.uid == request.auth.uid
         )

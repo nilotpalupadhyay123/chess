@@ -71,8 +71,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <PlayerAvatar
               player={
                 identity.player || {
-                  name: identity.user.displayName,
-                  initials: identity.user.displayName.slice(0, 2).toUpperCase(),
+                  name: identity.user.displayName || identity.user.email || 'User',
+                  initials: (identity.user.displayName || identity.user.email || 'U').slice(0, 2).toUpperCase(),
                   avatarColor: identity.role === 'host' ? '#b47d0d' : '#334155',
                 }
               }
@@ -97,7 +97,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   {identity.role === 'spectator' && <Eye className="h-3 w-3" />}
                   {identity.role}
                 </span>
-                {identity.player && <EntryTierBadge tier={identity.player.entryTier} />}
+                {identity.player && !isFree && <EntryTierBadge tier={identity.player.entryTier} />}
+                {identity.player && isFree && <EntryTierBadge tier="FREE" />}
                 {identity.player && <DisciplineBadge status={identity.player.disciplineStatus} />}
               </div>
               <div className="mt-1 flex items-center gap-1.5 text-xs text-slate-400">
@@ -182,7 +183,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         {m.roundName} — vs {opp?.name || 'TBD'}
                       </div>
                       <div className="font-mono-tabular text-[11px] text-slate-400">
-                        {m.oddsLabel || m.timeControl.label} • Status: {m.status.toUpperCase()}
+                        {m.oddsLabel || m.timeControl?.label || '10+0'} • Status: {m.status.toUpperCase()}
                         {m.resultText ? ` • ${m.resultText}` : ''}
                       </div>
                     </div>

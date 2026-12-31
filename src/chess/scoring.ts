@@ -381,6 +381,9 @@ export function computeStandingsAndPrizePool(tournament: Tournament): {
         bStat.leaguePoints += pts.blackWin.b;
       }
       bStat.opponentsDefeated.push(m.whiteId);
+    } else if (m.endReason === 'disqualification' || m.endReason === 'forfeit') {
+      // Do not score null-winner DQ/forfeit games as draws!
+      continue;
     } else {
       wStat.draws += 1;
       bStat.draws += 1;
@@ -391,8 +394,8 @@ export function computeStandingsAndPrizePool(tournament: Tournament): {
     }
   }
 
-  // Add verified Brilliant Move bonus (+1.0 max 1 per game, stripped if DQ)
-  for (const m of allMatches) {
+  // Add verified Brilliant Move bonus (+1.0 max 1 per game, league stage only, stripped if DQ)
+  for (const m of leagueMatches) {
     const aw = m.brilliantAward;
     if (!aw) continue;
     const p = playerMap.get(aw.playerId);

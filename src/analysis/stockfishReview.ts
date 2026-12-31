@@ -47,12 +47,14 @@ export const CLASSIFICATION_META: Record<
 
 /** Lichess / Chess.com-style logistic win percentage from centipawns (White POV) */
 export function cpToWinPct(cp: number, mate: number | null = null): number {
+  if (mate === 0) return cp >= 0 ? 100 : 0;
   if (mate !== null) return mate > 0 ? 100 : 0;
   const clamped = Math.max(-1200, Math.min(1200, cp));
   return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * clamped)) - 1);
 }
 
 export function formatEvalScore(cp: number, mate: number | null): string {
+  if (mate === 0) return cp >= 0 ? '1-0' : '0-1';
   if (mate !== null) return mate > 0 ? `M${mate}` : `-M${Math.abs(mate)}`;
   const pawns = cp / 100;
   if (Math.abs(pawns) < 0.05) return '0.0';
@@ -93,8 +95,8 @@ function staticExchangeDeltaForMover(fenAfter: string, targetSq: string, moverCo
 
   if (oppCaptures.length === 0) return 0;
 
-  // Pick opponent's lowest-value capturing piece (standard SEE heuristic)
-  const recurse = (posFen: string, sideToMove: Color, depthLeft: number): number => {
+  // Pick opponent's lowest-value capturing piece (standard SEE heuristic, always returned from sideToMove's POV)
+  const recurse = (posFen: string, depthLeft: number): number => {
     const c = new Chess(posFen);
     const caps = c
       .moves({ verbose: true })
@@ -112,14 +114,12 @@ function staticExchangeDeltaForMover(fenAfter: string, targetSq: string, moverCo
     }
 
     // Standard stand-pat minimax: current side only captures if net result >= 0
-    const counterGain = recurse(next.fen(), next.turn(), depthLeft - 1);
-    const netForSide = Math.max(0, gained - counterGain);
-    return sideToMove === moverColor ? netForSide : -netForSide;
+    const counterGain = recurse(next.fen(), depthLeft - 1);
+    return Math.max(0, gained - counterGain);
   };
 
-  // Start with opponent trying to capture on targetSq; return mover's material delta (<= 0)
-  const oppSide: Color = moverColor === 'w' ? 'b' : 'w';
-  return recurse(fenAfter, oppSide, 6);
+  // Start with opponent trying to capture on targetSq; negate to return mover's material delta (<= 0)
+  return -recurse(fenAfter, 6);
 }
 
 /**
@@ -269,6 +269,8 @@ export class StockfishClient {
   private readyPromise: Promise<void> | null = null;
   private destroyed = false;
   private currentSkill = 20;
+  private cancelActiveEval: (() => void) | null = null;
+  private evalSeq = 0;
   public variant: StockfishVariant;
 
   constructor(variant: StockfishVariant = 'lite') {
@@ -276,8 +278,16 @@ export class StockfishClient {
   }
 
   private getWorkerUrl(): string {
-    const rel = this.variant === 'full' ? './stockfish/full/stockfish.js' : './stockfish/stockfish.js';
-    return new URL(rel, window.location.href).href;
+    const base =
+      typeof document !== 'undefined' && document.baseURI
+        ? document.baseURI
+        : window.location.href;
+    const baseUrl = new URL(base);
+    if (!baseUrl.pathname.endsWith('/')) {
+      baseUrl.pathname += '/';
+    }
+    const rel = this.variant === 'full' ? 'stockfish/full/stockfish.js' : 'stockfish/stockfish.js';
+    return new URL(rel, baseUrl).href;
   }
 
   async init(multiPv = 2): Promise<void> {
@@ -289,8 +299,20 @@ export class StockfishClient {
         const w = new Worker(this.getWorkerUrl());
         this.worker = w;
 
+        const failInit = (err: Error) => {
+          clearTimeout(timeout);
+          try {
+            w.terminate();
+          } catch {
+            // ignore
+          }
+          if (this.worker === w) this.worker = null;
+          this.readyPromise = null;
+          reject(err);
+        };
+
         const timeout = setTimeout(() => {
-          reject(new Error('Stockfish 19 failed to initialize in time.'));
+          failInit(new Error('Stockfish 19 failed to initialize in time.'));
         }, 15_000);
 
         const onMsg = (ev: MessageEvent<string>) => {
@@ -308,12 +330,12 @@ export class StockfishClient {
 
         w.addEventListener('message', onMsg);
         w.addEventListener('error', (err) => {
-          clearTimeout(timeout);
-          reject(err);
+          failInit(new Error(err?.message || 'Failed to load Stockfish WASM worker.'));
         });
         w.postMessage('uci');
       } catch (err) {
-        reject(err);
+        this.readyPromise = null;
+        reject(err instanceof Error ? err : new Error('Failed to start Stockfish worker.'));
       }
     });
 
@@ -352,6 +374,12 @@ export class StockfishClient {
       return { cp: 0, mate: null, bestMoveUci: null, pvUci: [], secondBestCp: null, lines: [], depth };
     }
 
+    // Cancel any previous in-flight search so listeners & bestmove lines never cross
+    if (this.cancelActiveEval) {
+      this.cancelActiveEval();
+      this.cancelActiveEval = null;
+    }
+    const seq = ++this.evalSeq;
     const sideSign = chess.turn() === 'w' ? 1 : -1;
 
     return new Promise<EvalResult>((resolve) => {
@@ -390,7 +418,29 @@ export class StockfishClient {
         });
       };
 
+      this.cancelActiveEval = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(guard);
+        w.removeEventListener('message', onMsg);
+        try {
+          w.postMessage('stop');
+        } catch {
+          // ignore
+        }
+        resolve({
+          cp: bestCp,
+          mate: bestMate,
+          bestMoveUci: bestMove || bestPv[0] || null,
+          pvUci: bestPv,
+          secondBestCp: secondCp,
+          lines: [],
+          depth: maxDepth,
+        });
+      };
+
       const guard = setTimeout(() => {
+        if (seq !== this.evalSeq) return;
         try {
           w.postMessage('stop');
         } catch {
@@ -481,6 +531,10 @@ export class StockfishClient {
 
   destroy() {
     this.destroyed = true;
+    if (this.cancelActiveEval) {
+      this.cancelActiveEval();
+      this.cancelActiveEval = null;
+    }
     if (this.worker) {
       try {
         this.worker.postMessage('quit');
@@ -490,6 +544,7 @@ export class StockfishClient {
       }
       this.worker = null;
     }
+    this.readyPromise = null;
   }
 }
 
@@ -598,8 +653,7 @@ export async function runGameReview(opts: {
   onProgress?: (current: number, total: number, statusText: string) => void;
   signal?: AbortSignal;
 }): Promise<GameReviewReport> {
-  const replay = new Chess();
-  const fens: string[] = [replay.fen()];
+  const fens: string[] = [new Chess().fen()];
   const rawMoves: Array<{
     san: string;
     uci: string;
@@ -613,9 +667,12 @@ export async function runGameReview(opts: {
   if (typeof opts.pgnOrMoves === 'string') {
     const loader = new Chess();
     loader.loadPgn(opts.pgnOrMoves);
+    const fenHdr = loader.getHeaders().FEN;
+    const startReplay = fenHdr ? new Chess(fenHdr) : new Chess();
+    fens[0] = startReplay.fen();
     for (const m of loader.history({ verbose: true })) {
-      replay.move({ from: m.from, to: m.to, promotion: m.promotion });
-      const fenAfter = replay.fen();
+      startReplay.move({ from: m.from, to: m.to, promotion: m.promotion });
+      const fenAfter = startReplay.fen();
       fens.push(fenAfter);
       rawMoves.push({
         san: m.san,
@@ -628,6 +685,7 @@ export async function runGameReview(opts: {
       });
     }
   } else {
+    const replay = new Chess();
     for (const m of opts.pgnOrMoves) {
       const moved = replay.move({
         from: m.from,

@@ -61,10 +61,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({ tournamentName, onClose })
   const handleGoogle = async () => {
     setError('');
     setBusy(true);
-    const res = await signInWithGoogle();
-    setBusy(false);
-    if (!res.ok) setError(res.error || 'Google Sign-In failed.');
-    else onClose();
+    try {
+      const res = await signInWithGoogle();
+      if (!res.ok) setError(res.error || 'Google Sign-In failed.');
+      else onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
