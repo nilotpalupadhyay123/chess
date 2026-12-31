@@ -30,6 +30,218 @@ export interface EngineDownloadProgress {
 }
 
 const sharedReviewClients = new Map<StockfishVariant, StockfishClient>();
+const FULL_WASM_CACHE_NAME = 'nyca-stockfish-full-v1';
+const FULL_WASM_EXPECTED_BYTES = 99_169_054;
+const FULL_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB chunks
+const FULL_PARALLEL_STREAMS = 16; // Benchmarked sweet spot on Jio (994 KB/s vs ~34 KB/s single-stream!)
+
+function formatByteSpeed(bytesPerSec: number): string {
+  if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)} B/s`;
+  if (bytesPerSec < 1048576) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
+  return `${(bytesPerSec / 1048576).toFixed(2)} MB/s`;
+}
+
+function formatEta(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '';
+  if (sec < 60) return `${Math.ceil(sec)} sec`;
+  return `${Math.round(sec / 60)} min`;
+}
+
+/**
+ * Downloads the 94.6 MB Full NNUE WASM using 16 parallel HTTP Range streams (bypasses ISP
+ * per-TCP-connection throttling) and stores it permanently in the browser Cache API.
+ * Returns a same-origin Blob URL to pass to Stockfish.js 19 via `#<encodedBlobUrl>`.
+ */
+async function loadOrDownloadFullWasmBlobUrl(
+  wasmUrl: string,
+  signal: AbortSignal | undefined,
+  onProgress?: (p: EngineDownloadProgress) => void
+): Promise<string> {
+  // 1. Permanent browser Cache API lookup (ignores GitHub Pages' 10-min max-age=600)
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(FULL_WASM_CACHE_NAME);
+      const cached = await cache.match(wasmUrl);
+      if (cached) {
+        const blob = await cached.blob();
+        if (blob.size >= FULL_WASM_EXPECTED_BYTES * 0.99) {
+          onProgress?.({
+            percent: 1,
+            loaded: blob.size,
+            total: blob.size,
+            speedBytesPerSec: blob.size,
+            speedText: 'Cached locally',
+            eta: 0,
+            etaText: '',
+          });
+          return URL.createObjectURL(blob);
+        }
+      }
+    } catch {
+      // ignore Cache API errors (private browsing, storage disabled, etc.)
+    }
+  }
+
+  // 2. Determine total byte length & Range support via HEAD
+  let totalBytes = FULL_WASM_EXPECTED_BYTES;
+  let supportsRanges = true;
+  try {
+    const head = await fetch(wasmUrl, { method: 'HEAD', signal });
+    if (head.ok) {
+      const lenHdr = Number(head.headers.get('Content-Length'));
+      if (Number.isFinite(lenHdr) && lenHdr > 0) totalBytes = lenHdr;
+      const ar = head.headers.get('Accept-Ranges');
+      if (ar && ar.toLowerCase() === 'none') supportsRanges = false;
+    }
+  } catch (err) {
+    if (signal?.aborted) throw new Error('Analysis cancelled');
+    throw err;
+  }
+
+  if (!supportsRanges) {
+    return wasmUrl; // fallback to normal single-stream load
+  }
+
+  // 3. Build 2 MB byte ranges
+  const chunks: Array<{ idx: number; start: number; end: number }> = [];
+  for (let start = 0, idx = 0; start < totalBytes; start += FULL_CHUNK_BYTES, idx++) {
+    chunks.push({ idx, start, end: Math.min(totalBytes - 1, start + FULL_CHUNK_BYTES - 1) });
+  }
+  const buffers: Array<Uint8Array | null> = new Array(chunks.length).fill(null);
+  let nextIdx = 0;
+  let loadedBytes = 0;
+  const startedAt = Date.now();
+  let lastEmitAt = 0;
+
+  const emitProgress = (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastEmitAt < 140) return;
+    lastEmitAt = now;
+    const elapsedSec = Math.max(0.1, (now - startedAt) / 1000);
+    const speed = loadedBytes / elapsedSec;
+    const remaining = Math.max(0, totalBytes - loadedBytes);
+    const eta = speed > 0 ? remaining / speed : 0;
+    onProgress?.({
+      percent: Math.min(1, loadedBytes / totalBytes),
+      loaded: loadedBytes,
+      total: totalBytes,
+      speedBytesPerSec: speed,
+      speedText: `${formatByteSpeed(speed)} (${FULL_PARALLEL_STREAMS}×)`,
+      eta,
+      etaText: formatEta(eta),
+    });
+  };
+
+  emitProgress(true);
+
+  const fetchChunkWithRetry = async (ch: { idx: number; start: number; end: number }) => {
+    const expected = ch.end - ch.start + 1;
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (signal?.aborted) throw new Error('Analysis cancelled');
+      let chunkLoaded = 0;
+      const chunkCtrl = new AbortController();
+      const onOuterAbort = () => chunkCtrl.abort();
+      signal?.addEventListener('abort', onOuterAbort, { once: true });
+      const stallTimer = setTimeout(() => chunkCtrl.abort(), 25_000);
+      try {
+        const res = await fetch(wasmUrl, {
+          headers: { Range: `bytes=${ch.start}-${ch.end}` },
+          signal: chunkCtrl.signal,
+        });
+        if (res.status !== 206) {
+          throw new Error(`Expected HTTP 206 for Range chunk, got ${res.status}`);
+        }
+        const reader = res.body?.getReader();
+        if (!reader) {
+          const ab = await res.arrayBuffer();
+          clearTimeout(stallTimer);
+          if (ab.byteLength !== expected) throw new Error('Incomplete chunk');
+          buffers[ch.idx] = new Uint8Array(ab);
+          loadedBytes += ab.byteLength;
+          emitProgress();
+          return;
+        }
+        const piece = new Uint8Array(expected);
+        let offset = 0;
+        let lastByteAt = Date.now();
+        const idleWatcher = setInterval(() => {
+          if (Date.now() - lastByteAt > 20_000) chunkCtrl.abort();
+        }, 2000);
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            lastByteAt = Date.now();
+            if (offset + value.byteLength > expected) {
+              throw new Error('Chunk overflow');
+            }
+            piece.set(value, offset);
+            offset += value.byteLength;
+            chunkLoaded += value.byteLength;
+            loadedBytes += value.byteLength;
+            emitProgress();
+          }
+        } finally {
+          clearInterval(idleWatcher);
+        }
+        clearTimeout(stallTimer);
+        if (offset !== expected) throw new Error(`Incomplete chunk (${offset}/${expected})`);
+        buffers[ch.idx] = piece;
+        return;
+      } catch (err) {
+        clearTimeout(stallTimer);
+        loadedBytes = Math.max(0, loadedBytes - chunkLoaded);
+        if (signal?.aborted) throw new Error('Analysis cancelled');
+        lastErr = err;
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+      } finally {
+        signal?.removeEventListener('abort', onOuterAbort);
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('Failed to download Stockfish chunk.');
+  };
+
+  const workerCount = Math.min(FULL_PARALLEL_STREAMS, chunks.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        if (signal?.aborted) throw new Error('Analysis cancelled');
+        const idx = nextIdx++;
+        if (idx >= chunks.length) return;
+        await fetchChunkWithRetry(chunks[idx]);
+      }
+    })
+  );
+
+  emitProgress(true);
+  const blobParts = buffers.map((b) => {
+    if (!b) throw new Error('Missing downloaded WASM chunk.');
+    return b as BlobPart;
+  });
+  const blob = new Blob(blobParts, { type: 'application/wasm' });
+
+  // Persist permanently in Cache API (best-effort)
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(FULL_WASM_CACHE_NAME);
+      await cache.put(
+        wasmUrl,
+        new Response(blob, {
+          headers: {
+            'Content-Type': 'application/wasm',
+            'Content-Length': String(blob.size),
+          },
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  return URL.createObjectURL(blob);
+}
 
 export interface EvalResult {
   cp: number; // White POV centipawns
@@ -280,6 +492,7 @@ export class StockfishClient {
   private worker: Worker | null = null;
   private readyPromise: Promise<void> | null = null;
   private abortInit: (() => void) | null = null;
+  private wasmBlobUrl: string | null = null;
   private destroyed = false;
   private currentSkill = 20;
   private cancelActiveEval: (() => void) | null = null;
@@ -303,98 +516,144 @@ export class StockfishClient {
     return new URL(rel, baseUrl).href;
   }
 
+  private getFullWasmUrl(): string {
+    const base =
+      typeof document !== 'undefined' && document.baseURI
+        ? document.baseURI
+        : window.location.href;
+    const baseUrl = new URL(base);
+    if (!baseUrl.pathname.endsWith('/')) {
+      baseUrl.pathname += '/';
+    }
+    return new URL('stockfish/full/stockfish.wasm', baseUrl).href;
+  }
+
   async init(
     multiPv = 2,
-    onDownload?: (progress: EngineDownloadProgress) => void
+    onDownload?: (progress: EngineDownloadProgress) => void,
+    signal?: AbortSignal
   ): Promise<void> {
     if (this.destroyed) throw new Error('StockfishClient destroyed');
     if (this.readyPromise) return this.readyPromise;
 
-    this.readyPromise = new Promise<void>((resolve, reject) => {
-      try {
-        const w = new Worker(this.getWorkerUrl());
-        this.worker = w;
-        let lastActivityAt = Date.now();
-        let ch: MessageChannel | null = null;
+    this.readyPromise = (async () => {
+      let workerSrc = this.getWorkerUrl();
 
-        const cleanupPort = () => {
-          if (ch) {
+      // For Full NNUE (94.6 MB), download via 16 parallel HTTP Range streams + permanent Cache API!
+      if (this.variant === 'full' && typeof window !== 'undefined') {
+        const dlUrl = await loadOrDownloadFullWasmBlobUrl(
+          this.getFullWasmUrl(),
+          signal,
+          onDownload
+        );
+        if (this.destroyed || signal?.aborted) {
+          if (dlUrl.startsWith('blob:')) URL.revokeObjectURL(dlUrl);
+          throw new Error('Analysis cancelled');
+        }
+        if (dlUrl.startsWith('blob:')) {
+          this.wasmBlobUrl = dlUrl;
+          workerSrc = `${workerSrc}#${encodeURIComponent(dlUrl)}`;
+        }
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        try {
+          const w = new Worker(workerSrc);
+          this.worker = w;
+          let lastActivityAt = Date.now();
+          let ch: MessageChannel | null = null;
+
+          const cleanupPort = () => {
+            if (ch) {
+              try {
+                ch.port1.close();
+              } catch {
+                // ignore
+              }
+              ch = null;
+            }
+          };
+
+          const revokeBlob = () => {
+            if (this.wasmBlobUrl) {
+              URL.revokeObjectURL(this.wasmBlobUrl);
+              this.wasmBlobUrl = null;
+            }
+          };
+
+          const failInit = (err: Error) => {
+            clearInterval(watchdog);
+            cleanupPort();
+            revokeBlob();
+            if (this.abortInit) this.abortInit = null;
             try {
-              ch.port1.close();
+              w.terminate();
             } catch {
               // ignore
             }
-            ch = null;
-          }
-        };
-
-        const failInit = (err: Error) => {
-          clearInterval(watchdog);
-          cleanupPort();
-          if (this.abortInit) this.abortInit = null;
-          try {
-            w.terminate();
-          } catch {
-            // ignore
-          }
-          if (this.worker === w) this.worker = null;
-          this.readyPromise = null;
-          reject(err);
-        };
-        this.abortInit = () => failInit(new Error('Analysis cancelled'));
-
-        // Stall watchdog: stays alive as long as bytes keep streaming (handles slow Wi-Fi gracefully!)
-        const stallLimitMs = this.variant === 'full' ? 45_000 : 20_000;
-        const watchdog = setInterval(() => {
-          if (Date.now() - lastActivityAt > stallLimitMs) {
-            failInit(
-              new Error(
-                this.variant === 'full'
-                  ? 'Download stalled for 45s. Switch to Lite WASM (1.8 MB) or retry on faster Wi-Fi.'
-                  : 'Stockfish 19 failed to initialize in time.'
-              )
-            );
-          }
-        }, 2000);
-
-        const onMsg = (ev: MessageEvent<string>) => {
-          lastActivityAt = Date.now();
-          const line = String(ev.data || '');
-          if (line.includes('uciok')) {
-            w.postMessage(`setoption name MultiPV value ${multiPv}`);
-            w.postMessage('setoption name Hash value 48');
-            w.postMessage('isready');
-          } else if (line.includes('readyok')) {
-            clearInterval(watchdog);
-            cleanupPort();
-            this.abortInit = null;
-            w.removeEventListener('message', onMsg);
-            resolve();
-          }
-        };
-
-        w.addEventListener('message', onMsg);
-        w.addEventListener('error', (err) => {
-          failInit(new Error(err?.message || 'Failed to load Stockfish WASM worker.'));
-        });
-
-        // Wire Stockfish.js 19 native streaming download progress port (MB, speed, ETA)
-        if (typeof MessageChannel !== 'undefined' && this.variant === 'full') {
-          ch = new MessageChannel();
-          ch.port1.onmessage = (ev: MessageEvent<EngineDownloadProgress>) => {
-            const d = ev.data;
-            if (!d || typeof d.loaded !== 'number') return;
-            lastActivityAt = Date.now();
-            onDownload?.(d);
+            if (this.worker === w) this.worker = null;
+            this.readyPromise = null;
+            reject(err);
           };
-          w.postMessage({ progressPort: ch.port2 }, [ch.port2]);
-        }
+          this.abortInit = () => failInit(new Error('Analysis cancelled'));
 
-        w.postMessage('uci');
-      } catch (err) {
-        this.readyPromise = null;
-        reject(err instanceof Error ? err : new Error('Failed to start Stockfish worker.'));
-      }
+          // Stall watchdog: stays alive as long as bytes keep streaming (handles WASM compile cleanly!)
+          const stallLimitMs = this.variant === 'full' ? 60_000 : 20_000;
+          const watchdog = setInterval(() => {
+            if (Date.now() - lastActivityAt > stallLimitMs) {
+              failInit(
+                new Error(
+                  this.variant === 'full'
+                    ? 'Full NNUE initialization stalled for 60s. Try Lite WASM (1.8 MB) or retry.'
+                    : 'Stockfish 19 failed to initialize in time.'
+                )
+              );
+            }
+          }, 2000);
+
+          const onMsg = (ev: MessageEvent<string>) => {
+            lastActivityAt = Date.now();
+            const line = String(ev.data || '');
+            if (line.includes('uciok')) {
+              w.postMessage(`setoption name MultiPV value ${multiPv}`);
+              w.postMessage('setoption name Hash value 48');
+              w.postMessage('isready');
+            } else if (line.includes('readyok')) {
+              clearInterval(watchdog);
+              cleanupPort();
+              revokeBlob();
+              this.abortInit = null;
+              w.removeEventListener('message', onMsg);
+              resolve();
+            }
+          };
+
+          w.addEventListener('message', onMsg);
+          w.addEventListener('error', (err) => {
+            failInit(new Error(err?.message || 'Failed to load Stockfish WASM worker.'));
+          });
+
+          // If Range wasn't supported and Worker fetches directly, still show live native progress
+          if (typeof MessageChannel !== 'undefined' && this.variant === 'full' && !this.wasmBlobUrl) {
+            ch = new MessageChannel();
+            ch.port1.onmessage = (ev: MessageEvent<EngineDownloadProgress>) => {
+              const d = ev.data;
+              if (!d || typeof d.loaded !== 'number') return;
+              lastActivityAt = Date.now();
+              onDownload?.(d);
+            };
+            w.postMessage({ progressPort: ch.port2 }, [ch.port2]);
+          }
+
+          w.postMessage('uci');
+        } catch (err) {
+          this.readyPromise = null;
+          reject(err instanceof Error ? err : new Error('Failed to start Stockfish worker.'));
+        }
+      });
+    })().catch((err) => {
+      this.readyPromise = null;
+      throw err;
     });
 
     return this.readyPromise;
@@ -593,6 +852,10 @@ export class StockfishClient {
       const fn = this.abortInit;
       this.abortInit = null;
       fn();
+    }
+    if (this.wasmBlobUrl) {
+      URL.revokeObjectURL(this.wasmBlobUrl);
+      this.wasmBlobUrl = null;
     }
     if (this.cancelActiveEval) {
       this.cancelActiveEval();
@@ -804,19 +1067,21 @@ export async function runGameReview(opts: {
 
   let abortedOrFailed = false;
   try {
-    await client.init(2, (dl) => {
-      opts.onDownloadProgress?.(dl);
-      const loadedMb = (dl.loaded / 1048576).toFixed(1);
-      const totalMb = (dl.total / 1048576).toFixed(1);
-      const pct = Math.min(100, Math.round(dl.percent * 100));
-      opts.onProgress?.(
-        pct,
-        100,
-        dl.percent >= 1
-          ? 'Compiling Stockfish 19 Full NNUE WASM...'
-          : 'Downloading Stockfish 19 Full NNUE...'
-      );
-    });
+    await client.init(
+      2,
+      (dl) => {
+        opts.onDownloadProgress?.(dl);
+        const pct = Math.min(100, Math.round(dl.percent * 100));
+        opts.onProgress?.(
+          pct,
+          100,
+          dl.percent >= 1
+            ? 'Compiling Stockfish 19 Full NNUE WASM...'
+            : 'Downloading Stockfish 19 Full NNUE (16× parallel)...'
+        );
+      },
+      opts.signal
+    );
     opts.signal?.removeEventListener('abort', onAbortDuringInit);
     const evals: EvalResult[] = [];
     for (let i = 0; i < fens.length; i++) {

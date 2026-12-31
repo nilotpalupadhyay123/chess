@@ -424,7 +424,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
         signal: ctrl.signal,
         onProgress: (cur, total, msg) =>
           setProgress((prev) =>
-            msg.startsWith('Downloading Full NNUE')
+            msg.startsWith('Downloading Stockfish 19 Full NNUE')
               ? { ...prev, cur, total, msg, isDownload: true }
               : { cur, total, msg, isDownload: false }
           ),
@@ -435,7 +435,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
             msg:
               dl.percent >= 1
                 ? 'Compiling Stockfish 19 Full NNUE WebAssembly...'
-                : 'Downloading Stockfish 19 Full NNUE...',
+                : 'Downloading Stockfish 19 Full NNUE (16× parallel)...',
             speedText: dl.speedText,
             etaText: dl.etaText,
             loadedMb: (dl.loaded / 1048576).toFixed(1),
