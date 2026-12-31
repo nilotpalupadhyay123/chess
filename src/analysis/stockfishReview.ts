@@ -311,9 +311,16 @@ export class StockfishClient {
           reject(err);
         };
 
+        const timeoutMs = this.variant === 'full' ? 120_000 : 20_000;
         const timeout = setTimeout(() => {
-          failInit(new Error('Stockfish 19 failed to initialize in time.'));
-        }, 15_000);
+          failInit(
+            new Error(
+              this.variant === 'full'
+                ? 'Stockfish 19 Full NNUE (94.6 MB) timed out downloading. Try again or use Lite (1.8 MB).'
+                : 'Stockfish 19 failed to initialize in time.'
+            )
+          );
+        }, timeoutMs);
 
         const onMsg = (ev: MessageEvent<string>) => {
           const line = String(ev.data || '');
@@ -717,7 +724,9 @@ export async function runGameReview(opts: {
   opts.onProgress?.(
     0,
     fens.length,
-    `Loading Stockfish 19 ${variant === 'full' ? 'Full NNUE (94.6 MB)' : 'Lite (1.8 MB)'}...`
+    variant === 'full'
+      ? 'Downloading Stockfish 19 Full NNUE (94.6 MB, cached after first load)...'
+      : 'Loading Stockfish 19 Lite WASM (1.8 MB)...'
   );
 
   try {
@@ -812,9 +821,12 @@ export async function runGameReview(opts: {
       });
 
       counts[mv.color][cls] += 1;
-      const acc = isBook ? 99 : moveAccuracy(winPctLoss);
-      if (mv.color === 'w') wAccList.push(acc);
-      else bAccList.push(acc);
+      // Exclude opening book theory moves from accuracy scoring so short games aren't padded with fake 99% scores!
+      if (!isBook) {
+        const acc = moveAccuracy(winPctLoss);
+        if (mv.color === 'w') wAccList.push(acc);
+        else bAccList.push(acc);
+      }
 
       const opAtPly = detectOpening(sanHistory.slice(0, i + 1));
 
@@ -845,10 +857,19 @@ export async function runGameReview(opts: {
       });
     }
 
-    const avg = (arr: number[]) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 100);
-    const whiteAccuracy = Number(avg(wAccList).toFixed(1));
-    const blackAccuracy = Number(avg(bAccList).toFixed(1));
-    const estElo = (acc: number) => Math.round(Math.max(400, Math.min(2800, 400 + Math.pow(acc / 100, 2.2) * 2300)));
+    // Lichess-style blended accuracy: 50% arithmetic mean + 50% harmonic mean of non-book moves,
+    // so repeated blunders genuinely tank the score instead of being hidden behind book moves or recaptures.
+    const computeGameAccuracy = (arr: number[]) => {
+      if (!arr.length) return 100;
+      const arith = arr.reduce((a, b) => a + b, 0) / arr.length;
+      const harm = arr.length / arr.reduce((sum, v) => sum + 1 / Math.max(1, v), 0);
+      return Number(Math.max(0, Math.min(100, 0.5 * arith + 0.5 * harm)).toFixed(1));
+    };
+    const whiteAccuracy = computeGameAccuracy(wAccList);
+    const blackAccuracy = computeGameAccuracy(bAccList);
+    // Calibrated Elo estimate: 30%->~465, 50%->700, 70%->1223, 80%->1629, 90%->2150, 95%->2458
+    const estElo = (acc: number) =>
+      Math.round(Math.max(400, Math.min(2800, 400 + Math.pow(acc / 100, 3.0) * 2400)));
 
     return {
       moves: analyzedMoves,

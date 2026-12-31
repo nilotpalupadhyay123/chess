@@ -977,11 +977,23 @@ export function applyTournamentAction(
       pgnChess.setHeader('White', wName);
       pgnChess.setHeader('Black', bName);
       pgnChess.setHeader('TimeControl', m.oddsLabel || m.timeControl.label);
-      m.pgn = pgnChess.pgn();
 
       checkSuspiciousTiming(m, action.playerId, moverColor, playersMap.get(action.playerId));
       // Pass pgnChess (full move history) so Threefold Repetition actually triggers!
       finalizeMatchFromChess(t.matches, m, pgnChess, playersMap);
+      const mAfter = t.matches[m.id];
+      const afterStatus: string = mAfter.status;
+      pgnChess.setHeader(
+        'Result',
+        afterStatus === 'finished'
+          ? mAfter.winnerColor === 'w'
+            ? '1-0'
+            : mAfter.winnerColor === 'b'
+            ? '0-1'
+            : '1/2-1/2'
+          : '*'
+      );
+      mAfter.pgn = pgnChess.pgn();
       break;
     }
 

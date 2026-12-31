@@ -508,9 +508,18 @@ export async function makeFriendlyMove(
       pgnChess.setHeader('White', next.whiteName || 'White');
       pgnChess.setHeader('Black', next.blackName || 'Black');
       pgnChess.setHeader('TimeControl', next.timeControlLabel);
-      next.pgn = pgnChess.pgn();
-
       finalizeFriendlyFromChess(next, chess, nowMs);
+      pgnChess.setHeader(
+        'Result',
+        next.status === 'finished'
+          ? next.winnerColor === 'w'
+            ? '1-0'
+            : next.winnerColor === 'b'
+            ? '0-1'
+            : '1/2-1/2'
+          : '*'
+      );
+      next.pgn = pgnChess.pgn();
       return { game: next };
     },
     getServerNow
@@ -1115,9 +1124,18 @@ export async function makeRoomMove(
       pgnChess.setHeader('White', next.whiteName || 'White');
       pgnChess.setHeader('Black', next.blackName || 'Black');
       pgnChess.setHeader('TimeControl', next.timeControlLabel);
-      next.pgn = pgnChess.pgn();
-
       finalizeRoomFromChess(next, chess, nowMs);
+      pgnChess.setHeader(
+        'Result',
+        next.status === 'finished'
+          ? next.winnerColor === 'w'
+            ? '1-0'
+            : next.winnerColor === 'b'
+            ? '0-1'
+            : '1/2-1/2'
+          : '*'
+      );
+      next.pgn = pgnChess.pgn();
       return { room: next };
     },
     getServerNow

@@ -117,7 +117,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
   );
   const [customPgn, setCustomPgn] = useState(initialPgn || getClassicSamplePgn());
   const [showPasteModal, setShowPasteModal] = useState(false);
-  const [depth, setDepth] = useState<number>(10);
+  const [depth, setDepth] = useState<number>(12);
   const [engineVariant, setEngineVariant] = useState<StockfishVariant>('lite');
   const [orientation, setOrientation] = useState<Color>('w');
   const [showBestArrow, setShowBestArrow] = useState(true);
@@ -424,7 +424,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
         const msg = err instanceof Error ? err.message : 'Failed to analyze game.';
         if (engineVariant === 'full') {
           setError(
-            `${msg} — To use the optional 94.6 MB Full Stockfish 19 locally, run "npm run enable-full-stockfish" and refresh (or switch back to Lite 1.8 MB).`
+            `${msg} — Full NNUE (94.6 MB) may still be deploying or blocked on slow Wi-Fi. Try again or switch to Lite WASM (1.8 MB).`
           );
         } else {
           setError(msg);
@@ -529,10 +529,10 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
             onChange={(e) => setEngineVariant(e.target.value as StockfishVariant)}
             disabled={loading}
             className="rounded-lg border border-white/15 bg-[#1d1b18] px-2 py-1.5 text-xs font-semibold text-[#d6d2c9]"
-            title="Switch between Lite (1.8 MB) and optional local Full NNUE (94.6 MB)"
+            title="Switch between fast Lite WASM (1.8 MB) and Full NNUE (94.6 MB, cached after first download)"
           >
             <option value="lite">Lite WASM (1.8 MB)</option>
-            <option value="full">Full NNUE (94.6 MB local)</option>
+            <option value="full">Full NNUE (94.6 MB)</option>
           </select>
 
           <select
