@@ -122,7 +122,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
     [legFilter, legRoundMeta]
   );
 
-  const rrLegs = (tournament.roundRobinLegs || (leagueLegs.length > 0 ? Math.min(3, leagueLegs.length) : 3)) as 1 | 2 | 3;
+  const rrLegs = (tournament.roundRobinLegs || (leagueLegs.length > 0 ? Math.min(3, leagueLegs.length) : 1)) as 1 | 2 | 3;
   const formatSummary = useMemo(
     () =>
       computeFormatSummary({
@@ -256,9 +256,15 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
               </span>
             )}
             {m.status === 'waiting' && (
-              <span className="rounded bg-sky-600 px-1.5 py-0.5 font-bold uppercase text-white">
-                Check-In
-              </span>
+              m.whiteReady && m.blackReady ? (
+                <span className="rounded bg-emerald-500 px-1.5 py-0.5 font-extrabold uppercase text-slate-950 shadow-[0_0_10px_rgba(16,185,129,0.5)]">
+                  Both Ready
+                </span>
+              ) : (
+                <span className="rounded bg-sky-600 px-1.5 py-0.5 font-bold uppercase text-white">
+                  Check-In
+                </span>
+              )
             )}
             {isDone && (
               <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono-tabular font-bold text-emerald-300">
@@ -268,7 +274,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
           </div>
           <span className="font-mono-tabular inline-flex items-center gap-1 text-slate-400">
             <Clock className="h-3 w-3" />
-            {m.oddsLabel || m.timeControl?.label || '10+0'}
+            {m.oddsLabel || m.timeControl?.label || '10+3'}
           </span>
         </div>
 
@@ -653,7 +659,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                   <span className="text-slate-600">•</span>
                 </>
               )}
-              <span className="font-mono-tabular font-bold text-[#fcd34d]">Rapid 10+0</span>
+              <span className="font-mono-tabular font-bold text-[#fcd34d]">Rapid 10+3</span>
             </div>
 
             {leagueMatches.length > 0 && (
@@ -887,9 +893,15 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                                   </span>
                                 )}
                                 {m.status === 'waiting' && (
-                                  <span className="rounded bg-sky-600 px-1.5 py-0.5 font-bold uppercase text-white">
-                                    Check-In
-                                  </span>
+                                  m.whiteReady && m.blackReady ? (
+                                    <span className="rounded bg-emerald-500 px-1.5 py-0.5 font-extrabold uppercase text-slate-950 shadow-[0_0_10px_rgba(16,185,129,0.5)]">
+                                      Both Ready
+                                    </span>
+                                  ) : (
+                                    <span className="rounded bg-sky-600 px-1.5 py-0.5 font-bold uppercase text-white">
+                                      Check-In
+                                    </span>
+                                  )
                                 )}
                                 {isDone && (
                                   <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono-tabular font-bold text-emerald-300">
@@ -899,7 +911,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                               </div>
                               <span className="font-mono-tabular inline-flex items-center gap-1 text-slate-400">
                                 <Clock className="h-3 w-3" />
-                                {m.oddsLabel || m.timeControl?.label || '10+0'}
+                                {m.oddsLabel || m.timeControl?.label || '10+3'}
                               </span>
                             </div>
 
@@ -1091,18 +1103,18 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
               <h3 className="text-base font-bold text-white">Top 4 Playoffs Not Seeded Yet</h3>
               <p className="mx-auto mt-1 max-w-md text-xs text-slate-400">
                 {isFree
-                  ? `After Stage 1 (${rrLegs}× Round-Robin) completes, the Top 4 overall (non-DQ) enter Best-of-3 Semifinals (#1 vs #4, #2 vs #3), a 3rd Place Match, and a Best-of-5 Grand Final.`
-                  : `After Stage 1 (${rrLegs}× Round-Robin) completes, the Top 4 overall (Free or Paid, non-DQ) enter Best-of-3 Semifinals (#1 vs #4, #2 vs #3), a 3rd Place Match, and a Best-of-5 Grand Final.`}
+                  ? `After Stage 1 (${rrLegs}× Round-Robin, 10+3) completes, the Top 4 overall (non-DQ) enter Best-of-3 Semifinals (10+3), a 3rd Place Match (1 game, 10+3), and a Best-of-5 Grand Final (G1–2: 15+10, G3–5: 10+3).`
+                  : `After Stage 1 (${rrLegs}× Round-Robin, 10+3) completes, the Top 4 overall (Free or Paid, non-DQ) enter Best-of-3 Semifinals (10+3), a 3rd Place Match (1 game, 10+3), and a Best-of-5 Grand Final (G1–2: 15+10, G3–5: 10+3).`}
               </p>
             </div>
           ) : (
             <div className="space-y-6">
               {[
-                { sid: 'pf_sf_1', title: 'Semifinal 1 (#1 vs #4)', accent: 'text-slate-200' },
-                { sid: 'pf_sf_2', title: 'Semifinal 2 (#2 vs #3)', accent: 'text-slate-200' },
-                { sid: 'pf_final', title: 'Grand Final', accent: 'text-[#fcd34d]' },
-                { sid: 'pf_third_place', title: '3rd Place Match', accent: 'text-slate-300' },
-              ].map(({ sid, title, accent }) => {
+                { sid: 'pf_sf_1', title: 'Semifinal 1 (#1 vs #4)', accent: 'text-slate-200', formatLabel: 'Best of 3 • 10+3' },
+                { sid: 'pf_sf_2', title: 'Semifinal 2 (#2 vs #3)', accent: 'text-slate-200', formatLabel: 'Best of 3 • 10+3' },
+                { sid: 'pf_final', title: 'Grand Final', accent: 'text-[#fcd34d]', formatLabel: 'Best of 5 • G1–2: 15+10, G3–5: 10+3' },
+                { sid: 'pf_third_place', title: '3rd Place Match', accent: 'text-slate-300', formatLabel: '1 game • 10+3' },
+              ].map(({ sid, title, accent, formatLabel }) => {
                 const s = computePlayoffSeriesSummary(tournament.matches || {}, sid);
                 if (!s) return null;
                 const pA = s.playerAId ? playerMap.get(s.playerAId) : undefined;
@@ -1122,11 +1134,12 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                               : 'Single Match'}{' '}
                             + Tiebreak (Sudden Death)
                           </span>
-                        ) : s.bestOf > 1 ? (
-                          <span className="rounded bg-white/10 px-2 py-0.5 text-[10px] font-bold text-slate-300">
-                            Best of {s.bestOf} • First to {s.targetPoints}.0
+                        ) : (
+                          <span className="rounded bg-white/10 px-2 py-0.5 font-mono-tabular text-[10px] font-bold text-slate-300">
+                            {formatLabel}
+                            {s.bestOf > 1 ? ` • First to ${s.targetPoints}.0` : ''}
                           </span>
-                        ) : null}
+                        )}
                       </div>
                       <div className="font-mono-tabular flex flex-wrap items-center gap-2 text-xs">
                         <span className="font-bold text-white">{pA?.name || 'TBD'}</span>

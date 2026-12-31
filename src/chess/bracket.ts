@@ -3,6 +3,7 @@ import {
   DEFAULT_TOURNAMENT_TIME_CONTROL,
   EndReason,
   EntryTier,
+  FINAL_OPENING_TIME_CONTROL,
   MatchGame,
   Player,
   ProctorPolicy,
@@ -565,6 +566,12 @@ export function computePlayoffSeriesSummary(
   };
 }
 
+export function getFinalGameTimeControl(gameNumber: number): TimeControl {
+  return gameNumber <= 2
+    ? { ...FINAL_OPENING_TIME_CONTROL }
+    : { ...DEFAULT_TOURNAMENT_TIME_CONTROL };
+}
+
 function buildPlayoffSeries(opts: {
   seriesId: string;
   tournamentId: string;
@@ -575,6 +582,7 @@ function buildPlayoffSeries(opts: {
   playerA: Player | null;
   playerB: Player | null;
   defaultTimeControl: TimeControl;
+  getGameTimeControl?: (gameNumber: number) => TimeControl;
   proctorPolicy: ProctorPolicy;
   autoOdds: boolean;
   isSemifinal?: boolean;
@@ -589,6 +597,9 @@ function buildPlayoffSeries(opts: {
   for (let g = 1; g <= opts.bestOf; g++) {
     const id = opts.bestOf > 1 ? `${opts.seriesId}_g${g}` : opts.seriesId;
     const swap = g % 2 === 0; // Higher seed / Slot A plays White in Games 1, 3, 5; Black in 2, 4
+    const gameTimeControl = opts.getGameTimeControl
+      ? opts.getGameTimeControl(g)
+      : opts.defaultTimeControl;
     out[id] = makeMatchBase({
       id,
       tournamentId: opts.tournamentId,
@@ -598,7 +609,7 @@ function buildPlayoffSeries(opts: {
       position: opts.basePosition * 10 + g,
       whitePlayer: swap ? opts.playerB : opts.playerA,
       blackPlayer: swap ? opts.playerA : opts.playerB,
-      defaultTimeControl: opts.defaultTimeControl,
+      defaultTimeControl: gameTimeControl,
       proctorPolicy: opts.proctorPolicy,
       autoOdds: opts.autoOdds,
       isSemifinal: opts.isSemifinal,
@@ -618,10 +629,10 @@ function buildPlayoffSeries(opts: {
 
 /**
  * Generates Top 4 Playoffs bracket:
- *   Semifinal 1: #1 vs #4 (Best of 3, alternating colors)
- *   Semifinal 2: #2 vs #3 (Best of 3, alternating colors)
- *   3rd Place Match: Loser SF1 vs Loser SF2 (1 match)
- *   Grand Final: Winner SF1 vs Winner SF2 (Best of 5, alternating colors)
+ *   Semifinal 1: #1 vs #4 (Best of 3, 10+3, alternating colors)
+ *   Semifinal 2: #2 vs #3 (Best of 3, 10+3, alternating colors)
+ *   3rd Place Match: Loser SF1 vs Loser SF2 (1 match, 10+3)
+ *   Grand Final: Winner SF1 vs Winner SF2 (Best of 5: Games 1-2 15+10, Games 3-5 10+3, alternating colors)
  * Handles 2 or 3 eligible players gracefully too (Direct Grand Final Best of 5).
  */
 export function generateTop4Playoffs(opts: {
@@ -661,6 +672,7 @@ export function generateTop4Playoffs(opts: {
         playerA: seeds[0],
         playerB: seeds[1],
         defaultTimeControl: opts.defaultTimeControl,
+        getGameTimeControl: getFinalGameTimeControl,
         proctorPolicy: opts.proctorPolicy,
         autoOdds: useAutoOdds,
         isFinal: true,
@@ -681,6 +693,7 @@ export function generateTop4Playoffs(opts: {
       playerA: null,
       playerB: null,
       defaultTimeControl: opts.defaultTimeControl,
+      getGameTimeControl: getFinalGameTimeControl,
       proctorPolicy: opts.proctorPolicy,
       autoOdds: useAutoOdds,
       isFinal: true,
@@ -932,9 +945,9 @@ export function recomputeTournamentStandings(t: Tournament): Tournament {
   const normalizedMatches: Record<string, MatchGame> = {};
   for (const [k, m] of Object.entries(t.matches || {})) {
     const wb = m.whiteBaseMs ?? m.timeControl?.baseMs ?? 600_000;
-    const wi = m.whiteIncrementMs ?? m.timeControl?.incrementMs ?? 0;
+    const wi = m.whiteIncrementMs ?? m.timeControl?.incrementMs ?? 3_000;
     const bb = m.blackBaseMs ?? m.timeControl?.baseMs ?? 600_000;
-    const bi = m.blackIncrementMs ?? m.timeControl?.incrementMs ?? 0;
+    const bi = m.blackIncrementMs ?? m.timeControl?.incrementMs ?? 3_000;
     normalizedMatches[k] = {
       ...m,
       stage: m.stage || 'league',
@@ -1013,7 +1026,7 @@ export function formatClock(ms: number): string {
 export function getLiveClocks(match: MatchGame, nowMs: number): { w: number; b: number } {
   let w = match.whiteClockMs;
   let b = match.blackClockMs;
-  if (match.status === 'live' && match.lastMoveAt && match.moves.length > 0) {
+  if (match.status === 'live' && match.lastMoveAt) {
     const elapsed = Math.max(0, nowMs - match.lastMoveAt);
     if (match.turn === 'w') w = Math.max(0, w - elapsed);
     else b = Math.max(0, b - elapsed);

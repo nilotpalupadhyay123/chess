@@ -107,6 +107,7 @@ interface MatchArenaProps {
   incomingSignals: WebRTCSignal[];
   snapshots: Record<string, ProctorSnapshotFrame>;
   onPublishSnapshot: (frame: Omit<ProctorSnapshotFrame, 'updatedAt'>) => void;
+  onSelectMatch?: (matchId: string) => void;
   onBack: () => void;
   onReviewGame: (matchId: string) => void;
 }
@@ -149,6 +150,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   incomingSignals,
   snapshots,
   onPublishSnapshot,
+  onSelectMatch,
   onBack,
   onReviewGame,
 }) => {
@@ -294,7 +296,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
 
   // Auto-claim timeout when either player's independent clock hits 0 (participants/Host only, with retry on blip)
   useEffect(() => {
-    if (match.status !== 'live' || matchMoves.length === 0) {
+    if (match.status !== 'live' || !match.lastMoveAt) {
       timeoutClaimedRef.current = false;
       return;
     }
@@ -309,7 +311,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
         }
       });
     }
-  }, [clocks.w, clocks.b, match.status, matchMoves.length, match.id, isActiveParticipant, isHost, dispatch]);
+  }, [clocks.w, clocks.b, match.status, match.lastMoveAt, match.id, isActiveParticipant, isHost, dispatch]);
 
   // Low-time beep
   useEffect(() => {
@@ -475,7 +477,13 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const snapshotsRef = useRef(snapshots);
   snapshotsRef.current = snapshots;
   useEffect(() => {
-    if (!isActiveParticipant || !myId || match.status === 'finished') return;
+    if (
+      !isActiveParticipant ||
+      !myId ||
+      (match.status !== 'waiting' && match.status !== 'live' && match.status !== 'paused')
+    ) {
+      return;
+    }
     const emit = async () => {
       const existing = snapshotsRef.current[myId];
       if (
@@ -485,17 +493,25 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       ) {
         return; // Host relay is active — skip extra upload!
       }
-      if (!screenStreamRef.current && !cameraStreamRef.current) return;
+      const scrTrackLive = Boolean(
+        screenStreamRef.current?.getVideoTracks().some((t) => t.readyState === 'live')
+      );
+      const camTrackLive = Boolean(
+        cameraStreamRef.current?.getVideoTracks().some((t) => t.readyState === 'live')
+      );
+      if (!scrTrackLive && !camTrackLive) return;
       const [scr, cam] = await Promise.all([
-        captureCompressedSnapshot(screenStreamRef.current, 560, 315, 0.45),
-        captureCompressedSnapshot(cameraStreamRef.current, 192, 144, 0.45),
+        scrTrackLive ? captureCompressedSnapshot(screenStreamRef.current, 560, 315, 0.45) : Promise.resolve(null),
+        camTrackLive ? captureCompressedSnapshot(cameraStreamRef.current, 192, 144, 0.45) : Promise.resolve(null),
       ]);
-      if (scr || cam) {
+      const nextScreen = scrTrackLive ? (scr ?? existing?.screenDataUrl ?? null) : null;
+      const nextCam = camTrackLive ? (cam ?? existing?.cameraDataUrl ?? null) : null;
+      if (nextScreen || nextCam) {
         onPublishSnapshot({
           matchId: match.id,
           playerId: myId,
-          screenDataUrl: scr,
-          cameraDataUrl: cam,
+          screenDataUrl: nextScreen,
+          cameraDataUrl: nextCam,
           source: 'player_fallback',
         });
       }
@@ -503,7 +519,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     emit();
     const timer = window.setInterval(emit, 4000);
     return () => clearInterval(timer);
-  }, [isActiveParticipant, myId, match.id, match.status, screenStream, cameraStream, onPublishSnapshot]);
+  }, [isActiveParticipant, myId, match.id, match.status, screenStream, cameraStream, getServerNow, onPublishSnapshot]);
 
   // Cleanup local streams when unmounting
   useEffect(() => {
@@ -858,7 +874,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       ((color === 'w' ? match.whiteBaseMs : match.blackBaseMs) || 600_000) / 60_000
     );
     const incSec = Math.round(
-      ((color === 'w' ? match.whiteIncrementMs : match.blackIncrementMs) || 0) / 1000
+      ((color === 'w' ? match.whiteIncrementMs : match.blackIncrementMs) ?? 3000) / 1000
     );
 
     return (
@@ -925,23 +941,57 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     const snap = snapshots[player.id];
     const st = proctorStatusesMap[`${match.id}:${player.id}`];
     const frameAgeSec = snap ? Math.max(0, Math.round((getServerNow() - snap.updatedAt) / 1000)) : null;
+    const hasP2P = Boolean(remote?.screen || remote?.camera);
+    const hasFreshSnap = Boolean(snap && frameAgeSec !== null && frameAgeSec < 15);
+    const hasScreenFeed = Boolean(remote?.screen || snap?.screenDataUrl);
+    const hasCamFeed = Boolean(remote?.camera || snap?.cameraDataUrl);
+
+    let statusLabel = 'Waiting for player feed';
+    let statusTone: 'live' | 'sync' | 'off' = 'off';
+    if (hasP2P) {
+      statusLabel = 'LIVE P2P';
+      statusTone = 'live';
+    } else if (hasFreshSnap && hasScreenFeed) {
+      statusLabel = snap?.source === 'host_relay' ? 'LIVE RELAY' : 'LIVE CAM';
+      statusTone = 'live';
+    } else if (hasFreshSnap && hasCamFeed) {
+      statusLabel = 'LIVE CAM';
+      statusTone = 'live';
+    } else if (st?.screenActive || st?.cameraActive) {
+      statusLabel = 'Connecting...';
+      statusTone = 'sync';
+    } else if (hasScreenFeed || hasCamFeed) {
+      statusLabel = snap?.source === 'host_relay' ? 'LIVE RELAY' : 'LIVE CAM';
+      statusTone = 'sync';
+    }
 
     return (
       <div key={player.id} className="overflow-hidden rounded-xl border border-white/10 bg-[#131720]">
-        <div className="flex items-center justify-between border-b border-white/8 px-3 py-2 text-[11px]">
+        <div className="flex items-center justify-between gap-2 border-b border-white/8 px-3 py-2 text-[11px]">
           <div className="flex min-w-0 items-center gap-1.5 font-bold text-white">
-            <span className="h-2 w-2 rounded-full bg-emerald-400" />
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                statusTone === 'live'
+                  ? 'animate-pulse-soft bg-emerald-400'
+                  : statusTone === 'sync'
+                  ? 'bg-amber-400'
+                  : 'bg-slate-500'
+              }`}
+            />
             <span className="truncate">{player.name}</span>
             <span className="text-[10px] font-normal text-slate-400">({label})</span>
           </div>
-          <span className="font-mono-tabular text-[10px] text-slate-400">
-            {remote?.screen
-              ? 'LIVE P2P'
-              : frameAgeSec !== null && frameAgeSec < 15
-              ? `${snap?.source === 'host_relay' ? 'Relay' : 'Cam'} ${frameAgeSec}s`
-              : st?.screenActive
-              ? 'Syncing...'
-              : 'Offline'}
+          <span
+            className={`font-mono-tabular shrink-0 rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wider ${
+              statusTone === 'live'
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : statusTone === 'sync'
+                ? 'bg-amber-500/20 text-amber-200'
+                : 'bg-white/5 text-slate-400'
+            }`}
+          >
+            {statusLabel}
+            {!hasP2P && frameAgeSec !== null && (hasScreenFeed || hasCamFeed) ? ` ${frameAgeSec}s` : ''}
           </span>
         </div>
 
@@ -954,32 +1004,44 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
             <button
               type="button"
               onClick={() => setExpandedFeed({ playerId: player.id, playerName: player.name, kind: 'screen' })}
-              className="block h-full w-full cursor-pointer"
-              title="Click to expand screen"
+              className="group relative block h-full w-full cursor-pointer"
+              title="Click to expand Entire Screen"
             >
               <VideoPreview stream={remote.screen} className="h-full w-full object-contain" />
+              <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-bold uppercase text-slate-200 backdrop-blur-sm">
+                <MonitorUp className="h-2.5 w-2.5 text-emerald-400" /> Screen
+              </span>
             </button>
           ) : snap?.screenDataUrl ? (
             <button
               type="button"
               onClick={() => setExpandedFeed({ playerId: player.id, playerName: player.name, kind: 'screen' })}
-              className="block h-full w-full cursor-pointer"
-              title="Click to expand screen"
+              className="group relative block h-full w-full cursor-pointer"
+              title="Click to expand Entire Screen"
             >
               <img src={snap.screenDataUrl} alt={`${player.name} screen`} className="h-full w-full object-contain" />
+              <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-bold uppercase text-slate-200 backdrop-blur-sm">
+                <MonitorUp className="h-2.5 w-2.5 text-emerald-400" /> Screen
+              </span>
             </button>
           ) : (
-            <div className="flex h-full flex-col items-center justify-center gap-1 text-[11px] text-slate-500">
+            <div className="flex h-full flex-col items-center justify-center gap-1 px-3 text-center text-[11px] text-slate-500">
               <Monitor className="h-5 w-5 opacity-50" />
-              <span>{match.proctorPolicy === 'honor' ? 'Honor Mode' : 'No screen feed'}</span>
+              <span>
+                {match.proctorPolicy === 'honor'
+                  ? 'Honor Mode'
+                  : st?.screenActive
+                  ? 'Connecting...'
+                  : 'Waiting for player feed'}
+              </span>
             </div>
           )}
 
-          {!feedsPaused && (remote?.camera || snap?.cameraDataUrl) && (
+          {!feedsPaused && hasCamFeed && (
             <button
               type="button"
               onClick={() => setExpandedFeed({ playerId: player.id, playerName: player.name, kind: 'camera' })}
-              className="absolute bottom-2 right-2 w-20 cursor-pointer overflow-hidden rounded-lg border-2 border-emerald-400/80 bg-black shadow-xl sm:w-24"
+              className="group absolute bottom-2 right-2 w-24 cursor-pointer overflow-hidden rounded-lg border-2 border-emerald-400/85 bg-black shadow-xl transition hover:scale-[1.03] sm:w-28"
               title="Click to expand webcam"
             >
               {remote?.camera ? (
@@ -987,6 +1049,9 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
               ) : (
                 <img src={snap!.cameraDataUrl!} alt={`${player.name} webcam`} className="aspect-video w-full object-cover" />
               )}
+              <span className="absolute bottom-0.5 left-0.5 inline-flex items-center gap-0.5 rounded bg-black/80 px-1 py-0.5 text-[8px] font-extrabold uppercase tracking-wider text-emerald-300">
+                <Camera className="h-2 w-2" /> Cam
+              </span>
             </button>
           )}
         </div>
@@ -1081,15 +1146,25 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {isHost && (match.status === 'live' || match.status === 'paused' || match.status === 'waiting') && (
+          {isHost &&
+            (match.status === 'live' ||
+              match.status === 'paused' ||
+              match.status === 'waiting' ||
+              match.status === 'pending') && (
             <>
-              {match.status === 'waiting' && (
+              {(match.status === 'waiting' || match.status === 'pending') &&
+                match.whiteId &&
+                match.blackId && (
                 <button
                   type="button"
                   onClick={() => dispatch({ type: 'START_MATCH', matchId: match.id })}
-                  className="btn-chess-primary inline-flex items-center gap-1 px-2.5 py-1.5 text-xs"
+                  className={`btn-chess-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs ${
+                    match.whiteReady && match.blackReady
+                      ? 'ring-2 ring-emerald-300 shadow-[0_0_20px_rgba(16,185,129,0.65)]'
+                      : ''
+                  }`}
                 >
-                  <Play className="h-3.5 w-3.5" /> Force Start
+                  <Play className="h-3.5 w-3.5" /> Start Game (Start Clocks)
                 </button>
               )}
               {match.status === 'live' && (
@@ -1184,6 +1259,84 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Parallel Live Boards Switcher */}
+      {(() => {
+        if (!onSelectMatch || (isActiveParticipant && match.status !== 'finished')) return null;
+        const parallelBoards = allMatches
+          .filter((m) => m.status === 'live' || m.status === 'waiting' || m.status === 'paused')
+          .sort((a, b) => {
+            const rank = (s: MatchGame['status']) => (s === 'live' ? 0 : s === 'waiting' ? 1 : 2);
+            return rank(a.status) - rank(b.status) || a.round - b.round || a.position - b.position;
+          });
+        if (parallelBoards.length <= 1) return null;
+        return (
+          <div className="flex items-center gap-2 overflow-x-auto rounded-2xl border border-white/8 bg-[#131720] px-3 py-2">
+            <span className="shrink-0 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+              Parallel Boards ({parallelBoards.length})
+            </span>
+            <div className="flex items-center gap-1.5">
+              {parallelBoards.map((bm) => {
+                const wp = tournament.players.find((p) => p.id === bm.whiteId);
+                const bp = tournament.players.find((p) => p.id === bm.blackId);
+                const active = bm.id === match.id;
+                const bothReady = bm.status === 'waiting' && bm.whiteReady && bm.blackReady;
+                return (
+                  <button
+                    key={bm.id}
+                    type="button"
+                    onClick={() => onSelectMatch(bm.id)}
+                    className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-bold transition ${
+                      active
+                        ? 'border-emerald-400 bg-emerald-500/20 text-white shadow'
+                        : bm.status === 'live'
+                        ? 'border-red-500/35 bg-[#181d27] text-slate-200 hover:border-emerald-400/50'
+                        : 'border-white/10 bg-[#181d27] text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        bm.status === 'live'
+                          ? 'animate-pulse-soft bg-red-500'
+                          : bothReady
+                          ? 'bg-emerald-400'
+                          : bm.status === 'waiting'
+                          ? 'bg-sky-400'
+                          : 'bg-amber-400'
+                      }`}
+                    />
+                    <span className="text-[10px] uppercase text-slate-400">{bm.roundName}</span>
+                    <span className="text-slate-600">•</span>
+                    <span className="max-w-[160px] truncate text-white">
+                      {wp?.name || 'TBD'} vs {bp?.name || 'TBD'}
+                    </span>
+                    <span className="text-slate-600">•</span>
+                    <span
+                      className={`text-[10px] uppercase ${
+                        bm.status === 'live'
+                          ? 'text-red-300'
+                          : bothReady
+                          ? 'text-emerald-300'
+                          : bm.status === 'waiting'
+                          ? 'text-sky-300'
+                          : 'text-amber-300'
+                      }`}
+                    >
+                      {bm.status === 'live'
+                        ? 'Live'
+                        : bothReady
+                        ? 'Both Ready'
+                        : bm.status === 'waiting'
+                        ? 'Check-In'
+                        : 'Paused'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Points at Stake Strip (before & during every match!) */}
       {whitePlayer && blackPlayer && match.stage === 'league' && (
@@ -1505,6 +1658,12 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                       </div>
                     )}
 
+                    {match.whiteReady && match.blackReady && (
+                      <div className="mt-3 rounded-xl border border-emerald-500/45 bg-emerald-500/15 px-3 py-2 text-center text-xs font-extrabold text-emerald-200">
+                        Both Players Ready — Waiting for Host to Start Game
+                      </div>
+                    )}
+
                     <div className="mt-3 text-[11px] text-slate-400">
                       White: <strong className={match.whiteReady ? 'text-emerald-400' : ''}>{match.whiteReady ? 'Ready' : 'Waiting'}</strong> • Black:{' '}
                       <strong className={match.blackReady ? 'text-emerald-400' : ''}>{match.blackReady ? 'Ready' : 'Waiting'}</strong>
@@ -1517,9 +1676,11 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                       className="btn-chess-primary mt-3 flex w-full items-center justify-center gap-2 py-2.5 text-sm"
                     >
                       <CheckCircle2 className="h-4 w-4" />
-                      {(playerColor === 'w' ? match.whiteReady : match.blackReady)
+                      {match.whiteReady && match.blackReady
+                        ? 'Both Players Ready — Waiting for Host to Start Game'
+                        : (playerColor === 'w' ? match.whiteReady : match.blackReady)
                         ? 'Ready — Waiting for Opponent'
-                        : 'Check In & Start'}
+                        : 'Check In & Ready Up'}
                     </button>
                   </div>
                 </div>
@@ -1660,7 +1821,9 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
               {matchMoves.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center py-10 text-center text-xs text-slate-500">
                   {match.status === 'live'
-                    ? 'White to make move 1. Clock starts ticking after move 1.'
+                    ? "Game live — White's clock is running! White to make move 1."
+                    : match.status === 'waiting' && match.whiteReady && match.blackReady
+                    ? 'Both players ready — waiting for Host to start game.'
                     : 'Waiting for match start.'}
                 </div>
               ) : (

@@ -85,19 +85,19 @@ function normalizeTournamentArrays(val: Tournament): Tournament {
     m.previousGames = toDenseArray(m.previousGames);
     m.stage = m.stage || 'league';
     m.whiteBaseMs = m.whiteBaseMs ?? m.timeControl?.baseMs ?? 600_000;
-    m.whiteIncrementMs = m.whiteIncrementMs ?? m.timeControl?.incrementMs ?? 0;
+    m.whiteIncrementMs = m.whiteIncrementMs ?? m.timeControl?.incrementMs ?? 3_000;
     m.blackBaseMs = m.blackBaseMs ?? m.timeControl?.baseMs ?? 600_000;
-    m.blackIncrementMs = m.blackIncrementMs ?? m.timeControl?.incrementMs ?? 0;
+    m.blackIncrementMs = m.blackIncrementMs ?? m.timeControl?.incrementMs ?? 3_000;
   }
   val.proctorStatuses = val.proctorStatuses || {};
   val.bans = val.bans || {};
   val.removedEmails = val.removedEmails || {};
   val.defaultTimeControl = val.defaultTimeControl || {
-    id: '10+0',
-    label: '10 | 0',
+    id: '10+3',
+    label: '10 | 3',
     category: 'Rapid',
     baseMs: 600_000,
-    incrementMs: 0,
+    incrementMs: 3_000,
   };
   return val;
 }
@@ -284,7 +284,9 @@ const INDEX_SYNC_ACTIONS = new Set<TournamentAction['type']>([
   'SYNC_SHEET_PLAYERS',
   'REMOVE_PLAYER',
   'START_TOURNAMENT',
+  'START_ROUND_PARALLEL',
   'BUILD_LEAGUE_SCHEDULE',
+  'APPLY_OFFICIAL_FORMAT_CLOCKS',
   'SEED_PLAYOFFS',
   'RESET_ALL_MATCHES',
   'OPEN_MATCH',

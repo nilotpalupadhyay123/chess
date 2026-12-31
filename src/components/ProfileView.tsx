@@ -214,8 +214,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         </span>
                       </div>
                       <div className="font-mono-tabular mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
-                        <span>{m.oddsLabel || m.timeControl?.label || '10+0'}</span>
+                        <span>{m.oddsLabel || m.timeControl?.label || '10+3'}</span>
                         <span>• {m.status.toUpperCase()}</span>
+                        {m.status === 'waiting' && m.whiteReady && m.blackReady && (
+                          <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-sans text-[10px] font-bold text-emerald-300">
+                            Waiting for Host to start
+                          </span>
+                        )}
                         {m.resultText && <span className="text-emerald-300">• {m.resultText}</span>}
                         <span className={m.scheduledLabel ? 'font-sans font-semibold text-sky-300' : 'font-sans text-slate-500'}>
                           • {m.scheduledLabel || 'Time TBD (coordinate with Host)'}

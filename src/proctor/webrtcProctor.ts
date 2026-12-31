@@ -131,18 +131,31 @@ export function captureCompressedSnapshot(
   const track = stream.getVideoTracks()[0];
   if (!track || track.readyState !== 'live') return Promise.resolve(null);
 
+  if (typeof document === 'undefined' || !document.body) return Promise.resolve(null);
+
   return new Promise((resolve) => {
     const video = document.createElement('video');
+    video.style.position = 'fixed';
+    video.style.left = '-9999px';
+    video.style.top = '-9999px';
+    video.style.width = '1px';
+    video.style.height = '1px';
+    video.style.opacity = '0';
+    video.style.pointerEvents = 'none';
+    video.autoplay = true;
     video.muted = true;
     video.playsInline = true;
-    video.srcObject = stream;
+    document.body.appendChild(video);
+
     let settled = false;
 
     const cleanup = (result: string | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(guard);
+      video.onloadedmetadata = null;
       video.onloadeddata = null;
+      video.oncanplay = null;
       video.onerror = null;
       try {
         video.pause();
@@ -150,16 +163,20 @@ export function captureCompressedSnapshot(
         // ignore
       }
       video.srcObject = null;
+      if (video.parentNode) {
+        video.parentNode.removeChild(video);
+      }
       resolve(result);
     };
 
-    const guard = window.setTimeout(() => cleanup(null), 1500);
+    const guard = window.setTimeout(() => cleanup(null), 2500);
 
     const drawFrame = () => {
       if (settled) return;
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (!vw || !vh) return;
       try {
-        const vw = video.videoWidth || maxWidth;
-        const vh = video.videoHeight || maxHeight;
         const scale = Math.min(maxWidth / vw, maxHeight / vh, 1);
         const cw = Math.max(1, Math.round(vw * scale));
         const ch = Math.max(1, Math.round(vh * scale));
@@ -178,13 +195,25 @@ export function captureCompressedSnapshot(
       }
     };
 
-    video.onloadeddata = () => {
-      if (video.readyState >= 2) drawFrame();
-      else video.play().then(drawFrame).catch(() => cleanup(null));
+    const tryCapture = () => {
+      if (settled) return;
+      if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+        drawFrame();
+      } else {
+        video.play().then(() => {
+          if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+            drawFrame();
+          }
+        }).catch(() => {});
+      }
     };
 
+    video.onloadedmetadata = tryCapture;
+    video.onloadeddata = tryCapture;
+    video.oncanplay = tryCapture;
     video.onerror = () => cleanup(null);
-    video.play().catch(() => {});
+    video.srcObject = stream;
+    tryCapture();
   });
 }
 

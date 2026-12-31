@@ -399,13 +399,16 @@ export function App() {
   }, [tournament, activeMatchId, activePlayerMatch]);
 
   // Subscribe to bandwidth-safe proctor snapshots for the currently viewed match
+  const tournamentCode = tournament?.code;
+  const resolvedMatchId = resolvedMatch?.id;
   useEffect(() => {
-    if (!transport || !tournament || !resolvedMatch || tab !== 'match') return;
-    const unsub = transport.subscribeProctorSnapshots(tournament.code, resolvedMatch.id, (frames) => {
+    if (!transport || !tournamentCode || !resolvedMatchId || tab !== 'match') return;
+    setSnapshots({});
+    const unsub = transport.subscribeProctorSnapshots(tournamentCode, resolvedMatchId, (frames) => {
       setSnapshots(frames);
     });
     return () => unsub();
-  }, [transport, tournament, resolvedMatch?.id, tab]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [transport, tournamentCode, resolvedMatchId, tab]);
 
   const handleThemeChange = (id: BoardThemeId) => {
     setThemeId(id);
@@ -1065,6 +1068,7 @@ export function App() {
                 incomingSignals={incomingSignals}
                 snapshots={snapshots}
                 onPublishSnapshot={handlePublishSnapshot}
+                onSelectMatch={openMatch}
                 onBack={() => setTab('standings')}
                 onReviewGame={openReview}
               />

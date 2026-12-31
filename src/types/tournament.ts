@@ -76,16 +76,25 @@ export const TIME_CONTROL_PRESETS: TimeControl[] = [
   { id: '8+0', label: '8 | 0', category: 'Rapid', baseMs: 480_000, incrementMs: 0 },
   { id: '10+0', label: '10 | 0', category: 'Rapid', baseMs: 600_000, incrementMs: 0 },
   { id: '10+2', label: '10 | 2', category: 'Rapid', baseMs: 600_000, incrementMs: 2_000 },
+  { id: '10+3', label: '10 | 3', category: 'Rapid', baseMs: 600_000, incrementMs: 3_000 },
   { id: '10+5', label: '10 | 5', category: 'Rapid', baseMs: 600_000, incrementMs: 5_000 },
   { id: '15+10', label: '15 | 10', category: 'Rapid', baseMs: 900_000, incrementMs: 10_000 },
 ];
 
 export const DEFAULT_TOURNAMENT_TIME_CONTROL: TimeControl = {
-  id: '10+0',
-  label: '10 | 0',
+  id: '10+3',
+  label: '10 | 3',
   category: 'Rapid',
   baseMs: 600_000,
-  incrementMs: 0,
+  incrementMs: 3_000,
+};
+
+export const FINAL_OPENING_TIME_CONTROL: TimeControl = {
+  id: '15+10',
+  label: '15 | 10',
+  category: 'Rapid',
+  baseMs: 900_000,
+  incrementMs: 10_000,
 };
 
 export type EntryTier = 'PAID' | 'FREE';

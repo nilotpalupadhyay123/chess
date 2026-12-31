@@ -44,6 +44,7 @@ import {
   parsePlayersCsv,
 } from '../services/sheetSyncService';
 import {
+  DEFAULT_TOURNAMENT_TIME_CONTROL,
   EntryTier,
   MatchGame,
   ProctorPolicy,
@@ -156,7 +157,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
   const [cfgFee, setCfgFee] = useState(String(isFree ? 0 : tournament.entryFeePaid ?? 0));
   const [cfgIsFree, setCfgIsFree] = useState(isFree);
   const [cfgRegOpen, setCfgRegOpen] = useState(regOpen);
-  const [cfgLegs, setCfgLegs] = useState<1 | 2 | 3>((tournament.roundRobinLegs || 3) as 1 | 2 | 3);
+  const [cfgLegs, setCfgLegs] = useState<1 | 2 | 3>((tournament.roundRobinLegs || 1) as 1 | 2 | 3);
   const cfgDirtyRef = useRef(false);
   const flashTimerRef = useRef<number | null>(null);
 
@@ -171,7 +172,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
     setCfgFee(String(isFree ? 0 : tournament.entryFeePaid ?? 0));
     setCfgIsFree(isFree);
     setCfgRegOpen(regOpen);
-    setCfgLegs((tournament.roundRobinLegs || 3) as 1 | 2 | 3);
+    setCfgLegs((tournament.roundRobinLegs || 1) as 1 | 2 | 3);
   }, [
     tournament.name,
     tournament.datesLabel,
@@ -268,7 +269,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
   );
 
   const playersList = tournament.players || [];
-  const rrLegs = (tournament.roundRobinLegs || 3) as 1 | 2 | 3;
+  const rrLegs = (tournament.roundRobinLegs || 1) as 1 | 2 | 3;
   const schedulerSummary = useMemo(
     () =>
       computeFormatSummary({
@@ -597,7 +598,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                 </span>
               </div>
               <p className="text-[11px] leading-relaxed text-slate-400">
-                Use this anytime to add an extra player (e.g. an 8th player) even while registration is closed. Seeds auto-sort by Elo before fixtures are built.
+                You can add an 8th player anytime — before games start the schedule auto-rebuilds to include everyone; mid-league their 10+3 matches are appended without affecting finished games.
               </p>
               <input
                 required
@@ -654,13 +655,23 @@ export const HostPanel: React.FC<HostPanelProps> = ({
 
             {/* Stage 1 & Stage 2 Scheduler */}
             <div className="surface-card space-y-2.5 p-4">
-              <div className="text-sm font-extrabold text-white">Tournament Scheduler</div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-sm font-extrabold text-white">Tournament Scheduler</div>
+                <span className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                  Official: 1× League (10+3)
+                </span>
+              </div>
               <p className="text-[11px] leading-relaxed text-slate-400">
-                Active format: <strong>{rrLegs}× Round-Robin</strong> ({rrLegs} {rrLegs === 1 ? 'game' : 'games'} per pair) → Top 4 Playoffs (<strong>SF Bo3</strong>, <strong>Final Bo5</strong>). Default clock is <strong>Rapid 10+0 (10 min)</strong> for all matches (adjustable later).
+                Active format: <strong>{rrLegs}× Round-Robin</strong> ({rrLegs} {rrLegs === 1 ? 'game' : 'games'}/pair • Rapid <strong>10+3</strong>). Official format is <strong>1× League (10+3)</strong> (Single Round-Robin • 1 game/pair). You can still rebuild as 2×/3× if desired.
               </p>
               <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 font-mono-tabular text-[11px] text-emerald-200">
-                {playersList.length === 0 ? 'Example (7 players): ' : ''}
-                {schedulerSummary.totalLeagueGames} total league games • {schedulerSummary.leagueGamesPerPlayer}/player ({schedulerSummary.gamesPerPair} {schedulerSummary.gamesPerPair === 1 ? 'game' : 'games'} vs each of {schedulerSummary.opponentsPerPlayer} opponents) • Rapid 10+0
+                {playersList.length === 0 ? 'Example (7p): ' : ''}
+                {schedulerSummary.totalLeagueGames} league games • {schedulerSummary.leagueGamesPerPlayer}/player ({schedulerSummary.gamesPerPair} {schedulerSummary.gamesPerPair === 1 ? 'game' : 'games'} vs each of {schedulerSummary.opponentsPerPlayer} opponents) • Rapid 10+3
+                {playersList.length === 0 && (
+                  <div className="mt-0.5 text-[10px] text-emerald-300/80">
+                    With 8 players (1× RR): 28 league games • 7/player
+                  </div>
+                )}
               </div>
               <div className="grid grid-cols-3 gap-1.5">
                 {([1, 2, 3] as const).map((legs) => (
@@ -671,27 +682,34 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                       if (
                         allMatches.length > 0 &&
                         !window.confirm(
-                          `Rebuild schedule as ${legs}× Round-Robin? This will replace all ${allMatches.length} existing matches (including completed games).`
+                          `Rebuild schedule as ${legs}× Round-Robin (10+3)? This will replace all ${allMatches.length} existing matches (including completed games).`
                         )
                       ) {
                         return;
                       }
                       const ok = await runAction(
-                        { type: 'BUILD_LEAGUE_SCHEDULE', legs, autoOdds: false },
-                        `Generated ${legs === 3 ? 'Triple' : legs === 2 ? 'Double' : 'Single'} Round-Robin (${legs}×)!`
+                        {
+                          type: 'BUILD_LEAGUE_SCHEDULE',
+                          legs,
+                          autoOdds: false,
+                          timeControl: DEFAULT_TOURNAMENT_TIME_CONTROL,
+                        },
+                        `Generated ${legs === 3 ? 'Triple' : legs === 2 ? 'Double' : 'Single'} Round-Robin (${legs}×, Rapid 10+3)!`
                       );
                       if (ok) {
                         setCfgLegs(legs);
                         await onSaveGlobalConfig({ roundRobinLegs: legs });
                       }
                     }}
-                    className={`cursor-pointer rounded-xl border px-2 py-2 text-xs font-bold ${
+                    className={`cursor-pointer rounded-xl border px-2 py-2 text-[11px] font-bold transition ${
                       rrLegs === legs
-                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200'
+                        ? 'border-emerald-400 bg-emerald-500/20 text-emerald-100 ring-1 ring-emerald-400/50'
+                        : legs === 1
+                        ? 'border-emerald-500/40 bg-[#131f1b] text-emerald-200 hover:border-emerald-400'
                         : 'border-white/10 bg-[#131720] text-slate-300 hover:border-white/25'
                     }`}
                   >
-                    {legs}× League
+                    {legs === 1 ? '1× League (10+3)' : `${legs}× League`}
                   </button>
                 ))}
               </div>
@@ -701,33 +719,46 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                   if (
                     allMatches.length > 0 &&
                     !window.confirm(
-                      `Shuffle & rebuild ${rrLegs}× Round-Robin? This will replace all ${allMatches.length} existing matches (including completed games).`
+                      `Shuffle & rebuild ${rrLegs}× Round-Robin (10+3)? This will replace all ${allMatches.length} existing matches (including completed games).`
                     )
                   ) {
                     return;
                   }
-                  await runAction(
-                    { type: 'BUILD_LEAGUE_SCHEDULE', legs: rrLegs, shuffle: true, autoOdds: false },
-                    `League (${rrLegs}×) reshuffled with balanced colors!`
+                  const ok = await runAction(
+                    {
+                      type: 'BUILD_LEAGUE_SCHEDULE',
+                      legs: rrLegs,
+                      shuffle: true,
+                      autoOdds: false,
+                      timeControl: DEFAULT_TOURNAMENT_TIME_CONTROL,
+                    },
+                    `League (${rrLegs}×, Rapid 10+3) reshuffled with balanced colors!`
                   );
+                  if (ok) {
+                    await onSaveGlobalConfig({ roundRobinLegs: rrLegs });
+                  }
                 }}
                 className="btn-chess-secondary flex w-full items-center justify-center gap-1.5 py-2 text-xs"
               >
                 <Shuffle className="h-3.5 w-3.5 text-[#fcd34d]" />
-                Shuffle &amp; Rebuild ({rrLegs}× RR)
+                Shuffle &amp; Rebuild ({rrLegs}× RR • 10+3)
               </button>
+              <div className="rounded-xl border border-[#f5b82e]/25 bg-[#f5b82e]/5 px-3 py-2 text-[10px] leading-relaxed text-amber-100/90">
+                Playoffs: <strong>SF Bo3 (10+3)</strong> • <strong>3rd Place Bo1 (10+3)</strong> •{' '}
+                <strong>Grand Final Bo5 (G1–2: 15+10, G3–5: 10+3)</strong>
+              </div>
               <button
                 type="button"
                 onClick={() =>
                   runAction(
                     { type: 'SEED_PLAYOFFS', semiBestOf: 3, finalBestOf: 5, thirdBestOf: 1, autoOdds: false },
-                    'Top 4 Playoffs seeded (Semifinals Bo3 • Grand Final Bo5)!'
+                    'Top 4 Playoffs seeded (SF Bo3 10+3 • 3rd 10+3 • Final Bo5 G1–2: 15+10, G3–5: 10+3)!'
                   )
                 }
                 className="btn-chess-gold flex w-full items-center justify-center gap-1.5 py-2.5 text-xs"
               >
                 <Sparkles className="h-3.5 w-3.5" />
-                Seed Playoffs (SF Bo3 • Final Bo5)
+                Seed Playoffs (SF Bo3 • 3rd • Final Bo5)
               </button>
               {allMatches.length > 0 && (
                 <button
@@ -964,13 +995,26 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                     >
                       {m.status}
                     </span>
+                    {(m.status === 'waiting' || m.status === 'pending') && m.whiteReady && m.blackReady && (
+                      <span className="rounded bg-emerald-500 px-2 py-0.5 text-[10px] font-extrabold uppercase text-slate-950 shadow-[0_0_10px_rgba(16,185,129,0.55)]">
+                        Both Ready
+                      </span>
+                    )}
                     <span className="text-sm font-extrabold text-white">{m.roundName}</span>
                     <span className="font-mono-tabular text-xs text-slate-400">{getMatchClockLabel(m)}</span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {m.status === 'waiting' && (
-                      <button type="button" onClick={() => runAction({ type: 'START_MATCH', matchId: m.id })} className="btn-chess-primary inline-flex items-center gap-1 px-2.5 py-1 text-xs">
-                        <Play className="h-3 w-3" /> Force Start
+                    {(m.status === 'waiting' || m.status === 'pending') && m.whiteId && m.blackId && (
+                      <button
+                        type="button"
+                        onClick={() => runAction({ type: 'START_MATCH', matchId: m.id }, 'Game live — clocks started!')}
+                        className={`btn-chess-primary inline-flex items-center gap-1 px-2.5 py-1 text-xs ${
+                          m.whiteReady && m.blackReady
+                            ? 'ring-2 ring-emerald-300 shadow-[0_0_16px_rgba(16,185,129,0.6)]'
+                            : ''
+                        }`}
+                      >
+                        <Play className="h-3 w-3" /> Start Game (Start Clocks)
                       </button>
                     )}
                     {m.status === 'live' && (
@@ -1179,7 +1223,13 @@ export const HostPanel: React.FC<HostPanelProps> = ({
           return true;
         });
 
-        const PRESETS = [
+        const PRESETS: Array<{
+          label: string;
+          min: number;
+          inc: number;
+          isDefault?: boolean;
+          displayLabel?: string;
+        }> = [
           { label: '1+0', min: 1, inc: 0 },
           { label: '2+1', min: 2, inc: 1 },
           { label: '3+0', min: 3, inc: 0 },
@@ -1187,11 +1237,30 @@ export const HostPanel: React.FC<HostPanelProps> = ({
           { label: '5+0', min: 5, inc: 0 },
           { label: '5+3', min: 5, inc: 3 },
           { label: '8+0', min: 8, inc: 0 },
-          { label: '10+0', min: 10, inc: 0, isDefault: true },
+          { label: '10+0', min: 10, inc: 0 },
           { label: '10+2', min: 10, inc: 2 },
+          { label: '10+3', min: 10, inc: 3, isDefault: true },
           { label: '10+5', min: 10, inc: 5 },
-          { label: '15+10', min: 15, inc: 10 },
+          { label: '15+10', min: 15, inc: 10, displayLabel: '15+10 Final' },
         ];
+
+        const parallelRoundGroups = Array.from(
+          allMatches
+            .filter((m) => (m.status === 'pending' || m.status === 'waiting') && m.whiteId && m.blackId)
+            .reduce((map, m) => {
+              const entry = map.get(m.round) || {
+                round: m.round,
+                leg: m.stage === 'playoffs' ? undefined : m.leg || 1,
+                total: 0,
+                ready: 0,
+              };
+              entry.total += 1;
+              if (m.whiteReady && m.blackReady) entry.ready += 1;
+              map.set(m.round, entry);
+              return map;
+            }, new Map<number, { round: number; leg?: number; total: number; ready: number }>())
+            .values()
+        ).sort((a, b) => a.round - b.round);
 
         const filterButtons: Array<{ id: typeof matchFilter; label: string }> = [
           { id: 'all', label: `All (${allMatches.length})` },
@@ -1211,8 +1280,9 @@ export const HostPanel: React.FC<HostPanelProps> = ({
           <div className="space-y-2.5 rounded-2xl border border-white/8 bg-[#181d27] p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs text-slate-300">
-                <strong className="text-white">Default Time Control:</strong>{' '}
-                <strong className="text-emerald-300">Rapid 10+0 (10 min)</strong> for ALL matches (League + Playoffs), adjustable later by Host if needed.
+                <strong className="text-white">Official Clocks:</strong>{' '}
+                <strong className="text-emerald-300">Rapid 10+3</strong> (League / SF / 3rd / Final G3–5) •{' '}
+                <strong className="text-[#fcd34d]">Rapid 15+10</strong> (Final G1–2).
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {allMatches.length > 0 && (
@@ -1220,20 +1290,15 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                     type="button"
                     onClick={async () => {
                       const ok = await runAction(
-                        {
-                          type: 'SET_ALL_MATCHES_TIME_CONTROL',
-                          baseMs: 600_000,
-                          incrementMs: 0,
-                          includePlayoffs: true,
-                        },
-                        'Set all pending matches (League + Playoffs) to Rapid 10+0!'
+                        { type: 'APPLY_OFFICIAL_FORMAT_CLOCKS' },
+                        'Applied official clocks (10+3 • Final G1–2: 15+10)!'
                       );
                       if (ok) setClockDrafts({});
                     }}
                     className="btn-chess-primary px-3 py-1.5 text-[11px]"
-                    title="Reset all pending League and Playoff matches to Rapid 10+0"
+                    title="Set League/SF/3rd/Final G3–5 to Rapid 10+3 and Final G1–2 to Rapid 15+10"
                   >
-                    Set All Pending to Rapid 10+0
+                    Apply Official Clocks (10+3 • Final G1–2: 15+10)
                   </button>
                 )}
                 <button
@@ -1252,6 +1317,41 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                 </button>
               </div>
             </div>
+            {parallelRoundGroups.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3 py-2">
+                <span className="mr-1 inline-flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-wider text-emerald-300">
+                  <Play className="h-3 w-3" /> Start Parallel Round:
+                </span>
+                {parallelRoundGroups.map((grp) => (
+                  <button
+                    key={grp.round}
+                    type="button"
+                    onClick={() =>
+                      runAction(
+                        {
+                          type: 'START_ROUND_PARALLEL',
+                          round: grp.round,
+                          ...(grp.leg ? { leg: grp.leg } : {}),
+                        },
+                        `Started Round ${grp.round} (${grp.total} board${grp.total === 1 ? '' : 's'})!`
+                      )
+                    }
+                    className={`cursor-pointer rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                      grp.ready > 0
+                        ? 'border-emerald-400 bg-emerald-500/20 text-emerald-100 shadow-[0_0_12px_rgba(16,185,129,0.45)] hover:bg-emerald-500/30'
+                        : 'border-white/15 bg-[#131720] text-slate-200 hover:border-emerald-400/50 hover:text-white'
+                    }`}
+                  >
+                    Start Round {grp.round} ({grp.total} {grp.total === 1 ? 'board' : 'boards'})
+                    {grp.ready > 0 && (
+                      <span className="ml-1 font-mono-tabular text-[10px] text-emerald-300">
+                        • {grp.ready} ready
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
             {allMatches.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
                 {filterButtons.map((f) => (
@@ -1290,9 +1390,9 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               const isClinchedUnused = Boolean(series?.clinched && m.status === 'pending' && (m.moves || []).length === 0);
               const draft = clockDrafts[m.id] || {
                 wMin: String(Number(((m.whiteBaseMs || 600_000) / 60_000).toFixed(2))),
-                wInc: String(Math.round((m.whiteIncrementMs || 0) / 1000)),
+                wInc: String(Math.round((m.whiteIncrementMs ?? 3000) / 1000)),
                 bMin: String(Number(((m.blackBaseMs || 600_000) / 60_000).toFixed(2))),
-                bInc: String(Math.round((m.blackIncrementMs || 0) / 1000)),
+                bInc: String(Math.round((m.blackIncrementMs ?? 3000) / 1000)),
               };
 
               return (
@@ -1304,6 +1404,11 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                         <span className="rounded bg-white/10 px-2 py-0.5 text-[10px] uppercase text-emerald-300">
                           {m.status}
                         </span>
+                        {(m.status === 'waiting' || m.status === 'pending') && m.whiteReady && m.blackReady && (
+                          <span className="rounded bg-emerald-500 px-2 py-0.5 text-[10px] font-extrabold uppercase text-slate-950 shadow-[0_0_10px_rgba(16,185,129,0.55)]">
+                            Both Ready
+                          </span>
+                        )}
                         {isClinchedUnused && (
                           <span className="rounded border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-200">
                             Series Clinched
@@ -1368,7 +1473,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                                 `Set time control to ${pr.label}`
                               );
                             }}
-                            title={pr.isDefault ? 'Default tournament time control: Rapid 10+0' : `Set clock to ${pr.label}`}
+                            title={pr.isDefault ? 'Official default time control: Rapid 10+3' : pr.displayLabel ? `${pr.displayLabel} (Grand Final Games 1–2)` : `Set clock to ${pr.label}`}
                             className={`cursor-pointer rounded-md border px-2 py-0.5 font-mono-tabular text-[10px] font-bold transition ${
                               getMatchClockLabel(m) === pr.label
                                 ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
@@ -1377,7 +1482,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                                 : 'border-white/10 bg-[#0e1117] text-slate-300 hover:border-white/25 hover:text-white'
                             }`}
                           >
-                            {pr.isDefault ? `${pr.label} ★` : pr.label}
+                            {pr.isDefault ? `${pr.label} ★` : pr.displayLabel || pr.label}
                           </button>
                         ))}
                       </div>
@@ -1523,8 +1628,16 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                       </button>
                     )}
                     {w && b && (m.status === 'pending' || m.status === 'waiting') && (
-                      <button type="button" onClick={() => runAction({ type: 'START_MATCH', matchId: m.id }, 'Match live!')} className="btn-chess-secondary px-3 py-1.5 text-xs">
-                        Force Start
+                      <button
+                        type="button"
+                        onClick={() => runAction({ type: 'START_MATCH', matchId: m.id }, 'Game live — clocks started!')}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs ${
+                          m.whiteReady && m.blackReady
+                            ? 'btn-chess-primary ring-2 ring-emerald-300 shadow-[0_0_18px_rgba(16,185,129,0.65)]'
+                            : 'btn-chess-secondary'
+                        }`}
+                      >
+                        <Play className="h-3.5 w-3.5" /> Start Game (Start Clocks)
                       </button>
                     )}
                     {m.status === 'live' && (
@@ -1853,7 +1966,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                           : 'border-white/10 bg-[#0e1117] text-slate-300 hover:border-white/25'
                       }`}
                     >
-                      {legs}× ({legs === 1 ? 'Single' : legs === 2 ? 'Double' : 'Triple'})
+                      {legs}× ({legs === 1 ? 'Single • Official' : legs === 2 ? 'Double' : 'Triple'})
                     </button>
                   ))}
                 </div>

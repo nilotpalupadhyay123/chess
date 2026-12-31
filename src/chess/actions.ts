@@ -6,6 +6,7 @@ import {
   createPlayer,
   generateBergerRoundRobin,
   generateTop4Playoffs,
+  getFinalGameTimeControl,
   recomputeTournamentStandings,
   uid,
 } from './bracket';
@@ -72,12 +73,14 @@ export type TournamentAction =
   | { type: 'TOGGLE_PLAYER_PAID'; playerId: string; entryTier: EntryTier }
   | { type: 'CONVERT_ALL_TO_FREE' }
   | { type: 'LINK_PLAYER_UID'; playerId: string; uid: string; email: string }
-  | { type: 'BUILD_LEAGUE_SCHEDULE'; legs: 1 | 2 | 3; shuffle?: boolean; autoOdds?: boolean }
+  | { type: 'BUILD_LEAGUE_SCHEDULE'; legs: 1 | 2 | 3; shuffle?: boolean; autoOdds?: boolean; timeControl?: TimeControl }
   | { type: 'AUTO_APPLY_TIME_ODDS' }
+  | { type: 'APPLY_OFFICIAL_FORMAT_CLOCKS' }
   | { type: 'SET_ALL_MATCHES_TIME_CONTROL'; baseMs: number; incrementMs: number; includePlayoffs?: boolean }
-  | { type: 'SEED_PLAYOFFS'; includeThirdPlace?: boolean; semiBestOf?: number; finalBestOf?: number; thirdBestOf?: number; autoOdds?: boolean }
+  | { type: 'SEED_PLAYOFFS'; includeThirdPlace?: boolean; semiBestOf?: number; finalBestOf?: number; thirdBestOf?: number; autoOdds?: boolean; useOfficialFormat?: boolean }
   | { type: 'RESET_ALL_MATCHES' }
   | { type: 'START_TOURNAMENT' }
+  | { type: 'START_ROUND_PARALLEL'; round: number; leg?: number }
   | {
       type: 'CONFIGURE_MATCH';
       matchId: string;
@@ -129,10 +132,12 @@ export const HOST_ONLY_ACTIONS = new Set<TournamentAction['type']>([
   'CONVERT_ALL_TO_FREE',
   'BUILD_LEAGUE_SCHEDULE',
   'AUTO_APPLY_TIME_ODDS',
+  'APPLY_OFFICIAL_FORMAT_CLOCKS',
   'SET_ALL_MATCHES_TIME_CONTROL',
   'SEED_PLAYOFFS',
   'RESET_ALL_MATCHES',
   'START_TOURNAMENT',
+  'START_ROUND_PARALLEL',
   'CONFIGURE_MATCH',
   'SWAP_MATCH_COLORS',
   'OPEN_MATCH',
@@ -448,10 +453,104 @@ export function applyTournamentAction(
         p.disciplineAt = t.bans[banKey].issuedAt;
       }
       t.players.push(p);
-      // Re-seed by Elo desc before matches are generated so manually adding an 8th player seeds accurately
-      if (Object.keys(t.matches).length === 0) {
+      const allMatches = Object.values(t.matches);
+      const leagueMatches = allMatches.filter((m) => m.stage === 'league' || !m.stage);
+      const hasPlayoffs = allMatches.some((m) => m.stage === 'playoffs');
+      if (allMatches.length === 0) {
+        // Re-seed by Elo desc before matches are generated so manually adding an 8th player seeds accurately
         t.players.sort((a, b) => b.elo - a.elo || a.name.localeCompare(b.name));
         t.players.forEach((pl, idx) => { pl.seed = idx + 1; });
+      } else if (
+        !hasPlayoffs &&
+        leagueMatches.length > 0 &&
+        leagueMatches.every((m) => m.status === 'pending' && m.moves.length === 0)
+      ) {
+        // All league matches are still pending with no moves — rebuild cleanly with zero byes
+        const activePlayers = t.players.filter((pl) => !isPlayerBannedOrDQ(pl, t));
+        const bannedPlayers = t.players.filter((pl) => isPlayerBannedOrDQ(pl, t));
+        const sched = generateBergerRoundRobin({
+          tournamentId: t.id,
+          players: activePlayers,
+          legs: t.roundRobinLegs,
+          defaultTimeControl: t.defaultTimeControl || DEFAULT_TOURNAMENT_TIME_CONTROL,
+          proctorPolicy: t.proctorPolicy,
+          autoOdds: false,
+        });
+        t.players = [
+          ...sched.players,
+          ...bannedPlayers.map((pl, idx) => ({ ...pl, seed: sched.players.length + idx + 1 })),
+        ];
+        t.matches = sched.matches;
+        t.totalRounds = sched.totalRounds;
+      } else if (!hasPlayoffs && leagueMatches.length > 0 && !isPlayerBannedOrDQ(p, t)) {
+        // Mid-league late join: append pending fixtures against every existing non-DQ opponent
+        const opponents = t.players.filter((other) => other.id !== p.id && !isPlayerBannedOrDQ(other, t));
+        const maxLeagueRound = leagueMatches.reduce((max, m) => Math.max(max, m.round), 0);
+        const tc = t.defaultTimeControl || DEFAULT_TOURNAMENT_TIME_CONTROL;
+        const oddsLabel = formatTimeOddsLabel(tc.baseMs, tc.incrementMs, tc.baseMs, tc.incrementMs);
+        for (let legNum = 1 as 1 | 2 | 3; legNum <= t.roundRobinLegs; legNum = (legNum + 1) as 1 | 2 | 3) {
+          const r = maxLeagueRound + legNum;
+          opponents.forEach((other, idx) => {
+            let id = `lg_add_${p.id.slice(-6)}_l${legNum}_${idx}`;
+            let suffix = 1;
+            while (t.matches[id]) {
+              id = `lg_add_${p.id.slice(-6)}_l${legNum}_${idx}_${suffix++}`;
+            }
+            const pIsWhite = (idx + legNum) % 2 === 0;
+            t.matches[id] = {
+              id,
+              tournamentId: t.id,
+              stage: 'league',
+              leg: legNum,
+              legRound: r,
+              round: r,
+              roundName: t.roundRobinLegs > 1 ? `Leg ${legNum}/${t.roundRobinLegs} • Late Join` : `Added • Rd ${r}`,
+              position: idx,
+              isThirdPlace: false,
+              isFinal: false,
+              isSemifinal: false,
+              seriesId: null,
+              nextMatchId: null,
+              nextSlot: null,
+              loserNextMatchId: null,
+              loserNextSlot: null,
+              whiteId: pIsWhite ? p.id : other.id,
+              blackId: pIsWhite ? other.id : p.id,
+              status: 'pending',
+              timeControl: { ...tc },
+              whiteBaseMs: tc.baseMs,
+              whiteIncrementMs: tc.incrementMs,
+              blackBaseMs: tc.baseMs,
+              blackIncrementMs: tc.incrementMs,
+              oddsLabel,
+              isArmageddon: false,
+              proctorPolicy: t.proctorPolicy,
+              fen: START_FEN,
+              moves: [],
+              pgn: '',
+              whiteClockMs: tc.baseMs,
+              blackClockMs: tc.baseMs,
+              turn: 'w',
+              lastMoveAt: null,
+              pausedRemainingMs: null,
+              whiteReady: false,
+              blackReady: false,
+              drawOfferFrom: null,
+              takebackOfferFrom: null,
+              winnerId: null,
+              winnerColor: null,
+              endReason: null,
+              resultText: null,
+              brilliantAward: null,
+              startedAt: null,
+              endedAt: null,
+              gameNumber: 1,
+              previousGames: [],
+              integrityEvents: [],
+            };
+          });
+          t.totalRounds = Math.max(t.totalRounds, r);
+        }
       }
       break;
     }
@@ -618,11 +717,13 @@ export function applyTournamentAction(
       if (activePlayers.length < 2) {
         return { tournament: current, error: 'Need at least 2 active players to build a Round-Robin schedule.' };
       }
+      const tc = action.timeControl ? { ...action.timeControl } : { ...DEFAULT_TOURNAMENT_TIME_CONTROL };
+      t.defaultTimeControl = tc;
       const sched = generateBergerRoundRobin({
         tournamentId: t.id,
         players: activePlayers,
         legs: action.legs,
-        defaultTimeControl: t.defaultTimeControl,
+        defaultTimeControl: tc,
         proctorPolicy: t.proctorPolicy,
         autoOdds: Boolean(action.autoOdds),
         shuffle: Boolean(action.shuffle),
@@ -669,6 +770,29 @@ export function applyTournamentAction(
           baseMs: sug.whiteBaseMs,
           incrementMs: sug.whiteIncrementMs,
         };
+      }
+      break;
+    }
+
+    case 'APPLY_OFFICIAL_FORMAT_CLOCKS': {
+      t.defaultTimeControl = { ...DEFAULT_TOURNAMENT_TIME_CONTROL };
+      for (const m of Object.values(t.matches)) {
+        if (m.status === 'live' || m.status === 'finished') continue;
+        const isFinalMatch = Boolean(m.isFinal || m.seriesId === 'pf_final');
+        const tc = isFinalMatch
+          ? getFinalGameTimeControl(m.seriesGame ?? 1)
+          : { ...DEFAULT_TOURNAMENT_TIME_CONTROL };
+        const label = formatTimeOddsLabel(tc.baseMs, tc.incrementMs, tc.baseMs, tc.incrementMs);
+        m.isArmageddon = false;
+        m.whiteBaseMs = tc.baseMs;
+        m.whiteIncrementMs = tc.incrementMs;
+        m.blackBaseMs = tc.baseMs;
+        m.blackIncrementMs = tc.incrementMs;
+        m.whiteClockMs = tc.baseMs;
+        m.blackClockMs = tc.baseMs;
+        m.pausedRemainingMs = m.status === 'paused' ? { w: tc.baseMs, b: tc.baseMs } : null;
+        m.oddsLabel = label;
+        m.timeControl = { ...tc };
       }
       break;
     }
@@ -727,11 +851,15 @@ export function applyTournamentAction(
       const leagueRounds = Object.values(t.matches)
         .filter((m) => m.stage === 'league')
         .reduce((max, m) => Math.max(max, m.round), 0);
+      const pfDefaultTc =
+        action.useOfficialFormat === false
+          ? t.defaultTimeControl || DEFAULT_TOURNAMENT_TIME_CONTROL
+          : { ...DEFAULT_TOURNAMENT_TIME_CONTROL };
       const pfMatches = generateTop4Playoffs({
         tournamentId: t.id,
         topSeeds: top4PlayoffSeeds,
         baseRoundOffset: leagueRounds,
-        defaultTimeControl: t.defaultTimeControl,
+        defaultTimeControl: pfDefaultTc,
         proctorPolicy: t.proctorPolicy,
         includeThirdPlace: action.includeThirdPlace ?? t.includeThirdPlace,
         semiBestOf: action.semiBestOf ?? 3,
@@ -785,6 +913,29 @@ export function applyTournamentAction(
       }
       t.started = true;
       t.stage = t.playoffsSeeded ? 'playoffs' : 'league';
+      break;
+    }
+
+    case 'START_ROUND_PARALLEL': {
+      const eligible = Object.values(t.matches).filter(
+        (m) =>
+          m.round === action.round &&
+          (action.leg === undefined || (m.leg || 1) === action.leg) &&
+          (m.status === 'pending' || m.status === 'waiting') &&
+          Boolean(m.whiteId && m.blackId) &&
+          !isPlayerBannedOrDQ(playersMap.get(m.whiteId!), t) &&
+          !isPlayerBannedOrDQ(playersMap.get(m.blackId!), t)
+      );
+      if (eligible.length === 0) {
+        return { tournament: current, error: 'No ready pending/waiting matches in this round.' };
+      }
+      for (const m of eligible) {
+        m.status = 'live';
+        m.startedAt = m.startedAt || nowMs;
+        m.lastMoveAt = nowMs;
+        m.pausedRemainingMs = null;
+      }
+      t.started = true;
       break;
     }
 
@@ -949,11 +1100,6 @@ export function applyTournamentAction(
       if (m.whiteId === action.playerId) m.whiteReady = action.ready;
       if (m.blackId === action.playerId) m.blackReady = action.ready;
       if (m.status === 'pending') m.status = 'waiting';
-      if (m.status === 'waiting' && m.whiteReady && m.blackReady && m.whiteId && m.blackId) {
-        m.status = 'live';
-        m.startedAt = nowMs;
-        m.lastMoveAt = null;
-      }
       break;
     }
 
@@ -969,7 +1115,7 @@ export function applyTournamentAction(
       }
       m.status = 'live';
       m.startedAt = m.startedAt || nowMs;
-      m.lastMoveAt = m.moves.length > 0 ? nowMs : null;
+      m.lastMoveAt = nowMs;
       m.pausedRemainingMs = null;
       t.started = true;
       break;
@@ -986,7 +1132,7 @@ export function applyTournamentAction(
           return { tournament: current, error: 'Not authorized to pause this match.' };
         }
       }
-      if (m.lastMoveAt && m.moves.length > 0) {
+      if (m.lastMoveAt) {
         const elapsed = Math.max(0, nowMs - m.lastMoveAt);
         if (m.turn === 'w') m.whiteClockMs = Math.max(0, m.whiteClockMs - elapsed);
         else m.blackClockMs = Math.max(0, m.blackClockMs - elapsed);
@@ -1014,7 +1160,7 @@ export function applyTournamentAction(
       const m = t.matches[action.matchId];
       if (!m || m.status !== 'paused') break;
       m.status = 'live';
-      m.lastMoveAt = m.moves.length > 0 ? nowMs : null;
+      m.lastMoveAt = nowMs;
       m.pausedRemainingMs = null;
       break;
     }
@@ -1030,7 +1176,7 @@ export function applyTournamentAction(
       }
 
       const chess = new Chess(m.fen);
-      const elapsed = m.lastMoveAt && m.moves.length > 0 ? Math.max(0, nowMs - m.lastMoveAt) : 0;
+      const elapsed = m.lastMoveAt ? Math.max(0, nowMs - m.lastMoveAt) : 0;
 
       if (m.turn === 'w' && m.whiteClockMs - elapsed <= 0) {
         m.whiteClockMs = 0;
@@ -1061,7 +1207,7 @@ export function applyTournamentAction(
       const whiteInc = m.whiteIncrementMs ?? m.timeControl.incrementMs ?? 0;
       const blackInc = m.blackIncrementMs ?? m.timeControl.incrementMs ?? 0;
       if (moverColor === 'w') {
-        m.whiteClockMs = Math.max(0, m.whiteClockMs - elapsed) + (m.moves.length > 0 ? whiteInc : 0);
+        m.whiteClockMs = Math.max(0, m.whiteClockMs - elapsed) + whiteInc;
       } else {
         m.blackClockMs = Math.max(0, m.blackClockMs - elapsed) + blackInc;
       }
@@ -1192,7 +1338,7 @@ export function applyTournamentAction(
       if (m.moves.length === 0) {
         m.whiteClockMs = m.whiteBaseMs;
         m.blackClockMs = m.blackBaseMs;
-        m.lastMoveAt = null;
+        m.lastMoveAt = m.status === 'live' ? nowMs : null;
       } else {
         const prev = m.moves[m.moves.length - 1];
         m.whiteClockMs = prev.whiteClockMs;
@@ -1217,7 +1363,7 @@ export function applyTournamentAction(
 
     case 'CLAIM_TIMEOUT': {
       const m = t.matches[action.matchId];
-      if (!m || m.status !== 'live' || !m.lastMoveAt || m.moves.length === 0) break;
+      if (!m || m.status !== 'live' || !m.lastMoveAt) break;
       const elapsed = Math.max(0, nowMs - m.lastMoveAt);
       if (m.turn === 'w' && m.whiteClockMs - elapsed <= 0) {
         m.whiteClockMs = 0;
@@ -1529,7 +1675,7 @@ export function applyTournamentAction(
       // Pause any live match involving the suspended player immediately
       for (const m of Object.values(t.matches)) {
         if ((m.whiteId === p.id || m.blackId === p.id) && m.status === 'live') {
-          if (m.lastMoveAt && m.moves.length > 0) {
+          if (m.lastMoveAt) {
             const elapsed = Math.max(0, nowMs - m.lastMoveAt);
             if (m.turn === 'w') m.whiteClockMs = Math.max(0, m.whiteClockMs - elapsed);
             else m.blackClockMs = Math.max(0, m.blackClockMs - elapsed);

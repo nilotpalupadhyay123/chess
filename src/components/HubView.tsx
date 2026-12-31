@@ -136,7 +136,7 @@ export const HubView: React.FC<HubViewProps> = ({
 
   const isExampleCount = standings.length === 0;
   const formatPlayerCount = standings.length || 7;
-  const formatLegs = (tournament?.roundRobinLegs || config.roundRobinLegs || 3) as 1 | 2 | 3;
+  const formatLegs = (tournament?.roundRobinLegs || config.roundRobinLegs || 1) as 1 | 2 | 3;
   const includeThirdPlace = tournament?.includeThirdPlace ?? true;
   const formatSummary = useMemo(
     () =>
@@ -195,12 +195,12 @@ export const HubView: React.FC<HubViewProps> = ({
             <p className="text-sm leading-relaxed text-slate-300 sm:text-base">
               {isFree ? (
                 <>
-                  {config.subtitle} • <strong className="text-emerald-300">100% Free Entry ({sym}0)</strong> • Rapid 10+0 (10 min) • Elo-Weighted Scoring.
+                  {config.subtitle} • <strong className="text-emerald-300">100% Free Entry ({sym}0)</strong> • Rapid 10+3 (Final G1–2: 15+10) • Elo-Weighted Scoring.
                 </>
               ) : (
                 <>
                   {config.subtitle} • Hybrid <strong className="text-[#fcd34d]">Paid ({sym}{config.entryFeePaid})</strong> &amp;{' '}
-                  <strong className="text-slate-200">Free ({sym}0)</strong> Entry • Rapid 10+0 (10 min) • Elo-Weighted Scoring.
+                  <strong className="text-slate-200">Free ({sym}0)</strong> Entry • Rapid 10+3 (Final G1–2: 15+10) • Elo-Weighted Scoring.
                 </>
               )}
             </p>
@@ -335,7 +335,7 @@ export const HubView: React.FC<HubViewProps> = ({
             <div className="mt-4 flex items-center justify-between border-t border-white/8 pt-3 text-xs">
               <span className="text-slate-400">Time Control</span>
               <span className="font-bold text-emerald-300">
-                Rapid 10+0 (10 min)
+                10+3 • Final G1–2: 15+10
               </span>
             </div>
           </div>
@@ -645,7 +645,7 @@ export const HubView: React.FC<HubViewProps> = ({
             </p>
           </div>
           <span className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-bold text-emerald-200">
-            Time Control: Rapid 10+0 (10 min) for ALL matches
+            League/SF/3rd: 10+3 • Final G1–2: 15+10
           </span>
         </div>
 
@@ -654,9 +654,9 @@ export const HubView: React.FC<HubViewProps> = ({
             <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Stage 1 • League</div>
             <div className="mt-0.5 text-sm font-black text-white">{formatSummary.legs}× Round-Robin</div>
             <div className="text-[11px] text-slate-400">
-              {formatSummary.gamesPerPair} {formatSummary.gamesPerPair === 1 ? 'game' : 'games'} vs each opponent
+              {formatSummary.gamesPerPair} {formatSummary.gamesPerPair === 1 ? 'game' : 'games'} vs each opponent • Rapid 10+3
               {formatSummary.playerCount >= 2 && (
-                <> ({formatSummary.opponentsPerPlayer} × {formatSummary.gamesPerPair} = {formatSummary.leagueGamesPerPlayer}/player, {formatSummary.totalLeagueGames} total)</>
+                <> ({formatSummary.leagueGamesPerPlayer}/player, {formatSummary.totalLeagueGames} total)</>
               )}
             </div>
           </div>
@@ -665,13 +665,13 @@ export const HubView: React.FC<HubViewProps> = ({
               Stage 2 • Semifinals{includeThirdPlace ? ' & 3rd Place' : ''}
             </div>
             <div className="mt-0.5 text-sm font-black text-white">
-              SF Best of 3{includeThirdPlace ? ' • 3rd Place (1 match)' : ''}
+              SF Best of 3 (10+3){includeThirdPlace ? ' • 3rd Place (1 game, 10+3)' : ''}
             </div>
             <div className="text-[11px] text-slate-400">#1 vs #4 &amp; #2 vs #3</div>
           </div>
           <div className="rounded-xl border border-[#f5b82e]/35 bg-[#f5b82e]/10 px-3.5 py-2.5">
             <div className="text-[10px] font-bold uppercase tracking-wider text-[#fcd34d]">Stage 3 • Grand Final</div>
-            <div className="mt-0.5 text-sm font-black text-white">Best of 5 Matches</div>
+            <div className="mt-0.5 text-sm font-black text-white">Best of 5 • G1–2: 15+10, G3–5: 10+3</div>
             <div className="text-[11px] text-[#fcd34d]/85">Championship series • First to 3.0</div>
           </div>
         </div>
@@ -681,10 +681,14 @@ export const HubView: React.FC<HubViewProps> = ({
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <span className="font-bold uppercase tracking-wider text-slate-300">
               Exact Games Per Player{' '}
-              {isExampleCount && <span className="font-normal normal-case text-slate-400">(Example for 7 players)</span>}
+              {isExampleCount && (
+                <span className="font-normal normal-case text-slate-400">
+                  (7 players shown — 8p: 7 / 10–11 / 12–15)
+                </span>
+              )}
             </span>
             <span className="font-mono-tabular text-slate-400">
-              Rapid 10+0 (adjustable by Host if needed) • Max {formatSummary.totalTournamentMaxGames} tournament games
+              Rapid 10+3 (Final G1–2: 15+10) • Max {formatSummary.totalTournamentMaxGames} tournament games
             </span>
           </div>
           <div className="grid gap-2 sm:grid-cols-3">
@@ -779,21 +783,42 @@ export const HubView: React.FC<HubViewProps> = ({
         const finalGames = playoffList.filter((m) => m.isFinal || m.isThirdPlace || m.seriesId === 'pf_final' || m.seriesId === 'pf_third_place');
 
         const roadmap = [
-          ...(formatSummary.legs >= 1 ? [{ phase: 'Day 1 • Jan 1', title: `Leg 1${formatSummary.legs > 1 ? ` (Game 1/${formatSummary.legs})` : ''}`, detail: `Play every opponent once • Rapid 10+0`, stat: legStats(1) }] : []),
-          ...(formatSummary.legs >= 2 ? [{ phase: 'Day 2 • Jan 2', title: `Leg 2 (Game 2/${formatSummary.legs})`, detail: `Rematch with colors reversed • Rapid 10+0`, stat: legStats(2) }] : []),
-          ...(formatSummary.legs >= 3 ? [{ phase: 'Day 3 • Jan 3', title: `Leg 3 (Game 3/${formatSummary.legs})`, detail: `Final league leg — Top 4 qualify!`, stat: legStats(3) }] : []),
+          ...(formatSummary.legs >= 1
+            ? [{
+                phase: formatSummary.legs === 3 ? 'Day 1 • Jan 1' : 'Stage 1 • League',
+                title: formatSummary.legs === 1 ? '1× Round-Robin (10+3)' : `Leg 1 (Game 1/${formatSummary.legs})`,
+                detail: 'Play every opponent once • Rapid 10+3',
+                stat: legStats(1),
+              }]
+            : []),
+          ...(formatSummary.legs >= 2
+            ? [{
+                phase: 'Day 2 • Jan 2',
+                title: `Leg 2 (Game 2/${formatSummary.legs})`,
+                detail: 'Rematch with colors reversed • Rapid 10+3',
+                stat: legStats(2),
+              }]
+            : []),
+          ...(formatSummary.legs >= 3
+            ? [{
+                phase: 'Day 3 • Jan 3',
+                title: `Leg 3 (Game 3/${formatSummary.legs})`,
+                detail: 'Final league leg — Top 4 qualify! • Rapid 10+3',
+                stat: legStats(3),
+              }]
+            : []),
           {
             phase: formatSummary.legs === 3 ? 'Day 4 • Jan 4' : 'Stage 2',
             title: 'Semifinals (Bo3)',
-            detail: '#1 vs #4 & #2 vs #3 • First to 2.0 • Rapid 10+0',
+            detail: '#1 vs #4 & #2 vs #3 • First to 2.0 • Rapid 10+3',
             stat: { total: sfGames.length, done: sfGames.filter((m) => m.status === 'finished').length },
           },
           {
             phase: formatSummary.legs === 3 ? 'Day 5 • Jan 5' : 'Stage 3',
-            title: includeThirdPlace ? '3rd Place & Final (Bo5)' : 'Grand Final (Bo5)',
+            title: includeThirdPlace ? '3rd Place & Grand Final' : 'Grand Final (Bo5)',
             detail: includeThirdPlace
-              ? '3rd Place (1 game) + Final Bo5 (First to 3.0) • Rapid 10+0'
-              : 'Championship Best of 5 (First to 3.0) • Rapid 10+0',
+              ? '3rd Place (1 game, 10+3) + Final Bo5 (G1–2: 15+10, G3–5: 10+3)'
+              : 'Championship Bo5 (G1–2: 15+10, G3–5: 10+3)',
             stat: { total: finalGames.length, done: finalGames.filter((m) => m.status === 'finished').length },
           },
         ];
@@ -848,7 +873,7 @@ export const HubView: React.FC<HubViewProps> = ({
               </div>
             )}
 
-            <div className={`grid gap-2.5 sm:grid-cols-2 ${roadmap.length >= 5 ? 'lg:grid-cols-5' : 'lg:grid-cols-4'}`}>
+            <div className={`grid gap-2.5 sm:grid-cols-2 ${roadmap.length >= 5 ? 'lg:grid-cols-5' : roadmap.length === 4 ? 'lg:grid-cols-4' : 'lg:grid-cols-3'}`}>
               {roadmap.map((step, i) => {
                 const isDone = step.stat.total > 0 && step.stat.done === step.stat.total;
                 const isActive = step.stat.total > 0 && step.stat.done > 0 && step.stat.done < step.stat.total;
@@ -893,7 +918,7 @@ export const HubView: React.FC<HubViewProps> = ({
                 <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-sky-500/20 text-[11px] font-black text-sky-300">2</span>
                 <div>
                   <div className="font-bold text-white">Join on Desktop &amp; Check In</div>
-                  <div className="text-[11px] text-slate-400">Share Entire Screen + Webcam when Host opens check-in. Match starts automatically once both are ready.</div>
+                  <div className="text-[11px] text-slate-400">Share Entire Screen + Webcam (visible live to spectators). Multiple games can run in parallel, and clocks start when the Host starts each game.</div>
                 </div>
               </div>
               <div className="flex items-start gap-2.5">
@@ -939,7 +964,7 @@ export const HubView: React.FC<HubViewProps> = ({
                           <span className="font-bold uppercase tracking-wider text-slate-400">{m.roundName}</span>
                           <span className="font-mono-tabular inline-flex items-center gap-1 text-[#fcd34d]">
                             <Clock className="h-3 w-3" />
-                            {m.oddsLabel || m.timeControl?.label || '10+0'}
+                            {m.oddsLabel || m.timeControl?.label || '10+3'}
                           </span>
                         </div>
                         <div className="truncate text-xs font-bold text-white">
@@ -971,7 +996,7 @@ export const HubView: React.FC<HubViewProps> = ({
               <span className="h-2.5 w-2.5 rounded-full bg-red-500 animate-pulse-soft" />
               Live Broadcast Boards
             </h2>
-            <span className="text-xs text-slate-400">Spectators see live webcam &amp; screen feeds</span>
+            <span className="text-xs text-slate-400">Parallel live boards — click any board to watch live screen &amp; webcam feeds</span>
           </div>
           <div className="grid gap-3 md:grid-cols-2">
             {liveMatches.map((m) => {
@@ -987,7 +1012,7 @@ export const HubView: React.FC<HubViewProps> = ({
                   <div className="min-w-0 space-y-1">
                     <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider text-emerald-400">
                       <span>{m.roundName}</span>
-                      <span className="font-mono-tabular text-slate-400">• {m.oddsLabel || m.timeControl?.label || '10+0'}</span>
+                      <span className="font-mono-tabular text-slate-400">• {m.oddsLabel || m.timeControl?.label || '10+3'}</span>
                     </div>
                     <div className="truncate text-sm font-bold text-white">
                       {wp?.name || 'TBD'} <span className="text-slate-500">vs</span> {bp?.name || 'TBD'}

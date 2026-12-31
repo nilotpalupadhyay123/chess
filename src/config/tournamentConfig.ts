@@ -47,7 +47,7 @@ function parseEnvHostEmails(): string[] {
 export const DEFAULT_TOURNAMENT_CONFIG: TournamentRuntimeConfig = {
   code: 'NYCA27',
   name: 'New Year Chess Arena 2027',
-  subtitle: '3× Round-Robin (3 games/pair) • Rapid 10+0 • Top 4 Playoffs (SF Bo3 • 3rd Bo1 • Final Bo5)',
+  subtitle: '1× Round-Robin (10+3) • Top 4 Playoffs (SF Bo3 10+3 • 3rd Bo1 10+3 • Final Bo5: 2× 15+10 + 3× 10+3)',
   datesLabel: 'Jan 1–5, 2027',
   startIso: '2027-01-01T00:00:00+05:30',
   endIso: '2027-01-05T23:59:59+05:30',
@@ -67,7 +67,7 @@ export const DEFAULT_TOURNAMENT_CONFIG: TournamentRuntimeConfig = {
     viteEnv.VITE_APPS_SCRIPT_URL ||
     'https://script.google.com/macros/s/AKfycbzDw0JoSbU94tbP9GJtHnyNl0HfmbafNdxap1UculIcWHx_MEfmp_1HX9QZ2wS1HY7m/exec'
   ).trim(),
-  roundRobinLegs: 3,
+  roundRobinLegs: 1,
   format: 'league_playoffs' as TournamentFormat,
   updatedAt: 0,
 };
