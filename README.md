@@ -13,7 +13,7 @@ Production chess tournament web app for **New Year Chess Arena 2027 (Jan 1–5, 
 - **Player-Agreed Time Controls (Host Input)**: Players discuss and agree on the clock for each match, and the Host sets it in Host Panel via 1-click presets (`3+0` to `15+10`) or custom independent White/Black clocks. Optional Elo-based Time Odds button remains available.
 - **Strict Entire-Screen Proctoring & Spectator Broadcast**: Blocks single-tab/window shares (`displaySurface !== 'monitor'`), caps webcam (`320×240 @ 10fps`) and screen (`854×480 @ 6–8fps`), runs WebRTC P2P to Host, and broadcasts compressed Host-Relay/Player-Fallback snapshots to ALL spectators with click-to-expand.
 - **Local Stockfish WASM Engine**: High-contrast locally bundled `cburnett` SVG pieces, Practice Bots, and Game Review (Depth up to 20, Tricky `!?` badge, Variation Sandbox, PGN export).
-- **Unrated Friend Challenges (`Play Friend`)**: Registered tournament players and the Host can challenge each other to casual unrated games (custom clock, Random/White/Black, live server-synced clocks, draw/resign/rematch, Game Review) without proctoring or affecting tournament standings. Stored under `/friendly` in Firebase RTDB (`database.rules.json`) and automatically locked during active official matches.
+- **Unrated Friend Challenges (`Play Friend`)**: Includes **Shareable 6-Char Room Codes** (works even **without logging in** via `?room=XXXXXX` invite link under `/friendlyRooms`!) plus direct invites for registered players and the Host (under `/friendly`). Server-synced clocks, premoves, draw offer, 2-step resign confirm, instant rematch, Game Review, zero auto-abort, no proctoring, and automatically locked during active official matches.
 
 ## Local Development
 

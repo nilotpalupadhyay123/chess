@@ -95,7 +95,15 @@ export function App() {
   const [tournament, setTournament] = useState<Tournament | null>(null);
   const [tournamentLoaded, setTournamentLoaded] = useState(false);
   const [dbError, setDbError] = useState<string | null>(null);
-  const [tab, setTab] = useState<AppTab>('hub');
+  const [initialRoomCode] = useState<string | null>(() => {
+    try {
+      const code = new URLSearchParams(window.location.search).get('room');
+      return code ? code.trim().toUpperCase() : null;
+    } catch {
+      return null;
+    }
+  });
+  const [tab, setTab] = useState<AppTab>(() => (initialRoomCode ? 'friendly' : 'hub'));
   const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
   const [reviewMatchId, setReviewMatchId] = useState<string | null>(null);
   const [reviewPgn, setReviewPgn] = useState<{ pgn: string; white: string; black: string } | null>(null);
@@ -997,6 +1005,7 @@ export function App() {
                 identity={identity}
                 directory={friendlyDirectory}
                 games={friendlyGames}
+                initialRoomCode={initialRoomCode}
                 themeId={themeId}
                 getServerNow={() => transport.getServerNow()}
                 onOpenAuth={() => setShowAuthModal(true)}

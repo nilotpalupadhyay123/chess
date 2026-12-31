@@ -7,12 +7,17 @@ import { getFirebaseBundle } from './firebaseApp';
 import {
   Color,
   FriendlyGame,
+  FriendlyRoom,
   Tournament,
   TournamentRuntimeConfig,
 } from '../types/tournament';
 
 const LS_FRIENDLY = 'nyca27_friendly_games_v1';
+const LS_FRIENDLY_ROOMS = 'nyca27_friendly_rooms_v1';
+const LS_GUEST_ID = 'nyca27_guest_id_v1';
+const LS_GUEST_NAME = 'nyca27_guest_name_v1';
 const BC_NAME = 'nyca27-friendly-v1';
+const BC_ROOMS = 'nyca27-friendly-rooms-v1';
 
 export interface FriendlyDirectoryMember {
   email: string;
@@ -673,4 +678,645 @@ export async function claimFriendlyTimeout(
 
 export function isFriendlyCloudReady(): boolean {
   return isUsingFirebase();
+}
+
+// ============================================================================
+// SHAREABLE CODE ROOMS (Play a friend even WITHOUT logging in!)
+// Stored under /friendlyRooms/{roomCode} — completely isolated from tournament
+// ============================================================================
+
+const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function normalizeRoomCode(raw: string): string {
+  return (raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+}
+
+export function generateRoomCode(): string {
+  let out = '';
+  for (let i = 0; i < 6; i++) {
+    out += ROOM_ALPHABET[Math.floor(Math.random() * ROOM_ALPHABET.length)];
+  }
+  return out;
+}
+
+export function getOrCreateGuestId(): string {
+  try {
+    const existing = localStorage.getItem(LS_GUEST_ID);
+    if (existing) return existing;
+    const fresh = uid('guest');
+    localStorage.setItem(LS_GUEST_ID, fresh);
+    return fresh;
+  } catch {
+    return uid('guest');
+  }
+}
+
+export function getSavedGuestName(): string {
+  try {
+    return localStorage.getItem(LS_GUEST_NAME) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveGuestName(name: string) {
+  try {
+    if (name.trim()) localStorage.setItem(LS_GUEST_NAME, name.trim().slice(0, 32));
+  } catch {
+    // ignore
+  }
+}
+
+function normalizeRoom(r: FriendlyRoom): FriendlyRoom {
+  return {
+    ...r,
+    roomCode: normalizeRoomCode(r.roomCode),
+    moves: Array.isArray(r.moves) ? r.moves : Object.values(r.moves || {}),
+    fen: r.fen || START_FEN,
+    pgn: r.pgn || '',
+    turn: r.turn === 'b' ? 'b' : 'w',
+    whiteId: r.whiteId || null,
+    blackId: r.blackId || null,
+    winnerId: r.winnerId || null,
+  };
+}
+
+function readLocalRooms(): Record<string, FriendlyRoom> {
+  try {
+    const raw = localStorage.getItem(LS_FRIENDLY_ROOMS);
+    return raw ? (JSON.parse(raw) as Record<string, FriendlyRoom>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalRooms(map: Record<string, FriendlyRoom>) {
+  try {
+    localStorage.setItem(LS_FRIENDLY_ROOMS, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+function emitLocalRoom(roomCode: string) {
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const bc = new BroadcastChannel(BC_ROOMS);
+      bc.postMessage({ roomCode });
+      bc.close();
+    }
+  } catch {
+    // ignore
+  }
+  window.dispatchEvent(new CustomEvent('nyca-local-room', { detail: { roomCode } }));
+}
+
+export function getRoomLiveClocks(r: FriendlyRoom, nowMs: number): { w: number; b: number } {
+  let w = r.whiteClockMs;
+  let b = r.blackClockMs;
+  if (r.status === 'active' && r.lastMoveAt && r.moves.length > 0) {
+    const elapsed = Math.max(0, nowMs - r.lastMoveAt);
+    if (r.turn === 'w') w = Math.max(0, w - elapsed);
+    else b = Math.max(0, b - elapsed);
+  }
+  return { w, b };
+}
+
+export function subscribeFriendlyRoom(
+  rawRoomCode: string,
+  cb: (room: FriendlyRoom | null) => void
+): () => void {
+  const roomCode = normalizeRoomCode(rawRoomCode);
+  if (!roomCode) {
+    cb(null);
+    return () => {};
+  }
+  const bundle = getFirebaseBundle();
+  if (bundle?.rtdb) {
+    return onValue(
+      ref(bundle.rtdb, `friendlyRooms/${roomCode}`),
+      (snap) => {
+        const val = snap.val() as FriendlyRoom | null;
+        cb(val ? normalizeRoom(val) : null);
+      },
+      () => cb(null)
+    );
+  }
+
+  const read = () => {
+    const r = readLocalRooms()[roomCode];
+    cb(r ? normalizeRoom(r) : null);
+  };
+  read();
+
+  let bc: BroadcastChannel | null = null;
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      bc = new BroadcastChannel(BC_ROOMS);
+      bc.onmessage = (ev) => {
+        if (ev.data?.roomCode === roomCode) read();
+      };
+    }
+  } catch {
+    bc = null;
+  }
+  const onCustom = (ev: Event) => {
+    if ((ev as CustomEvent).detail?.roomCode === roomCode) read();
+  };
+  const onStorage = (ev: StorageEvent) => {
+    if (ev.key === LS_FRIENDLY_ROOMS) read();
+  };
+  window.addEventListener('nyca-local-room', onCustom);
+  window.addEventListener('storage', onStorage);
+  return () => {
+    bc?.close();
+    window.removeEventListener('nyca-local-room', onCustom);
+    window.removeEventListener('storage', onStorage);
+  };
+}
+
+async function mutateRoom(
+  rawRoomCode: string,
+  updater: (r: FriendlyRoom, nowMs: number) => { room: FriendlyRoom; error?: string },
+  getServerNow: () => number
+): Promise<{ ok: boolean; error?: string; room?: FriendlyRoom }> {
+  const roomCode = normalizeRoomCode(rawRoomCode);
+  const bundle = getFirebaseBundle();
+  const nowMs = getServerNow();
+
+  if (bundle?.rtdb) {
+    let errorMsg: string | undefined;
+    let committed = false;
+    try {
+      const tx = await runTransaction(
+        ref(bundle.rtdb, `friendlyRooms/${roomCode}`),
+        (raw: FriendlyRoom | null) => {
+          if (!raw) {
+            errorMsg = `Room ${roomCode} not found.`;
+            committed = false;
+            return undefined; // Never return null!
+          }
+          const res = updater(normalizeRoom(raw), nowMs);
+          if (res.error) {
+            errorMsg = res.error;
+            committed = false;
+            return undefined;
+          }
+          committed = true;
+          return { ...res.room, updatedAt: nowMs };
+        }
+      );
+      if (!committed || !tx.committed) {
+        return { ok: false, error: errorMsg || 'Update rejected by database.' };
+      }
+      const after = tx.snapshot.val() as FriendlyRoom | null;
+      return { ok: true, room: after ? normalizeRoom(after) : undefined };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? `${err.message} — Make sure Firebase RTDB rules allow /friendlyRooms.`
+            : 'Could not update room.',
+      };
+    }
+  }
+
+  const map = readLocalRooms();
+  const cur = map[roomCode];
+  if (!cur) return { ok: false, error: `Room ${roomCode} not found.` };
+  const res = updater(normalizeRoom(cur), nowMs);
+  if (res.error) return { ok: false, error: res.error };
+  map[roomCode] = { ...res.room, updatedAt: nowMs };
+  writeLocalRooms(map);
+  emitLocalRoom(roomCode);
+  return { ok: true, room: map[roomCode] };
+}
+
+export async function createFriendlyRoom(opts: {
+  hostId: string;
+  hostName: string;
+  colorPref: 'random' | 'w' | 'b';
+  baseMinutes: number;
+  incrementSec: number;
+  getServerNow: () => number;
+}): Promise<{ ok: boolean; error?: string; room?: FriendlyRoom }> {
+  const roomCode = generateRoomCode();
+  const baseMin = Math.max(1, Math.min(120, Math.round(opts.baseMinutes || 5)));
+  const incSec = Math.max(0, Math.min(60, Math.round(opts.incrementSec || 0)));
+  const baseMs = baseMin * 60_000;
+  const incrementMs = incSec * 1000;
+  const nowMs = opts.getServerNow();
+  const cleanHost = (opts.hostName || 'Player 1').trim().slice(0, 32) || 'Player 1';
+
+  const room: FriendlyRoom = {
+    roomCode,
+    status: 'waiting',
+    hostId: opts.hostId,
+    hostName: cleanHost,
+    hostColorPref: opts.colorPref,
+    whiteId: null,
+    whiteName: null,
+    blackId: null,
+    blackName: null,
+    timeControlLabel: `${baseMin}+${incSec}`,
+    baseMs,
+    incrementMs,
+    fen: START_FEN,
+    moves: [],
+    pgn: '',
+    whiteClockMs: baseMs,
+    blackClockMs: baseMs,
+    turn: 'w',
+    lastMoveAt: null,
+    drawOfferFrom: null,
+    winnerId: null,
+    winnerColor: null,
+    resultText: null,
+    endReason: null,
+    createdAt: nowMs,
+    startedAt: null,
+    endedAt: null,
+    updatedAt: nowMs,
+  };
+
+  const bundle = getFirebaseBundle();
+  if (bundle?.rtdb) {
+    try {
+      await set(ref(bundle.rtdb, `friendlyRooms/${roomCode}`), room);
+      return { ok: true, room };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Could not create room: ${err.message}. Publish /friendlyRooms rule in Firebase RTDB.`
+            : 'Could not create room.',
+      };
+    }
+  }
+
+  const map = readLocalRooms();
+  map[roomCode] = room;
+  writeLocalRooms(map);
+  emitLocalRoom(roomCode);
+  return { ok: true, room };
+}
+
+export async function joinFriendlyRoom(
+  rawRoomCode: string,
+  playerId: string,
+  playerName: string,
+  getServerNow: () => number
+): Promise<{ ok: boolean; error?: string; room?: FriendlyRoom; role?: 'player' | 'spectator' }> {
+  const roomCode = normalizeRoomCode(rawRoomCode);
+  if (!roomCode) return { ok: false, error: 'Enter a valid room code.' };
+  const cleanName = (playerName || 'Friend').trim().slice(0, 32) || 'Friend';
+
+  let role: 'player' | 'spectator' = 'spectator';
+  const res = await mutateRoom(
+    roomCode,
+    (r, nowMs) => {
+      if (r.hostId === playerId || r.whiteId === playerId || r.blackId === playerId) {
+        role = 'player';
+        return { room: r };
+      }
+      if (r.status !== 'waiting') {
+        role = 'spectator';
+        return { room: r };
+      }
+      role = 'player';
+      const hostIsWhite =
+        r.hostColorPref === 'w'
+          ? true
+          : r.hostColorPref === 'b'
+          ? false
+          : Math.random() < 0.5;
+      return {
+        room: {
+          ...r,
+          status: 'active',
+          whiteId: hostIsWhite ? r.hostId : playerId,
+          whiteName: hostIsWhite ? r.hostName : cleanName,
+          blackId: hostIsWhite ? playerId : r.hostId,
+          blackName: hostIsWhite ? cleanName : r.hostName,
+          whiteClockMs: r.baseMs,
+          blackClockMs: r.baseMs,
+          startedAt: nowMs,
+          lastMoveAt: null,
+        },
+      };
+    },
+    getServerNow
+  );
+  return { ...res, role };
+}
+
+function finalizeRoomFromChess(r: FriendlyRoom, chess: Chess, nowMs: number) {
+  if (!chess.isGameOver()) return;
+  r.status = 'finished';
+  r.endedAt = nowMs;
+  r.lastMoveAt = null;
+  r.drawOfferFrom = null;
+  if (chess.isCheckmate()) {
+    const wc: Color = chess.turn() === 'w' ? 'b' : 'w';
+    r.winnerColor = wc;
+    r.winnerId = wc === 'w' ? r.whiteId : r.blackId;
+    r.resultText = wc === 'w' ? '1-0' : '0-1';
+    r.endReason = 'checkmate';
+    return;
+  }
+  r.winnerColor = null;
+  r.winnerId = null;
+  r.resultText = '½-½';
+  if (chess.isInsufficientMaterial()) r.endReason = 'insufficient_material';
+  else if (chess.isThreefoldRepetition()) r.endReason = 'threefold_repetition';
+  else if (chess.isStalemate()) r.endReason = 'stalemate';
+  else r.endReason = 'fifty_move';
+}
+
+export async function makeRoomMove(
+  roomCode: string,
+  playerId: string,
+  from: string,
+  to: string,
+  promotion: string | undefined,
+  getServerNow: () => number
+) {
+  return mutateRoom(
+    roomCode,
+    (r, nowMs) => {
+      if (r.status !== 'active') return { room: r, error: 'Game is not active.' };
+      const expected = r.turn === 'w' ? r.whiteId : r.blackId;
+      if (playerId !== expected) return { room: r, error: 'Not your turn.' };
+
+      const elapsed = r.lastMoveAt && r.moves.length > 0 ? Math.max(0, nowMs - r.lastMoveAt) : 0;
+      if (r.turn === 'w' && r.whiteClockMs - elapsed <= 0) {
+        return {
+          room: {
+            ...r,
+            whiteClockMs: 0,
+            status: 'finished',
+            winnerColor: 'b',
+            winnerId: r.blackId,
+            resultText: '0-1',
+            endReason: 'timeout',
+            endedAt: nowMs,
+            lastMoveAt: null,
+            drawOfferFrom: null,
+          },
+        };
+      }
+      if (r.turn === 'b' && r.blackClockMs - elapsed <= 0) {
+        return {
+          room: {
+            ...r,
+            blackClockMs: 0,
+            status: 'finished',
+            winnerColor: 'w',
+            winnerId: r.whiteId,
+            resultText: '1-0',
+            endReason: 'timeout',
+            endedAt: nowMs,
+            lastMoveAt: null,
+            drawOfferFrom: null,
+          },
+        };
+      }
+
+      const chess = new Chess(r.fen);
+      let moved;
+      try {
+        moved = chess.move({
+          from,
+          to,
+          promotion: (promotion as 'q' | 'r' | 'b' | 'n' | undefined) || undefined,
+        });
+      } catch {
+        return { room: r, error: 'Illegal move.' };
+      }
+      if (!moved) return { room: r, error: 'Illegal move.' };
+
+      const next: FriendlyRoom = { ...r, moves: [...r.moves] };
+      if (moved.color === 'w') {
+        next.whiteClockMs = Math.max(0, r.whiteClockMs - elapsed) + (r.moves.length > 0 ? r.incrementMs : 0);
+      } else {
+        next.blackClockMs = Math.max(0, r.blackClockMs - elapsed) + r.incrementMs;
+      }
+      next.fen = chess.fen();
+      next.turn = chess.turn();
+      next.lastMoveAt = nowMs;
+      next.drawOfferFrom = null;
+      next.moves.push({
+        ply: next.moves.length + 1,
+        san: moved.san,
+        uci: `${moved.from}${moved.to}${moved.promotion || ''}`,
+        from: moved.from,
+        to: moved.to,
+        promotion: moved.promotion,
+        color: moved.color,
+        fen: next.fen,
+        timestamp: nowMs,
+        thinkMs: elapsed,
+        whiteClockMs: next.whiteClockMs,
+        blackClockMs: next.blackClockMs,
+      });
+
+      const pgnChess = new Chess();
+      for (const mv of next.moves) {
+        pgnChess.move({ from: mv.from, to: mv.to, promotion: mv.promotion as 'q' | 'r' | 'b' | 'n' | undefined });
+      }
+      pgnChess.setHeader('Event', `Friendly Room ${r.roomCode}`);
+      pgnChess.setHeader('White', next.whiteName || 'White');
+      pgnChess.setHeader('Black', next.blackName || 'Black');
+      pgnChess.setHeader('TimeControl', next.timeControlLabel);
+      next.pgn = pgnChess.pgn();
+
+      finalizeRoomFromChess(next, chess, nowMs);
+      return { room: next };
+    },
+    getServerNow
+  );
+}
+
+export async function resignFriendlyRoom(
+  roomCode: string,
+  playerId: string,
+  getServerNow: () => number
+) {
+  return mutateRoom(
+    roomCode,
+    (r, nowMs) => {
+      if (r.status !== 'active') return { room: r };
+      if (playerId === r.whiteId) {
+        return {
+          room: {
+            ...r,
+            status: 'finished',
+            winnerColor: 'b',
+            winnerId: r.blackId,
+            resultText: '0-1',
+            endReason: 'resignation',
+            endedAt: nowMs,
+            lastMoveAt: null,
+            drawOfferFrom: null,
+          },
+        };
+      }
+      if (playerId === r.blackId) {
+        return {
+          room: {
+            ...r,
+            status: 'finished',
+            winnerColor: 'w',
+            winnerId: r.whiteId,
+            resultText: '1-0',
+            endReason: 'resignation',
+            endedAt: nowMs,
+            lastMoveAt: null,
+            drawOfferFrom: null,
+          },
+        };
+      }
+      return { room: r, error: 'Only seated players can resign.' };
+    },
+    getServerNow
+  );
+}
+
+export async function offerRoomDraw(
+  roomCode: string,
+  playerId: string,
+  getServerNow: () => number
+) {
+  return mutateRoom(
+    roomCode,
+    (r) => {
+      if (r.status !== 'active') return { room: r };
+      if (playerId === r.whiteId) return { room: { ...r, drawOfferFrom: 'w' } };
+      if (playerId === r.blackId) return { room: { ...r, drawOfferFrom: 'b' } };
+      return { room: r, error: 'Only seated players can offer a draw.' };
+    },
+    getServerNow
+  );
+}
+
+export async function respondRoomDraw(
+  roomCode: string,
+  playerId: string,
+  accept: boolean,
+  getServerNow: () => number
+) {
+  return mutateRoom(
+    roomCode,
+    (r, nowMs) => {
+      if (r.status !== 'active' || !r.drawOfferFrom) return { room: r };
+      const myColor: Color | null =
+        playerId === r.whiteId ? 'w' : playerId === r.blackId ? 'b' : null;
+      if (!myColor || myColor === r.drawOfferFrom) return { room: r };
+      if (!accept) return { room: { ...r, drawOfferFrom: null } };
+      return {
+        room: {
+          ...r,
+          status: 'finished',
+          winnerColor: null,
+          winnerId: null,
+          resultText: '½-½',
+          endReason: 'draw_agreement',
+          endedAt: nowMs,
+          lastMoveAt: null,
+          drawOfferFrom: null,
+        },
+      };
+    },
+    getServerNow
+  );
+}
+
+export async function claimRoomTimeout(
+  roomCode: string,
+  getServerNow: () => number
+) {
+  return mutateRoom(
+    roomCode,
+    (r, nowMs) => {
+      if (r.status !== 'active' || !r.lastMoveAt || r.moves.length === 0) return { room: r };
+      const elapsed = Math.max(0, nowMs - r.lastMoveAt);
+      if (r.turn === 'w' && r.whiteClockMs - elapsed <= 0) {
+        return {
+          room: {
+            ...r,
+            whiteClockMs: 0,
+            status: 'finished',
+            winnerColor: 'b',
+            winnerId: r.blackId,
+            resultText: '0-1',
+            endReason: 'timeout',
+            endedAt: nowMs,
+            lastMoveAt: null,
+            drawOfferFrom: null,
+          },
+        };
+      }
+      if (r.turn === 'b' && r.blackClockMs - elapsed <= 0) {
+        return {
+          room: {
+            ...r,
+            blackClockMs: 0,
+            status: 'finished',
+            winnerColor: 'w',
+            winnerId: r.whiteId,
+            resultText: '1-0',
+            endReason: 'timeout',
+            endedAt: nowMs,
+            lastMoveAt: null,
+            drawOfferFrom: null,
+          },
+        };
+      }
+      return { room: r };
+    },
+    getServerNow
+  );
+}
+
+export async function rematchFriendlyRoom(
+  roomCode: string,
+  playerId: string,
+  getServerNow: () => number
+) {
+  return mutateRoom(
+    roomCode,
+    (r, nowMs) => {
+      if (r.status !== 'finished') return { room: r, error: 'Finish the current game first.' };
+      if (playerId !== r.whiteId && playerId !== r.blackId) {
+        return { room: r, error: 'Only seated players can start a rematch.' };
+      }
+      return {
+        room: {
+          ...r,
+          status: 'active',
+          whiteId: r.blackId,
+          whiteName: r.blackName,
+          blackId: r.whiteId,
+          blackName: r.whiteName,
+          fen: START_FEN,
+          moves: [],
+          pgn: '',
+          whiteClockMs: r.baseMs,
+          blackClockMs: r.baseMs,
+          turn: 'w',
+          lastMoveAt: null,
+          drawOfferFrom: null,
+          winnerId: null,
+          winnerColor: null,
+          resultText: null,
+          endReason: null,
+          startedAt: nowMs,
+          endedAt: null,
+        },
+      };
+    },
+    getServerNow
+  );
 }

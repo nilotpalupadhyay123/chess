@@ -265,6 +265,13 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
 
   const clocks = getLiveClocks(match, nowMs);
 
+  // Reset timeout-claim guard whenever switching matches
+  useEffect(() => {
+    timeoutClaimedRef.current = false;
+    setResignConfirm(false);
+    setMoveError('');
+  }, [match.id]);
+
   // Auto-claim timeout when either player's independent clock hits 0 (participants/Host only, with retry on blip)
   useEffect(() => {
     if (match.status !== 'live' || match.moves.length === 0) {
@@ -1880,7 +1887,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      navigator.clipboard.writeText(match.pgn || '');
+                      navigator.clipboard?.writeText(match.pgn || '').catch(() => {});
                       setCopiedPgn(true);
                       setTimeout(() => setCopiedPgn(false), 1600);
                     }}

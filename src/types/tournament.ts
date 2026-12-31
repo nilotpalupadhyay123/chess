@@ -536,6 +536,39 @@ export interface FriendlyGame {
   updatedAt: number;
 }
 
+export type FriendlyRoomStatus = 'waiting' | 'active' | 'finished';
+
+export interface FriendlyRoom {
+  roomCode: string;
+  status: FriendlyRoomStatus;
+  hostId: string;
+  hostName: string;
+  hostColorPref: 'random' | 'w' | 'b';
+  whiteId: string | null;
+  whiteName: string | null;
+  blackId: string | null;
+  blackName: string | null;
+  timeControlLabel: string;
+  baseMs: number;
+  incrementMs: number;
+  fen: string;
+  moves: MoveRecord[];
+  pgn: string;
+  whiteClockMs: number;
+  blackClockMs: number;
+  turn: Color;
+  lastMoveAt: number | null;
+  drawOfferFrom: Color | null;
+  winnerId: string | null;
+  winnerColor: Color | null;
+  resultText: string | null;
+  endReason: string | null;
+  createdAt: number;
+  startedAt: number | null;
+  endedAt: number | null;
+  updatedAt: number;
+}
+
 export interface BotProfile {
   id: string;
   name: string;

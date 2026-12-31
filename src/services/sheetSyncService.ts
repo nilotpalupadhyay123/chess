@@ -100,10 +100,17 @@ export async function fetchPlayersFromAppsScript(appsScriptUrl: string): Promise
     };
   }
 
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 12_000);
   try {
     const url = new URL(clean);
     url.searchParams.set('t', String(Date.now())); // bust CDN cache
-    const res = await fetch(url.toString(), { method: 'GET', redirect: 'follow', cache: 'no-store' });
+    const res = await fetch(url.toString(), {
+      method: 'GET',
+      redirect: 'follow',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
     if (!res.ok) {
       return {
         ok: false,
@@ -130,14 +137,18 @@ export async function fetchPlayersFromAppsScript(appsScriptUrl: string): Promise
 
     return { ok: true, rows };
   } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
     return {
       ok: false,
       rows: [],
-      error:
-        err instanceof Error
-          ? `Sync failed: ${err.message}. Check CORS / deployment ("Execute as: Me", "Who has access: Anyone").`
-          : 'Failed to reach Google Apps Script Web App.',
+      error: isAbort
+        ? 'Google Sheet sync timed out after 12s. Try refreshing again.'
+        : err instanceof Error
+        ? `Sync failed: ${err.message}. Check CORS / deployment ("Execute as: Me", "Who has access: Anyone").`
+        : 'Failed to reach Google Apps Script Web App.',
     };
+  } finally {
+    window.clearTimeout(timeoutId);
   }
 }
 
