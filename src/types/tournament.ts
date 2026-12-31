@@ -99,10 +99,12 @@ export interface TournamentRuntimeConfig {
   entryFeePaid: number;
   brilliancyUnlockPaidCount: number;
   brilliancyPrizeAmount: number;
+  isFreeTournament?: boolean;
+  registrationOpen?: boolean;
   hostEmails: string[];
   googleFormUrl: string;
   appsScriptUrl: string;
-  roundRobinLegs: 1 | 2;
+  roundRobinLegs: 1 | 2 | 3;
   format: TournamentFormat;
   updatedAt: number;
 }
@@ -247,13 +249,16 @@ export interface MatchGame {
   id: string;
   tournamentId: string;
   stage: MatchStage; // 'league' | 'playoffs'
-  leg?: 1 | 2;
+  leg?: 1 | 2 | 3;
   round: number;
   roundName: string;
   position: number;
   isThirdPlace?: boolean;
   isFinal?: boolean;
   isSemifinal?: boolean;
+  seriesId?: string | null;
+  seriesGame?: number;
+  seriesBestOf?: number;
   nextMatchId?: string | null;
   nextSlot?: 'white' | 'black' | null;
   loserNextMatchId?: string | null;
@@ -341,10 +346,12 @@ export interface Tournament {
   entryFeePaid: number;
   brilliancyUnlockPaidCount: number;
   brilliancyPrizeAmount: number;
+  isFreeTournament?: boolean;
+  registrationOpen?: boolean;
   hostEmails: string[];
   googleFormUrl: string;
   appsScriptUrl: string;
-  roundRobinLegs: 1 | 2;
+  roundRobinLegs: 1 | 2 | 3;
   format: TournamentFormat;
   stage: 'registration' | 'league' | 'playoffs' | 'completed';
 
@@ -492,6 +499,42 @@ export const AVATAR_COLORS = [
   '#ea580c',
   '#0284c7',
 ];
+
+export type FriendlyGameStatus = 'pending' | 'active' | 'finished' | 'declined' | 'cancelled';
+
+export interface FriendlyGame {
+  id: string;
+  tournamentCode: string;
+  challengerEmail: string;
+  challengerName: string;
+  challengerColorPref: 'random' | 'w' | 'b';
+  opponentEmail: string;
+  opponentName: string;
+  whiteEmail: string | null;
+  whiteName: string | null;
+  blackEmail: string | null;
+  blackName: string | null;
+  status: FriendlyGameStatus;
+  timeControlLabel: string;
+  baseMs: number;
+  incrementMs: number;
+  fen: string;
+  moves: MoveRecord[];
+  pgn: string;
+  whiteClockMs: number;
+  blackClockMs: number;
+  turn: Color;
+  lastMoveAt: number | null;
+  drawOfferFrom: Color | null;
+  winnerEmail: string | null;
+  winnerColor: Color | null;
+  resultText: string | null;
+  endReason: string | null;
+  createdAt: number;
+  startedAt: number | null;
+  endedAt: number | null;
+  updatedAt: number;
+}
 
 export interface BotProfile {
   id: string;

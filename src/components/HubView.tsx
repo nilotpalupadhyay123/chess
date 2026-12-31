@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
+  CheckCircle2,
   Coins,
   ExternalLink,
+  Lock,
   LogIn,
   Play,
   RefreshCw,
@@ -13,7 +15,7 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
-import { computeStandingsAndPrizePool } from '../chess/scoring';
+import { ELO_SCORING_TIERS, computeStandingsAndPrizePool, formatPtsDelta } from '../chess/scoring';
 import {
   MatchGame,
   ResolvedIdentity,
@@ -82,17 +84,25 @@ export const HubView: React.FC<HubViewProps> = ({
   );
 
   const standings = computed?.standings || [];
+  const isFree = Boolean(
+    config.isFreeTournament ||
+      tournament?.isFreeTournament ||
+      (computed ? computed.prizePool.isFreeTournament : config.entryFeePaid === 0)
+  );
+  const regOpen = config.registrationOpen === true && tournament?.registrationOpen !== false;
+
   const pool = computed?.prizePool || {
+    isFreeTournament: isFree,
     totalPlayers: 0,
     totalPaidCount: 0,
     eligiblePaidCount: 0,
     dqPaidCount: 0,
     freeCount: 0,
-    entryFee: config.entryFeePaid,
+    entryFee: isFree ? 0 : config.entryFeePaid,
     totalPool: 0,
-    brilliancyUnlocked: false,
+    brilliancyUnlocked: isFree,
     brilliancyPrize: 0,
-    brilliancyPaidNeeded: config.brilliancyUnlockPaidCount,
+    brilliancyPaidNeeded: isFree ? 0 : config.brilliancyUnlockPaidCount,
     guaranteedTop5Total: 0,
     refund6PlusTotal: 0,
     profitSurplus: 0,
@@ -100,7 +110,7 @@ export const HubView: React.FC<HubViewProps> = ({
     secondPaidPayout: 0,
     thirdPaidPayout: 0,
     fourthFifthPaidPayout: 0,
-    sixthPlusPaidPayout: Math.round(config.entryFeePaid * 0.5),
+    sixthPlusPaidPayout: isFree ? 0 : Math.round(config.entryFeePaid * 0.5),
     payoutsByPlayerId: {},
     paidRankByPlayerId: {},
   };
@@ -134,6 +144,18 @@ export const HubView: React.FC<HubViewProps> = ({
                 <Calendar className="h-3.5 w-3.5" />
                 {config.datesLabel}
               </span>
+              {isFree && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/45 bg-emerald-500/15 px-3 py-1 text-[11px] font-extrabold uppercase tracking-wider text-emerald-300">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  100% Free Entry
+                </span>
+              )}
+              {!regOpen && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/40 bg-amber-500/15 px-3 py-1 text-[11px] font-extrabold uppercase tracking-wider text-amber-200">
+                  <Lock className="h-3.5 w-3.5" />
+                  Registration Closed
+                </span>
+              )}
               <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-emerald-300">
                 <ShieldCheck className="h-3.5 w-3.5" />
                 Strict Proctoring
@@ -150,12 +172,30 @@ export const HubView: React.FC<HubViewProps> = ({
               {config.name}
             </h1>
             <p className="text-sm leading-relaxed text-slate-300 sm:text-base">
-              {config.subtitle} • Hybrid <strong className="text-[#fcd34d]">Paid ({sym}{config.entryFeePaid})</strong> &amp;{' '}
-              <strong className="text-slate-200">Free ({sym}0)</strong> Entry • Elo-Weighted Scoring • Asymmetric Time Odds.
+              {isFree ? (
+                <>
+                  {config.subtitle} • <strong className="text-emerald-300">100% Free Entry ({sym}0)</strong> • Player-Agreed Time Controls • Elo-Weighted Scoring.
+                </>
+              ) : (
+                <>
+                  {config.subtitle} • Hybrid <strong className="text-[#fcd34d]">Paid ({sym}{config.entryFeePaid})</strong> &amp;{' '}
+                  <strong className="text-slate-200">Free ({sym}0)</strong> Entry • Player-Agreed Time Controls • Elo-Weighted Scoring.
+                </>
+              )}
             </p>
 
             <div className="flex flex-wrap items-center gap-2.5 pt-2">
-              {config.googleFormUrl ? (
+              {!regOpen ? (
+                <button
+                  type="button"
+                  disabled
+                  title="Registration is closed and the Google Form is locked."
+                  className="inline-flex cursor-not-allowed items-center gap-2 rounded-xl border border-amber-400/35 bg-amber-500/15 px-5 py-2.5 text-sm font-bold text-amber-200 opacity-90"
+                >
+                  <Lock className="h-4 w-4" />
+                  Registration Closed
+                </button>
+              ) : config.googleFormUrl ? (
                 <a
                   href={config.googleFormUrl}
                   target="_blank"
@@ -263,134 +303,381 @@ export const HubView: React.FC<HubViewProps> = ({
             )}
 
             <div className="mt-4 flex items-center justify-between border-t border-white/8 pt-3 text-xs">
-              <span className="text-slate-400">Default Control</span>
-              <span className="font-mono-tabular font-bold text-slate-100">
-                {tournament?.defaultTimeControl.label || '10 | 0'} (Odds Auto)
+              <span className="text-slate-400">Time Control</span>
+              <span className="font-bold text-emerald-300">
+                Player-Agreed (Host Set)
               </span>
             </div>
           </div>
         </div>
       </section>
 
+      {/* Announcement Banner: Free Tournament / Registration Closed */}
+      {(isFree || !regOpen) && (
+        <section className="flex flex-col gap-3 rounded-2xl border border-emerald-400/35 bg-gradient-to-r from-emerald-500/12 via-[#131d1f] to-amber-500/10 p-4 shadow-lg sm:flex-row sm:items-center sm:justify-between sm:px-5">
+          <div className="flex items-start gap-3">
+            <div className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-400/35 bg-emerald-500/15 text-emerald-300">
+              {isFree ? <CheckCircle2 className="h-5 w-5" /> : <Lock className="h-5 w-5 text-amber-300" />}
+            </div>
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-extrabold text-white sm:text-base">
+                  {isFree && !regOpen
+                    ? 'Now a 100% Free Tournament — Registration Closed'
+                    : isFree
+                    ? 'Now a 100% Free Tournament — No Entry Fee'
+                    : 'Registration Is Closed'}
+                </h2>
+                {isFree && (
+                  <span className="rounded-md border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-emerald-200">
+                    No Payment Needed
+                  </span>
+                )}
+              </div>
+              <p className="text-xs leading-relaxed text-slate-300">
+                {isFree && !regOpen ? (
+                  <>
+                    Registration is closed and the Google Form is locked. Because only a small group opted for paid entry,
+                    the entry fee has been completely waived — <strong className="text-emerald-200">no payment is required</strong>{' '}
+                    (even if you selected Paid on the form). Everyone competes free for the{' '}
+                    <strong className="text-white">Overall Champion Title</strong>,{' '}
+                    <strong className="text-white">Top 4 Playoffs</strong>, and the{' '}
+                    <strong className="text-teal-300">Best Brilliant Move Award (+1.0 pt)</strong>.
+                  </>
+                ) : isFree ? (
+                  <>
+                    The entry fee has been waived completely — <strong className="text-emerald-200">no payment is required</strong>.
+                    Everyone competes free for the Champion Title, Top 4 Playoffs, and Best Brilliant Move recognition.
+                  </>
+                ) : (
+                  <>
+                    Registration is closed and the Google Form is locked. The registered roster below is final.
+                  </>
+                )}
+              </p>
+            </div>
+          </div>
+          {!regOpen && (
+            <span className="inline-flex shrink-0 items-center gap-1.5 self-start rounded-xl border border-amber-400/35 bg-amber-500/15 px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-200 sm:self-center">
+              <Lock className="h-3.5 w-3.5" />
+              Form Locked
+            </span>
+          )}
+        </section>
+      )}
+
       {/* Stat Strip */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <div className="surface-card p-4">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-400">
-            <span>Total Prize Pool</span>
-            <Wallet className="h-4 w-4 text-[#f5b82e]" />
+      {isFree ? (
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="surface-card p-4">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-400">
+              <span>Entry Fee</span>
+              <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+            </div>
+            <div className="font-mono-tabular mt-2 text-3xl font-black text-emerald-300">
+              FREE
+            </div>
+            <div className="mt-1 text-[11px] text-slate-400">
+              {sym}0 • No payment required
+            </div>
           </div>
-          <div className="font-mono-tabular mt-2 text-3xl font-black text-[#fcd34d]">
-            {sym}{pool.totalPool}
+
+          <div className="surface-card p-4">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-400">
+              <span>Registration</span>
+              <Lock className="h-4 w-4 text-amber-300" />
+            </div>
+            <div className="mt-2 text-3xl font-black text-white">
+              {regOpen ? 'Open' : 'Closed'}
+            </div>
+            <div className="mt-1 text-[11px] text-amber-200/90">
+              {regOpen ? 'Accepting responses' : 'Google Form locked'}
+            </div>
           </div>
-          <div className="mt-1 text-[11px] text-slate-400">
-            {pool.totalPaidCount} Paid × {sym}{pool.entryFee} only
+
+          <div className="surface-card p-4">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-400">
+              <span>Best Brilliancy</span>
+              <Sparkles className="h-4 w-4 text-teal-400" />
+            </div>
+            <div className="font-mono-tabular mt-2 text-3xl font-black text-teal-300">
+              +1.0 pt
+            </div>
+            <div className="mt-1 text-[11px] text-slate-400">
+              Open to all • Title award
+            </div>
+          </div>
+
+          <div className="surface-card p-4">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-400">
+              <span>Registered Players</span>
+              <Trophy className="h-4 w-4 text-[#f5b82e]" />
+            </div>
+            <div className="font-mono-tabular mt-2 text-3xl font-black text-white">
+              {pool.totalPlayers}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-400">
+              {avgElo > 0 ? `Final roster • Avg Elo: ${avgElo}` : 'Awaiting sync'}
+            </div>
           </div>
         </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="surface-card p-4">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-400">
+              <span>Total Prize Pool</span>
+              <Wallet className="h-4 w-4 text-[#f5b82e]" />
+            </div>
+            <div className="font-mono-tabular mt-2 text-3xl font-black text-[#fcd34d]">
+              {sym}{pool.totalPool}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-400">
+              {pool.totalPaidCount} Paid × {sym}{pool.entryFee} only
+            </div>
+          </div>
 
-        <div className="surface-card p-4">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-400">
-            <span>Paid Players</span>
-            <Coins className="h-4 w-4 text-[#f5b82e]" />
+          <div className="surface-card p-4">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-400">
+              <span>Paid Players</span>
+              <Coins className="h-4 w-4 text-[#f5b82e]" />
+            </div>
+            <div className="font-mono-tabular mt-2 text-3xl font-black text-white">
+              {pool.totalPaidCount}
+            </div>
+            <div className="mt-1 text-[11px] text-[#fcd34d]">
+              {pool.dqPaidCount > 0
+                ? `${pool.eligiblePaidCount} active • ${pool.dqPaidCount} DQ`
+                : 'Eligible for ₹ roll-down'}
+            </div>
           </div>
-          <div className="font-mono-tabular mt-2 text-3xl font-black text-white">
-            {pool.totalPaidCount}
+
+          <div className="surface-card p-4">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-400">
+              <span>Free Players</span>
+              <Users className="h-4 w-4 text-slate-300" />
+            </div>
+            <div className="font-mono-tabular mt-2 text-3xl font-black text-white">
+              {pool.freeCount}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-400">
+              Compete for Champion Title
+            </div>
           </div>
-          <div className="mt-1 text-[11px] text-[#fcd34d]">
-            {pool.dqPaidCount > 0
-              ? `${pool.eligiblePaidCount} active • ${pool.dqPaidCount} DQ`
-              : 'Eligible for ₹ roll-down'}
+
+          <div className="surface-card p-4">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-400">
+              <span>Total Registered</span>
+              <Trophy className="h-4 w-4 text-emerald-400" />
+            </div>
+            <div className="font-mono-tabular mt-2 text-3xl font-black text-white">
+              {pool.totalPlayers}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-400">
+              {avgElo > 0 ? `Avg Elo: ${avgElo}` : 'Awaiting registrations'}
+            </div>
           </div>
         </div>
+      )}
 
-        <div className="surface-card p-4">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-400">
-            <span>Free Players</span>
-            <Users className="h-4 w-4 text-slate-300" />
+      {/* Free Titles & Awards OR Paid Prize Pool Roll-Down Breakdown */}
+      {isFree ? (
+        <section className="surface-card p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-3">
+            <div>
+              <h2 className="flex items-center gap-2 text-base font-extrabold text-white">
+                <Trophy className="h-5 w-5 text-[#f5b82e]" />
+                Free Tournament — Titles &amp; Honors
+              </h2>
+              <p className="text-xs text-slate-400">
+                No entry fees and no cash payouts — everyone plays free for championship titles, playoff glory, and Stockfish-verified awards.
+              </p>
+            </div>
+            <span className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1 text-xs font-extrabold uppercase tracking-wider text-emerald-300">
+              Free Entry • {sym}0
+            </span>
           </div>
-          <div className="font-mono-tabular mt-2 text-3xl font-black text-white">
-            {pool.freeCount}
-          </div>
-          <div className="mt-1 text-[11px] text-slate-400">
-            Compete for Champion Title
-          </div>
-        </div>
 
-        <div className="surface-card p-4">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-400">
-            <span>Total Registered</span>
-            <Trophy className="h-4 w-4 text-emerald-400" />
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            {[
+              { label: 'Overall Champion', value: 'Title', sub: 'Grand Final Winner', highlight: true },
+              { label: 'Runner-Up', value: '2nd Place', sub: 'Grand Final Finalist', highlight: false },
+              { label: '3rd Place', value: 'Podium', sub: '3rd Place Match Winner', highlight: false },
+              { label: 'Top 4 Playoffs', value: '#1 – #4', sub: 'League Stage Qualifiers', highlight: false },
+              { label: 'Best Brilliant Move', value: '+1.0 pt', sub: 'Stockfish Verified', highlight: false },
+            ].map((award) => (
+              <div
+                key={award.label}
+                className={`rounded-xl border p-3.5 ${
+                  award.highlight
+                    ? 'border-[#f5b82e]/45 bg-[#f5b82e]/10'
+                    : 'border-white/8 bg-[#131720]'
+                }`}
+              >
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                  {award.label}
+                </div>
+                <div className={`mt-1 text-2xl font-black ${award.highlight ? 'text-[#fcd34d]' : 'text-white'}`}>
+                  {award.value}
+                </div>
+                <div className="mt-0.5 text-[10px] text-slate-400">{award.sub}</div>
+              </div>
+            ))}
           </div>
-          <div className="font-mono-tabular mt-2 text-3xl font-black text-white">
-            {pool.totalPlayers}
-          </div>
-          <div className="mt-1 text-[11px] text-slate-400">
-            {avgElo > 0 ? `Avg Elo: ${avgElo}` : 'Awaiting registrations'}
-          </div>
-        </div>
-      </div>
 
-      {/* Prize Pool Roll-Down Breakdown */}
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-500/30 bg-teal-500/10 px-4 py-3 text-xs">
+            <div className="flex items-center gap-2.5">
+              <Sparkles className="h-4 w-4 shrink-0 text-teal-400" />
+              <span className="text-slate-200">
+                <strong className="text-teal-300">Best Brilliant Move Award (+1.0 pt)</strong> — Open to{' '}
+                <strong>all registered players</strong>, verified via Stockfish Game Review.
+              </span>
+            </div>
+            <span className="rounded-md bg-emerald-500/20 px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider text-emerald-300">
+              Unlocked
+            </span>
+          </div>
+        </section>
+      ) : (
+        <section className="surface-card p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-3">
+            <div>
+              <h2 className="flex items-center gap-2 text-base font-extrabold text-white">
+                <Coins className="h-5 w-5 text-[#f5b82e]" />
+                Live Hybrid Prize Pool Breakdown
+              </h2>
+              <p className="text-xs text-slate-400">
+                Community-funded roll-down across Paid ({sym}{pool.entryFee}) finishers only. Free players contribute {sym}0 and remain eligible for Overall Champion &amp; Brilliant Move.
+              </p>
+            </div>
+            <span className="font-mono-tabular rounded-lg border border-[#f5b82e]/30 bg-[#f5b82e]/10 px-3 py-1 text-xs font-bold text-[#fcd34d]">
+              Surplus Split Pool: {sym}{pool.profitSurplus}
+            </span>
+          </div>
+
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            {[
+              { label: '1st Paid', amount: pool.firstPaidPayout, sub: '₹50 base + 50% surplus', highlight: true },
+              { label: '2nd Paid', amount: pool.secondPaidPayout, sub: '₹50 base + 30% surplus', highlight: false },
+              { label: '3rd Paid', amount: pool.thirdPaidPayout, sub: '₹50 base + 20% surplus', highlight: false },
+              { label: '4th–5th Paid', amount: pool.fourthFifthPaidPayout, sub: 'Break-even guarantee', highlight: false },
+              { label: '6th+ Paid', amount: pool.sixthPlusPaidPayout, sub: '50% entry refund', highlight: false },
+            ].map((tier) => (
+              <div
+                key={tier.label}
+                className={`rounded-xl border p-3.5 ${
+                  tier.highlight
+                    ? 'border-[#f5b82e]/45 bg-[#f5b82e]/10'
+                    : 'border-white/8 bg-[#131720]'
+                }`}
+              >
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                  {tier.label}
+                </div>
+                <div className={`font-mono-tabular mt-1 text-2xl font-black ${tier.highlight ? 'text-[#fcd34d]' : 'text-white'}`}>
+                  {sym}{tier.amount}
+                </div>
+                <div className="mt-0.5 text-[10px] text-slate-400">{tier.sub}</div>
+              </div>
+            ))}
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-500/30 bg-teal-500/10 px-4 py-3 text-xs">
+            <div className="flex items-center gap-2.5">
+              <Sparkles className="h-4 w-4 shrink-0 text-teal-400" />
+              <span className="text-slate-200">
+                <strong className="text-teal-300">{sym}{config.brilliancyPrizeAmount} Best Brilliant Move Award</strong> — Open to{' '}
+                <strong>ALL players (Free &amp; Paid)</strong>, verified via Stockfish Game Review.
+              </span>
+            </div>
+            {pool.brilliancyUnlocked ? (
+              <span className="rounded-md bg-emerald-500/20 px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider text-emerald-300">
+                Unlocked
+              </span>
+            ) : (
+              <span className="rounded-md bg-slate-800 px-2.5 py-1 font-mono-tabular text-[10px] font-bold text-slate-300">
+                Unlocks at {config.brilliancyUnlockPaidCount}+ Paid ({pool.brilliancyPaidNeeded} more)
+              </span>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Format & Elo-Weighted Scoring System */}
       <section className="surface-card p-5">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-3">
           <div>
             <h2 className="flex items-center gap-2 text-base font-extrabold text-white">
-              <Coins className="h-5 w-5 text-[#f5b82e]" />
-              Live Hybrid Prize Pool Breakdown
+              <Swords className="h-5 w-5 text-emerald-400" />
+              Format &amp; Elo-Weighted Point System
             </h2>
             <p className="text-xs text-slate-400">
-              Community-funded roll-down across Paid ({sym}{pool.entryFee}) finishers only. Free players contribute {sym}0 and remain eligible for Overall Champion &amp; Brilliant Move.
+              When a lower-Elo player beats a higher-Elo player in the league, the underdog gains <strong className="text-emerald-300">bonus points</strong> and the higher-Elo player <strong className="text-rose-400">loses points</strong> in the standings table.
             </p>
           </div>
-          <span className="font-mono-tabular rounded-lg border border-[#f5b82e]/30 bg-[#f5b82e]/10 px-3 py-1 text-xs font-bold text-[#fcd34d]">
-            Surplus Split Pool: {sym}{pool.profitSurplus}
+          <span className="rounded-lg border border-white/10 bg-[#131720] px-3 py-1 text-[11px] font-bold text-slate-200">
+            Clocks: Agreed by players, entered by Host
           </span>
         </div>
 
-        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-          {[
-            { label: '1st Paid', amount: pool.firstPaidPayout, sub: '₹50 base + 50% surplus', highlight: true },
-            { label: '2nd Paid', amount: pool.secondPaidPayout, sub: '₹50 base + 30% surplus', highlight: false },
-            { label: '3rd Paid', amount: pool.thirdPaidPayout, sub: '₹50 base + 20% surplus', highlight: false },
-            { label: '4th–5th Paid', amount: pool.fourthFifthPaidPayout, sub: 'Break-even guarantee', highlight: false },
-            { label: '6th+ Paid', amount: pool.sixthPlusPaidPayout, sub: '50% entry refund', highlight: false },
-          ].map((tier) => (
-            <div
-              key={tier.label}
-              className={`rounded-xl border p-3.5 ${
-                tier.highlight
-                  ? 'border-[#f5b82e]/45 bg-[#f5b82e]/10'
-                  : 'border-white/8 bg-[#131720]'
-              }`}
-            >
-              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                {tier.label}
-              </div>
-              <div className={`font-mono-tabular mt-1 text-2xl font-black ${tier.highlight ? 'text-[#fcd34d]' : 'text-white'}`}>
-                {sym}{tier.amount}
-              </div>
-              <div className="mt-0.5 text-[10px] text-slate-400">{tier.sub}</div>
-            </div>
-          ))}
+        <div className="mt-3 grid gap-2 sm:grid-cols-3">
+          <div className="rounded-xl border border-white/8 bg-[#131720] px-3.5 py-2.5">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Stage 1 • League</div>
+            <div className="mt-0.5 text-sm font-black text-white">3× Round-Robin</div>
+            <div className="text-[11px] text-slate-400">3 matches between every pair</div>
+          </div>
+          <div className="rounded-xl border border-white/8 bg-[#131720] px-3.5 py-2.5">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Stage 2 • Semifinals</div>
+            <div className="mt-0.5 text-sm font-black text-white">Best of 3 Matches</div>
+            <div className="text-[11px] text-slate-400">#1 vs #4 &amp; #2 vs #3 • First to 2.0</div>
+          </div>
+          <div className="rounded-xl border border-[#f5b82e]/35 bg-[#f5b82e]/10 px-3.5 py-2.5">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-[#fcd34d]">Stage 3 • Grand Final</div>
+            <div className="mt-0.5 text-sm font-black text-white">Best of 5 Matches</div>
+            <div className="text-[11px] text-[#fcd34d]/85">Championship series • First to 3.0</div>
+          </div>
         </div>
 
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-500/30 bg-teal-500/10 px-4 py-3 text-xs">
-          <div className="flex items-center gap-2.5">
-            <Sparkles className="h-4 w-4 shrink-0 text-teal-400" />
-            <span className="text-slate-200">
-              <strong className="text-teal-300">{sym}{config.brilliancyPrizeAmount} Best Brilliant Move Award</strong> — Open to{' '}
-              <strong>ALL players (Free &amp; Paid)</strong>, verified via Stockfish Game Review.
-            </span>
-          </div>
-          {pool.brilliancyUnlocked ? (
-            <span className="rounded-md bg-emerald-500/20 px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider text-emerald-300">
-              Unlocked
-            </span>
-          ) : (
-            <span className="rounded-md bg-slate-800 px-2.5 py-1 font-mono-tabular text-[10px] font-bold text-slate-300">
-              Unlocks at {config.brilliancyUnlockPaidCount}+ Paid ({pool.brilliancyPaidNeeded} more)
-            </span>
-          )}
+        <div className="mt-4 overflow-x-auto rounded-xl border border-white/8">
+          <table className="w-full min-w-[600px] text-left text-xs">
+            <thead className="border-b border-white/8 bg-[#131720] text-[10px] font-bold uppercase tracking-wider text-slate-400">
+              <tr>
+                <th className="px-3.5 py-2.5">Tier</th>
+                <th className="px-3.5 py-2.5">Elo Gap</th>
+                <th className="px-3.5 py-2.5 text-right">Lower Beats Higher</th>
+                <th className="px-3.5 py-2.5 text-right">Higher Loses</th>
+                <th className="px-3.5 py-2.5 text-center">Draw (Low / High)</th>
+                <th className="px-3.5 py-2.5 text-right">Higher Beats Lower</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/[0.06] font-mono-tabular">
+              {ELO_SCORING_TIERS.map((t) => (
+                <tr key={t.tier} className="hover:bg-white/[0.02]">
+                  <td className="px-3.5 py-2 font-sans font-bold text-white">{t.label}</td>
+                  <td className="px-3.5 py-2 text-slate-300">{t.gapRange}</td>
+                  <td className="px-3.5 py-2 text-right font-bold text-emerald-300">
+                    {formatPtsDelta(t.underdogWin)}
+                  </td>
+                  <td className={`px-3.5 py-2 text-right font-bold ${t.favoriteLoss < 0 ? 'text-rose-400' : 'text-slate-400'}`}>
+                    {formatPtsDelta(t.favoriteLoss)}
+                  </td>
+                  <td className="px-3.5 py-2 text-center text-slate-300">
+                    <span className="text-emerald-300">{formatPtsDelta(t.underdogDraw)}</span>
+                    <span className="mx-1 text-slate-600">/</span>
+                    <span className={t.favoriteDraw < 0 ? 'text-rose-400' : 'text-slate-300'}>
+                      {formatPtsDelta(t.favoriteDraw)}
+                    </span>
+                  </td>
+                  <td className="px-3.5 py-2 text-right text-slate-200">
+                    {formatPtsDelta(t.favoriteWin)} <span className="text-slate-500">/ 0.0</span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
+        <p className="mt-2 text-[11px] text-slate-400">
+          League points apply to Stage 1 (3× Round-Robin). Playoff series (Semifinals Bo3 &amp; Grand Final Bo5) use standard match scoring: Win 1.0, Draw 0.5, Loss 0.0.
+        </p>
       </section>
 
       {/* Live Matches Banner (if any running) */}
@@ -443,7 +730,9 @@ export const HubView: React.FC<HubViewProps> = ({
               Registered Player Roster
             </h2>
             <p className="text-xs text-slate-400">
-              Auto-synced live from Google Form / Google Sheet every 30s. Ranked by Elo seed.
+              {regOpen
+                ? 'Auto-synced live from Google Form / Google Sheet every 30s. Ranked by Elo seed.'
+                : 'Final registered roster synced from Google Sheet (registration closed). Ranked by Elo seed.'}
               {sheetSyncing ? (
                 <span className="ml-2 font-semibold text-emerald-400">Syncing...</span>
               ) : sheetLastSyncedAt ? (
@@ -488,17 +777,21 @@ export const HubView: React.FC<HubViewProps> = ({
             </div>
             <h3 className="text-base font-bold text-white">
               {sheetSyncing
-                ? 'Loading live registrations from Google Sheet...'
+                ? 'Loading registrations from Google Sheet...'
                 : sheetSyncError
                 ? 'Could not load live registrations right now'
-                : 'Waiting for players to register / sync from Google Sheet'}
+                : regOpen
+                ? 'Waiting for players to register / sync from Google Sheet'
+                : 'No registered players found in sheet'}
             </h3>
             <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-400">
               {sheetSyncing
                 ? 'Checking the registration sheet for players.'
                 : sheetSyncError
                 ? sheetSyncError
-                : 'No players have registered yet. Register using the Google Form button above and the roster will update here automatically.'}
+                : regOpen
+                ? 'No players have registered yet. Register using the Google Form button above and the roster will update here automatically.'
+                : 'Registration is closed and the Google Form is locked. Refresh to re-check synced players from the Google Sheet.'}
             </p>
             {!sheetSyncing && sheetSyncError && onRefreshSheet && (
               <button

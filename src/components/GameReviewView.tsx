@@ -52,6 +52,7 @@ interface GameReviewViewProps {
   initialBlackName?: string;
   themeId: BoardThemeId;
   isHost?: boolean;
+  isFreeTournament?: boolean;
   dispatch?: (action: TournamentAction) => Promise<{ ok: boolean; error?: string }>;
   onClose?: () => void;
 }
@@ -94,8 +95,14 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
   initialBlackName,
   themeId,
   isHost = false,
+  isFreeTournament = false,
   dispatch,
 }) => {
+  const isFree = Boolean(
+    isFreeTournament ||
+      tournament?.isFreeTournament ||
+      (typeof tournament?.entryFeePaid === 'number' && tournament.entryFeePaid <= 0)
+  );
   const availableMatches = useMemo(() => {
     if (!tournament) return [];
     return Object.values(tournament.matches).filter((m) => m.moves.length > 0);
@@ -1064,13 +1071,15 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                                 ply: currentMove.ply,
                                 san: currentMove.san,
                                 note: `${CLASSIFICATION_META[currentMove.classification].label}: ${currentMove.san}`,
-                                nominateForCash: true,
+                                nominateForCash: !isFree,
                               });
                             }}
                             className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-teal-400/40 bg-teal-500/20 px-2.5 py-1.5 text-[11px] font-bold text-teal-200 hover:bg-teal-500/35"
                           >
                             <Sparkles className="h-3.5 w-3.5" />
-                            Award +1.0 Brilliant &amp; Nominate (₹{tournament?.brilliancyPrizeAmount || 25})
+                            {isFree
+                              ? 'Award +1.0 Brilliant & Nominate Best Move'
+                              : `Award +1.0 Brilliant & Nominate (₹${tournament?.brilliancyPrizeAmount ?? 25})`}
                           </button>
                           {activeMatch.brilliantAward && (
                             <button

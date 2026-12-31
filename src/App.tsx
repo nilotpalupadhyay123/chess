@@ -11,6 +11,7 @@ import {
   Swords,
   Trophy,
   UserCircle,
+  Users,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -45,10 +46,15 @@ import {
   mergeTournamentWithExternalPlayers,
 } from './services/sheetSyncService';
 import {
+  buildFriendlyDirectory,
+  subscribeFriendlyGames,
+} from './services/friendlyService';
+import {
   AuthenticatedUser,
   BanRecord,
   BoardThemeId,
   ChatMessage,
+  FriendlyGame,
   Player,
   ProctorSnapshotFrame,
   ReactionBurst,
@@ -62,6 +68,7 @@ import { AuthModal } from './components/AuthModal';
 import { BannedScreen } from './components/BannedScreen';
 import { BotsArena } from './components/BotsArena';
 import { CloudSetupModal } from './components/CloudSetupModal';
+import { FriendlyArena } from './components/FriendlyArena';
 import { GameReviewView } from './components/GameReviewView';
 import { HostPanel } from './components/HostPanel';
 import { HubView } from './components/HubView';
@@ -71,7 +78,7 @@ import { StandingsView } from './components/StandingsView';
 
 const LS_THEME = 'nyca27_board_theme_v1';
 
-type AppTab = 'hub' | 'standings' | 'match' | 'bots' | 'review' | 'host' | 'profile';
+type AppTab = 'hub' | 'standings' | 'match' | 'friendly' | 'bots' | 'review' | 'host' | 'profile';
 
 export function App() {
   const [transport, setTransport] = useState<TournamentTransport | null>(null);
@@ -99,6 +106,7 @@ export function App() {
   const [reactions, setReactions] = useState<ReactionBurst[]>([]);
   const [incomingSignals, setIncomingSignals] = useState<WebRTCSignal[]>([]);
   const [snapshots, setSnapshots] = useState<Record<string, ProctorSnapshotFrame>>({});
+  const [friendlyGames, setFriendlyGames] = useState<FriendlyGame[]>([]);
 
   const [themeId, setThemeId] = useState<BoardThemeId>(() => {
     try {
@@ -256,6 +264,12 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [transport, effectiveConfig.code]);
 
+  // Subscribe to unrated Friendly Matches (strictly separate from tournament state)
+  useEffect(() => {
+    if (!transport) return;
+    return subscribeFriendlyGames(effectiveConfig.code, setFriendlyGames);
+  }, [transport, effectiveConfig.code]);
+
   // Unified public view combining RTDB (authoritative for matches/edits/bans) + Firestore roster + live Google Sheet
   const effectiveTournament = useMemo(
     () =>
@@ -266,6 +280,11 @@ export function App() {
         sheetRows: liveSheetRows,
       }),
     [tournament, effectiveConfig, firestoreRoster, liveSheetRows]
+  );
+
+  const friendlyDirectory = useMemo(
+    () => buildFriendlyDirectory(effectiveTournament, effectiveConfig),
+    [effectiveTournament, effectiveConfig]
   );
 
   // Resolve verified Role & Ban status strictly from authenticated email + UID
@@ -433,7 +452,8 @@ export function App() {
           action.type === 'SYNC_SHEET_PLAYERS' ||
           action.type === 'ADD_PLAYER' ||
           action.type === 'UPDATE_PLAYER' ||
-          action.type === 'TOGGLE_PLAYER_PAID'
+          action.type === 'TOGGLE_PLAYER_PAID' ||
+          action.type === 'CONVERT_ALL_TO_FREE'
         ) {
           syncRosterToFirestore(committedTournament.players).catch(() => {});
         } else if (action.type === 'REMOVE_PLAYER') {
@@ -639,16 +659,30 @@ export function App() {
         banRecord={fallbackBan}
         email={identity.user.email}
         tournamentName={effectiveConfig.name}
+        isFreeTournament={Boolean(effectiveConfig.isFreeTournament)}
         onSignOut={() => signOutUser()}
       />
     );
   }
 
+  const incomingFriendlyCount = useMemo(() => {
+    if (!authUser || engineLocked) return 0;
+    const myEmail = normalizeEmail(authUser.email);
+    return friendlyGames.filter((g) => g.status === 'pending' && g.opponentEmail === myEmail).length;
+  }, [authUser, engineLocked, friendlyGames]);
+
   // Build role-gated nav items (Host Panel COMPLETELY hidden from players & spectators!)
-  const navItems: Array<{ id: AppTab; label: string; icon: React.ComponentType<{ className?: string }>; locked?: boolean }> = [
+  const navItems: Array<{
+    id: AppTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    locked?: boolean;
+    badge?: number;
+  }> = [
     { id: 'hub', label: 'Tournament Hub', icon: Home },
     { id: 'standings', label: 'Standings', icon: Trophy },
     { id: 'match', label: 'Live Match', icon: Swords },
+    { id: 'friendly', label: 'Play Friend', icon: Users, locked: engineLocked, badge: incomingFriendlyCount },
     { id: 'bots', label: 'Bots', icon: Bot, locked: engineLocked },
     { id: 'review', label: 'Game Review', icon: Sparkles, locked: engineLocked },
     ...(identity.role === 'host' ? [{ id: 'host' as const, label: 'Host Panel', icon: Shield }] : []),
@@ -723,7 +757,13 @@ export function App() {
                   <Icon className={`h-4 w-4 ${active ? 'text-emerald-400' : item.id === 'host' ? 'text-[#fcd34d]' : ''}`} />
                   {item.label}
                 </span>
-                {item.locked && <Lock className="h-3.5 w-3.5 text-red-400" />}
+                {item.locked ? (
+                  <Lock className="h-3.5 w-3.5 text-red-400" />
+                ) : item.badge && item.badge > 0 ? (
+                  <span className="animate-pulse-soft rounded-full bg-emerald-500 px-1.5 py-0.5 font-mono-tabular text-[10px] font-black text-white">
+                    {item.badge}
+                  </span>
+                ) : null}
               </button>
             );
           })}
@@ -745,7 +785,11 @@ export function App() {
                 </div>
                 <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                   {identity.role}
-                  {identity.player ? ` • ${identity.player.entryTier}` : ''}
+                  {identity.player
+                    ? effectiveConfig.isFreeTournament
+                      ? ' • FREE'
+                      : ` • ${identity.player.entryTier}`
+                    : ''}
                 </div>
               </div>
             </button>
@@ -834,6 +878,20 @@ export function App() {
             </div>
           )}
 
+          {incomingFriendlyCount > 0 && tab !== 'friendly' && (
+            <button
+              type="button"
+              onClick={() => setTab('friendly')}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-emerald-400/45 bg-emerald-500/15 px-4 py-2.5 text-left text-xs font-bold text-emerald-200 transition hover:bg-emerald-500/25"
+            >
+              <span className="flex items-center gap-2">
+                <Users className="h-4 w-4 text-emerald-400" />
+                You have {incomingFriendlyCount} incoming unrated Friend Challenge{incomingFriendlyCount > 1 ? 's' : ''}!
+              </span>
+              <span className="underline">Open Play Friend →</span>
+            </button>
+          )}
+
           {tab === 'hub' && (
             <HubView
               config={effectiveConfig}
@@ -860,17 +918,28 @@ export function App() {
                 isHost={identity.role === 'host'}
                 onOpenMatch={openMatch}
                 onReviewMatch={openReview}
+                onAddTiebreak={
+                  identity.role === 'host'
+                    ? (seriesId) => {
+                        dispatch({ type: 'ADD_SERIES_TIEBREAK', seriesId, armageddon: true }).catch(() => {});
+                      }
+                    : undefined
+                }
               />
             ) : (
               <div className="surface-card p-12 text-center">
                 <Trophy className="mx-auto mb-3 h-9 w-9 text-slate-500" />
                 <h2 className="text-base font-bold text-white">
                   {sheetSyncing
-                    ? 'Loading live player registrations...'
-                    : 'Waiting for players to register / sync from Google Sheet'}
+                    ? 'Loading player registrations...'
+                    : effectiveConfig.registrationOpen
+                    ? 'Waiting for players to register / sync from Google Sheet'
+                    : 'Waiting for roster sync from Google Sheet'}
                 </h2>
                 <p className="mt-1.5 text-xs text-slate-400">
-                  The live standings table, Elo-weighted points, and roll-down cash payouts appear automatically as soon as players register on the Google Form.
+                  {effectiveConfig.isFreeTournament
+                    ? 'Standings, Elo-weighted points, and Top 4 playoff seeds appear automatically for this free tournament.'
+                    : 'The live standings table, Elo-weighted points, and roll-down cash payouts appear automatically as soon as players register on the Google Form.'}
                 </p>
                 <button type="button" onClick={() => setTab('hub')} className="btn-chess-primary mt-4 px-5 py-2 text-xs">
                   Back to Tournament Hub
@@ -886,6 +955,7 @@ export function App() {
                 match={resolvedMatch}
                 role={identity.role}
                 currentPlayerId={identity.player?.id}
+                isFreeTournament={Boolean(effectiveConfig.isFreeTournament)}
                 hostId={hostClientIdRef.current}
                 themeId={themeId}
                 onThemeChange={handleThemeChange}
@@ -907,12 +977,31 @@ export function App() {
                 <Swords className="mx-auto mb-3 h-9 w-9 text-slate-500" />
                 <h2 className="text-base font-bold text-white">No matches scheduled yet</h2>
                 <p className="mt-1 text-xs text-slate-400">
-                  Waiting for players to register / sync from Google Sheet and for the Host to generate the Round-Robin schedule.
+                  {effectiveConfig.registrationOpen
+                    ? 'Waiting for players to register / sync from Google Sheet and for the Host to generate the Round-Robin schedule.'
+                    : 'Registration is closed. Waiting for the Host to generate the Round-Robin schedule.'}
                 </p>
                 <button type="button" onClick={() => setTab('hub')} className="btn-chess-primary mt-4 px-5 py-2 text-xs">
                   Back to Hub
                 </button>
               </div>
+            )
+          )}
+
+          {tab === 'friendly' && (
+            engineLocked ? (
+              renderEngineLocked('Friendly Matches')
+            ) : (
+              <FriendlyArena
+                tournamentCode={effectiveConfig.code}
+                identity={identity}
+                directory={friendlyDirectory}
+                games={friendlyGames}
+                themeId={themeId}
+                getServerNow={() => transport.getServerNow()}
+                onOpenAuth={() => setShowAuthModal(true)}
+                onReviewPgn={openBotReview}
+              />
             )
           )}
 
@@ -941,6 +1030,7 @@ export function App() {
                 initialBlackName={reviewPgn?.black}
                 themeId={themeId}
                 isHost={identity.role === 'host'}
+                isFreeTournament={Boolean(effectiveConfig.isFreeTournament)}
                 dispatch={dispatch}
               />
             )
@@ -951,6 +1041,8 @@ export function App() {
               <HostPanel
                 tournament={tournament}
                 defaultAppsScriptUrl={activeAppsScriptUrl}
+                isFreeTournament={Boolean(effectiveConfig.isFreeTournament)}
+                registrationOpen={Boolean(effectiveConfig.registrationOpen)}
                 sheetSyncing={sheetSyncing}
                 sheetLastSyncedAt={sheetLastSyncedAt}
                 hostId={hostClientIdRef.current}
@@ -997,6 +1089,7 @@ export function App() {
           { id: 'hub' as const, label: 'Hub', icon: Home },
           { id: 'standings' as const, label: 'Standings', icon: Trophy },
           { id: 'match' as const, label: 'Watch', icon: Swords },
+          { id: 'friendly' as const, label: 'Friend', icon: Users, badge: incomingFriendlyCount },
           ...(identity.role === 'host' ? [{ id: 'host' as const, label: 'Host', icon: Shield }] : []),
           { id: 'profile' as const, label: 'Account', icon: UserCircle },
         ].map((item) => {
@@ -1010,12 +1103,15 @@ export function App() {
                 if (item.id === 'profile' && !identity.user) setShowAuthModal(true);
                 else setTab(item.id);
               }}
-              className={`flex cursor-pointer flex-col items-center gap-0.5 rounded-lg px-3 py-1 text-[10px] font-bold ${
+              className={`relative flex cursor-pointer flex-col items-center gap-0.5 rounded-lg px-2.5 py-1 text-[10px] font-bold ${
                 active ? 'text-emerald-400' : 'text-slate-400'
               }`}
             >
               <Icon className="h-4 w-4" />
               {item.label}
+              {'badge' in item && item.badge && item.badge > 0 ? (
+                <span className="absolute right-1 top-0 h-2 w-2 rounded-full bg-emerald-400" />
+              ) : null}
             </button>
           );
         })}

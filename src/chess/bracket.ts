@@ -87,7 +87,7 @@ function makeMatchBase(opts: {
   id: string;
   tournamentId: string;
   stage: 'league' | 'playoffs';
-  leg?: 1 | 2;
+  leg?: 1 | 2 | 3;
   round: number;
   roundName: string;
   position: number;
@@ -99,6 +99,9 @@ function makeMatchBase(opts: {
   isSemifinal?: boolean;
   isFinal?: boolean;
   isThirdPlace?: boolean;
+  seriesId?: string | null;
+  seriesGame?: number;
+  seriesBestOf?: number;
   nextMatchId?: string | null;
   nextSlot?: 'white' | 'black' | null;
   loserNextMatchId?: string | null;
@@ -130,6 +133,9 @@ function makeMatchBase(opts: {
     isThirdPlace: opts.isThirdPlace,
     isFinal: opts.isFinal,
     isSemifinal: opts.isSemifinal,
+    seriesId: opts.seriesId || null,
+    seriesGame: opts.seriesGame,
+    seriesBestOf: opts.seriesBestOf,
     nextMatchId: opts.nextMatchId || null,
     nextSlot: opts.nextSlot || null,
     loserNextMatchId: opts.loserNextMatchId || null,
@@ -177,13 +183,14 @@ function makeMatchBase(opts: {
 
 /**
  * Berger Round-Robin Scheduler (circle method with balanced White/Black alternation).
- * Supports Single (1x) or Double (2x, reversed colors in Leg 2) Round-Robin.
+ * Supports Single (1x), Double (2x), or Triple (3x) Round-Robin.
  * Handles both even and odd player counts (inserting virtual BYE slot).
+ * Defaults to player-agreed / default time control (autoOdds = false) unless explicitly enabled.
  */
 export function generateBergerRoundRobin(opts: {
   tournamentId: string;
   players: Player[];
-  legs: 1 | 2;
+  legs: 1 | 2 | 3;
   defaultTimeControl: TimeControl;
   proctorPolicy: ProctorPolicy;
   autoOdds?: boolean;
@@ -286,47 +293,28 @@ export function generateBergerRoundRobin(opts: {
     if (!improved) break;
   }
 
-  // Create Leg 1 matches
-  leg1Pairings.forEach((pairs, rIdx) => {
-    const roundNum = rIdx + 1;
-    pairs.forEach((pair, pos) => {
-      const id = `lg_l1_r${roundNum}_${pos}`;
-      matches[id] = makeMatchBase({
-        id,
-        tournamentId: opts.tournamentId,
-        stage: 'league',
-        leg: 1,
-        round: roundNum,
-        roundName: opts.legs === 2 ? `Leg 1 • Rd ${roundNum}` : `League • Rd ${roundNum}`,
-        position: pos,
-        whitePlayer: pair.white,
-        blackPlayer: pair.black,
-        defaultTimeControl: opts.defaultTimeControl,
-        proctorPolicy: opts.proctorPolicy,
-        autoOdds: opts.autoOdds !== false,
-      });
-    });
-  });
+  const useAutoOdds = Boolean(opts.autoOdds);
 
-  // Create Leg 2 matches (exact reversed colors for perfect fairness)
-  if (opts.legs === 2) {
+  // Create Leg 1..N matches (Leg 2 reverses colors; Leg 3 flips back so every player stays within ±1 of 50/50)
+  for (let legNum = 1 as 1 | 2 | 3; legNum <= opts.legs; legNum = (legNum + 1) as 1 | 2 | 3) {
+    const swapColors = legNum === 2;
     leg1Pairings.forEach((pairs, rIdx) => {
-      const roundNum = roundsPerLeg + rIdx + 1;
+      const roundNum = (legNum - 1) * roundsPerLeg + rIdx + 1;
       pairs.forEach((pair, pos) => {
-        const id = `lg_l2_r${roundNum}_${pos}`;
+        const id = `lg_l${legNum}_r${roundNum}_${pos}`;
         matches[id] = makeMatchBase({
           id,
           tournamentId: opts.tournamentId,
           stage: 'league',
-          leg: 2,
+          leg: legNum,
           round: roundNum,
-          roundName: `Leg 2 • Rd ${rIdx + 1}`,
+          roundName: opts.legs > 1 ? `Leg ${legNum} • Rd ${rIdx + 1}` : `League • Rd ${rIdx + 1}`,
           position: pos,
-          whitePlayer: pair.black,
-          blackPlayer: pair.white,
+          whitePlayer: swapColors ? pair.black : pair.white,
+          blackPlayer: swapColors ? pair.white : pair.black,
           defaultTimeControl: opts.defaultTimeControl,
           proctorPolicy: opts.proctorPolicy,
-          autoOdds: opts.autoOdds !== false,
+          autoOdds: useAutoOdds,
         });
       });
     });
@@ -334,18 +322,173 @@ export function generateBergerRoundRobin(opts: {
 
   return {
     matches,
-    totalRounds: opts.legs === 2 ? roundsPerLeg * 2 : roundsPerLeg,
+    totalRounds: roundsPerLeg * opts.legs,
     players: ordered,
   };
 }
 
+export interface PlayoffSeriesSummary {
+  seriesId: string;
+  matches: MatchGame[];
+  bestOf: number;
+  targetPoints: number;
+  playerAId: string | null; // Seed slot A (White in odd games)
+  playerBId: string | null; // Seed slot B (White in even games)
+  scoreA: number;
+  scoreB: number;
+  finishedCount: number;
+  totalGames: number;
+  winnerId: string | null;
+  loserId: string | null;
+  clinched: boolean;
+  isTiedAfterAllGames: boolean;
+}
+
+/**
+ * Computes live Best-of-N series score for a playoff pairing.
+ * Supports both multi-game series (seriesId) and legacy single-match IDs.
+ * Win = 1.0, Draw = 0.5, Loss = 0.0. First to Math.floor(bestOf/2)+1 clinches.
+ */
+export function computePlayoffSeriesSummary(
+  matchesOrMap: Record<string, MatchGame> | MatchGame[],
+  seriesId: string
+): PlayoffSeriesSummary | null {
+  const all = Array.isArray(matchesOrMap) ? matchesOrMap : Object.values(matchesOrMap || {});
+  const seriesMatches = all
+    .filter((m) => (m.seriesId || m.id) === seriesId)
+    .sort((a, b) => (a.seriesGame ?? 1) - (b.seriesGame ?? 1) || a.position - b.position);
+
+  if (seriesMatches.length === 0) return null;
+
+  const first = seriesMatches[0];
+  const bestOf = first.seriesBestOf || seriesMatches.length || 1;
+  const targetPoints = Math.floor(bestOf / 2) + 1;
+
+  // Game 1 defines canonical Slot A (White) & Slot B (Black)
+  const playerAId = first.whiteId || null;
+  const playerBId = first.blackId || null;
+
+  let scoreA = 0;
+  let scoreB = 0;
+  let finishedCount = 0;
+
+  for (const m of seriesMatches) {
+    if (m.status !== 'finished') continue;
+    finishedCount += 1;
+    if (m.winnerId) {
+      if (playerAId && m.winnerId === playerAId) scoreA += 1;
+      else if (playerBId && m.winnerId === playerBId) scoreB += 1;
+    } else if (m.endReason !== 'bye') {
+      if (playerAId) scoreA += 0.5;
+      if (playerBId) scoreB += 0.5;
+    }
+  }
+
+  let winnerId: string | null = null;
+  let loserId: string | null = null;
+  let clinched = false;
+  let isTiedAfterAllGames = false;
+
+  if (playerAId && playerBId) {
+    if (scoreA >= targetPoints && scoreA > scoreB) {
+      winnerId = playerAId;
+      loserId = playerBId;
+      clinched = true;
+    } else if (scoreB >= targetPoints && scoreB > scoreA) {
+      winnerId = playerBId;
+      loserId = playerAId;
+      clinched = true;
+    } else if (finishedCount >= seriesMatches.length) {
+      if (scoreA > scoreB) {
+        winnerId = playerAId;
+        loserId = playerBId;
+        clinched = true;
+      } else if (scoreB > scoreA) {
+        winnerId = playerBId;
+        loserId = playerAId;
+        clinched = true;
+      } else {
+        isTiedAfterAllGames = true;
+      }
+    }
+  }
+
+  return {
+    seriesId,
+    matches: seriesMatches,
+    bestOf,
+    targetPoints,
+    playerAId,
+    playerBId,
+    scoreA: Number(scoreA.toFixed(1)),
+    scoreB: Number(scoreB.toFixed(1)),
+    finishedCount,
+    totalGames: seriesMatches.length,
+    winnerId,
+    loserId,
+    clinched,
+    isTiedAfterAllGames,
+  };
+}
+
+function buildPlayoffSeries(opts: {
+  seriesId: string;
+  tournamentId: string;
+  round: number;
+  baseName: string;
+  basePosition: number;
+  bestOf: number;
+  playerA: Player | null;
+  playerB: Player | null;
+  defaultTimeControl: TimeControl;
+  proctorPolicy: ProctorPolicy;
+  autoOdds: boolean;
+  isSemifinal?: boolean;
+  isFinal?: boolean;
+  isThirdPlace?: boolean;
+  nextMatchId?: string | null;
+  nextSlot?: 'white' | 'black' | null;
+  loserNextMatchId?: string | null;
+  loserNextSlot?: 'white' | 'black' | null;
+}): Record<string, MatchGame> {
+  const out: Record<string, MatchGame> = {};
+  for (let g = 1; g <= opts.bestOf; g++) {
+    const id = opts.bestOf > 1 ? `${opts.seriesId}_g${g}` : opts.seriesId;
+    const swap = g % 2 === 0; // Higher seed / Slot A plays White in Games 1, 3, 5; Black in 2, 4
+    out[id] = makeMatchBase({
+      id,
+      tournamentId: opts.tournamentId,
+      stage: 'playoffs',
+      round: opts.round,
+      roundName: opts.bestOf > 1 ? `${opts.baseName} • Game ${g}/${opts.bestOf}` : opts.baseName,
+      position: opts.basePosition * 10 + g,
+      whitePlayer: swap ? opts.playerB : opts.playerA,
+      blackPlayer: swap ? opts.playerA : opts.playerB,
+      defaultTimeControl: opts.defaultTimeControl,
+      proctorPolicy: opts.proctorPolicy,
+      autoOdds: opts.autoOdds,
+      isSemifinal: opts.isSemifinal,
+      isFinal: opts.isFinal,
+      isThirdPlace: opts.isThirdPlace,
+      seriesId: opts.seriesId,
+      seriesGame: g,
+      seriesBestOf: opts.bestOf,
+      nextMatchId: opts.nextMatchId || null,
+      nextSlot: opts.nextSlot || null,
+      loserNextMatchId: opts.loserNextMatchId || null,
+      loserNextSlot: opts.loserNextSlot || null,
+    });
+  }
+  return out;
+}
+
 /**
  * Generates Top 4 Playoffs bracket:
- *   Semifinal 1: #1 vs #4 (higher seed gets White)
- *   Semifinal 2: #2 vs #3 (higher seed gets White)
- *   3rd Place Match: Loser SF1 vs Loser SF2
- *   Grand Final: Winner SF1 vs Winner SF2
- * Handles 2 or 3 eligible players gracefully too (Grand Final directly if only 2).
+ *   Semifinal 1: #1 vs #4 (Best of 3, alternating colors)
+ *   Semifinal 2: #2 vs #3 (Best of 3, alternating colors)
+ *   3rd Place Match: Loser SF1 vs Loser SF2 (1 match)
+ *   Grand Final: Winner SF1 vs Winner SF2 (Best of 5, alternating colors)
+ * Handles 2 or 3 eligible players gracefully too (Direct Grand Final Best of 5).
  */
 export function generateTop4Playoffs(opts: {
   tournamentId: string;
@@ -354,105 +497,127 @@ export function generateTop4Playoffs(opts: {
   defaultTimeControl: TimeControl;
   proctorPolicy: ProctorPolicy;
   includeThirdPlace: boolean;
+  semiBestOf?: number;
+  finalBestOf?: number;
+  thirdBestOf?: number;
   autoOdds?: boolean;
 }): Record<string, MatchGame> {
   const matches: Record<string, MatchGame> = {};
   const seeds = opts.topSeeds.slice(0, 4);
   if (seeds.length < 2) return matches;
 
+  const semiBestOf = opts.semiBestOf ?? 3;
+  const finalBestOf = opts.finalBestOf ?? 5;
+  const thirdBestOf = opts.thirdBestOf ?? 1;
+  const useAutoOdds = Boolean(opts.autoOdds);
   const finalRound = opts.baseRoundOffset + 2;
   const semiRound = opts.baseRoundOffset + 1;
 
   if (seeds.length < 4) {
     // Fallback for small tournaments (2-3 eligible players): Direct Grand Final (#1 vs #2)
-    matches['pf_final'] = makeMatchBase({
-      id: 'pf_final',
-      tournamentId: opts.tournamentId,
-      stage: 'playoffs',
-      round: semiRound,
-      roundName: 'Grand Final',
-      position: 0,
-      whitePlayer: seeds[0],
-      blackPlayer: seeds[1],
-      defaultTimeControl: opts.defaultTimeControl,
-      proctorPolicy: opts.proctorPolicy,
-      autoOdds: opts.autoOdds !== false,
-      isFinal: true,
-    });
+    Object.assign(
+      matches,
+      buildPlayoffSeries({
+        seriesId: 'pf_final',
+        tournamentId: opts.tournamentId,
+        round: semiRound,
+        baseName: 'Grand Final',
+        basePosition: 0,
+        bestOf: finalBestOf,
+        playerA: seeds[0],
+        playerB: seeds[1],
+        defaultTimeControl: opts.defaultTimeControl,
+        proctorPolicy: opts.proctorPolicy,
+        autoOdds: useAutoOdds,
+        isFinal: true,
+      })
+    );
     return matches;
   }
 
-  matches['pf_final'] = makeMatchBase({
-    id: 'pf_final',
-    tournamentId: opts.tournamentId,
-    stage: 'playoffs',
-    round: finalRound,
-    roundName: 'Grand Final',
-    position: 0,
-    whitePlayer: null,
-    blackPlayer: null,
-    defaultTimeControl: opts.defaultTimeControl,
-    proctorPolicy: opts.proctorPolicy,
-    autoOdds: opts.autoOdds !== false,
-    isFinal: true,
-  });
-
-  if (opts.includeThirdPlace) {
-    matches['pf_third_place'] = makeMatchBase({
-      id: 'pf_third_place',
+  Object.assign(
+    matches,
+    buildPlayoffSeries({
+      seriesId: 'pf_final',
       tournamentId: opts.tournamentId,
-      stage: 'playoffs',
       round: finalRound,
-      roundName: '3rd Place Match',
-      position: 1,
-      whitePlayer: null,
-      blackPlayer: null,
+      baseName: 'Grand Final',
+      basePosition: 0,
+      bestOf: finalBestOf,
+      playerA: null,
+      playerB: null,
       defaultTimeControl: opts.defaultTimeControl,
       proctorPolicy: opts.proctorPolicy,
-      autoOdds: opts.autoOdds !== false,
-      isThirdPlace: true,
-    });
+      autoOdds: useAutoOdds,
+      isFinal: true,
+    })
+  );
+
+  if (opts.includeThirdPlace) {
+    Object.assign(
+      matches,
+      buildPlayoffSeries({
+        seriesId: 'pf_third_place',
+        tournamentId: opts.tournamentId,
+        round: finalRound,
+        baseName: '3rd Place Match',
+        basePosition: 1,
+        bestOf: thirdBestOf,
+        playerA: null,
+        playerB: null,
+        defaultTimeControl: opts.defaultTimeControl,
+        proctorPolicy: opts.proctorPolicy,
+        autoOdds: useAutoOdds,
+        isThirdPlace: true,
+      })
+    );
   }
 
-  // SF1: #1 vs #4
-  matches['pf_sf_1'] = makeMatchBase({
-    id: 'pf_sf_1',
-    tournamentId: opts.tournamentId,
-    stage: 'playoffs',
-    round: semiRound,
-    roundName: 'Semifinal 1 (#1 vs #4)',
-    position: 0,
-    whitePlayer: seeds[0],
-    blackPlayer: seeds[3],
-    defaultTimeControl: opts.defaultTimeControl,
-    proctorPolicy: opts.proctorPolicy,
-    autoOdds: opts.autoOdds !== false,
-    isSemifinal: true,
-    nextMatchId: 'pf_final',
-    nextSlot: 'white',
-    loserNextMatchId: opts.includeThirdPlace ? 'pf_third_place' : null,
-    loserNextSlot: opts.includeThirdPlace ? 'white' : null,
-  });
+  // SF1: #1 vs #4 (Best of 3)
+  Object.assign(
+    matches,
+    buildPlayoffSeries({
+      seriesId: 'pf_sf_1',
+      tournamentId: opts.tournamentId,
+      round: semiRound,
+      baseName: 'Semifinal 1 (#1 vs #4)',
+      basePosition: 0,
+      bestOf: semiBestOf,
+      playerA: seeds[0],
+      playerB: seeds[3],
+      defaultTimeControl: opts.defaultTimeControl,
+      proctorPolicy: opts.proctorPolicy,
+      autoOdds: useAutoOdds,
+      isSemifinal: true,
+      nextMatchId: 'pf_final',
+      nextSlot: 'white',
+      loserNextMatchId: opts.includeThirdPlace ? 'pf_third_place' : null,
+      loserNextSlot: opts.includeThirdPlace ? 'white' : null,
+    })
+  );
 
-  // SF2: #2 vs #3
-  matches['pf_sf_2'] = makeMatchBase({
-    id: 'pf_sf_2',
-    tournamentId: opts.tournamentId,
-    stage: 'playoffs',
-    round: semiRound,
-    roundName: 'Semifinal 2 (#2 vs #3)',
-    position: 1,
-    whitePlayer: seeds[1],
-    blackPlayer: seeds[2],
-    defaultTimeControl: opts.defaultTimeControl,
-    proctorPolicy: opts.proctorPolicy,
-    autoOdds: opts.autoOdds !== false,
-    isSemifinal: true,
-    nextMatchId: 'pf_final',
-    nextSlot: 'black',
-    loserNextMatchId: opts.includeThirdPlace ? 'pf_third_place' : null,
-    loserNextSlot: opts.includeThirdPlace ? 'black' : null,
-  });
+  // SF2: #2 vs #3 (Best of 3)
+  Object.assign(
+    matches,
+    buildPlayoffSeries({
+      seriesId: 'pf_sf_2',
+      tournamentId: opts.tournamentId,
+      round: semiRound,
+      baseName: 'Semifinal 2 (#2 vs #3)',
+      basePosition: 1,
+      bestOf: semiBestOf,
+      playerA: seeds[1],
+      playerB: seeds[2],
+      defaultTimeControl: opts.defaultTimeControl,
+      proctorPolicy: opts.proctorPolicy,
+      autoOdds: useAutoOdds,
+      isSemifinal: true,
+      nextMatchId: 'pf_final',
+      nextSlot: 'black',
+      loserNextMatchId: opts.includeThirdPlace ? 'pf_third_place' : null,
+      loserNextSlot: opts.includeThirdPlace ? 'black' : null,
+    })
+  );
 
   return matches;
 }
@@ -464,7 +629,7 @@ export function advanceMatchWinner(
   winnerColor: 'w' | 'b' | null,
   endReason: EndReason,
   resultText: string,
-  playersMap?: Map<string, Player>
+  _playersMap?: Map<string, Player>
 ) {
   const m = matches[matchId];
   if (!m) return;
@@ -478,60 +643,21 @@ export function advanceMatchWinner(
   m.drawOfferFrom = null;
   m.takebackOfferFrom = null;
 
-  if (winnerId && m.nextMatchId && matches[m.nextMatchId] && m.nextSlot) {
-    const next = matches[m.nextMatchId];
-    if (m.nextSlot === 'white') next.whiteId = winnerId;
-    else next.blackId = winnerId;
-    // Refresh asymmetric odds when both playoff slots become populated
-    if (next.whiteId && next.blackId && playersMap && next.status === 'pending') {
-      const wp = playersMap.get(next.whiteId);
-      const bp = playersMap.get(next.blackId);
-      if (wp && bp) {
-        const sug = suggestTimeOdds(wp.elo, bp.elo);
-        next.whiteBaseMs = sug.whiteBaseMs;
-        next.whiteIncrementMs = sug.whiteIncrementMs;
-        next.blackBaseMs = sug.blackBaseMs;
-        next.blackIncrementMs = sug.blackIncrementMs;
-        next.whiteClockMs = sug.whiteBaseMs;
-        next.blackClockMs = sug.blackBaseMs;
-        next.oddsLabel = sug.label;
-        next.timeControl = {
-          id: `${Math.round(sug.whiteBaseMs / 60000)}+${Math.round(sug.whiteIncrementMs / 1000)}_vs_${Math.round(sug.blackBaseMs / 60000)}+${Math.round(sug.blackIncrementMs / 1000)}`,
-          label: sug.label,
-          category: 'Custom',
-          baseMs: sug.whiteBaseMs,
-          incrementMs: sug.whiteIncrementMs,
-        };
-      }
+  // Legacy single-game bracket advancement (multi-game series advancement runs in recomputeTournamentStandings).
+  // Intentionally preserves configured / player-agreed time controls without overwriting them with Elo odds.
+  const isSeriesGame = Boolean(m.seriesBestOf && m.seriesBestOf > 1);
+  if (!isSeriesGame) {
+    if (winnerId && m.nextMatchId && matches[m.nextMatchId] && m.nextSlot) {
+      const next = matches[m.nextMatchId];
+      if (m.nextSlot === 'white') next.whiteId = winnerId;
+      else next.blackId = winnerId;
     }
-  }
-
-  if (winnerId && m.loserNextMatchId && matches[m.loserNextMatchId] && m.loserNextSlot) {
-    const loserId = m.whiteId === winnerId ? m.blackId : m.whiteId;
-    if (loserId) {
-      const tp = matches[m.loserNextMatchId];
-      if (m.loserNextSlot === 'white') tp.whiteId = loserId;
-      else tp.blackId = loserId;
-      if (tp.whiteId && tp.blackId && playersMap && tp.status === 'pending') {
-        const wp = playersMap.get(tp.whiteId);
-        const bp = playersMap.get(tp.blackId);
-        if (wp && bp) {
-          const sug = suggestTimeOdds(wp.elo, bp.elo);
-          tp.whiteBaseMs = sug.whiteBaseMs;
-          tp.whiteIncrementMs = sug.whiteIncrementMs;
-          tp.blackBaseMs = sug.blackBaseMs;
-          tp.blackIncrementMs = sug.blackIncrementMs;
-          tp.whiteClockMs = sug.whiteBaseMs;
-          tp.blackClockMs = sug.blackBaseMs;
-          tp.oddsLabel = sug.label;
-          tp.timeControl = {
-            id: `${Math.round(sug.whiteBaseMs / 60000)}+${Math.round(sug.whiteIncrementMs / 1000)}_vs_${Math.round(sug.blackBaseMs / 60000)}+${Math.round(sug.blackIncrementMs / 1000)}`,
-            label: sug.label,
-            category: 'Custom',
-            baseMs: sug.whiteBaseMs,
-            incrementMs: sug.whiteIncrementMs,
-          };
-        }
+    if (winnerId && m.loserNextMatchId && matches[m.loserNextMatchId] && m.loserNextSlot) {
+      const loserId = m.whiteId === winnerId ? m.blackId : m.whiteId;
+      if (loserId) {
+        const tp = matches[m.loserNextMatchId];
+        if (m.loserNextSlot === 'white') tp.whiteId = loserId;
+        else tp.blackId = loserId;
       }
     }
   }
@@ -539,22 +665,53 @@ export function advanceMatchWinner(
 
 export function recomputeTournamentStandings(t: Tournament): Tournament {
   const matches = Object.values(t.matches || {});
-  const finalMatch = matches.find((m) => m.stage === 'playoffs' && m.isFinal);
-  const thirdMatch = matches.find((m) => m.stage === 'playoffs' && m.isThirdPlace);
   const hasPlayoffs = matches.some((m) => m.stage === 'playoffs');
   const leagueMatches = matches.filter((m) => m.stage === 'league' || !m.stage);
   const allLeagueDone = leagueMatches.length > 0 && leagueMatches.every((m) => m.status === 'finished');
+
+  // Evaluate Best-of-N playoff series & populate Final / 3rd Place slots without overwriting agreed clocks
+  const sf1Series = computePlayoffSeriesSummary(t.matches || {}, 'pf_sf_1');
+  const sf2Series = computePlayoffSeriesSummary(t.matches || {}, 'pf_sf_2');
+  const finalSeriesBefore = computePlayoffSeriesSummary(t.matches || {}, 'pf_final');
+  const thirdSeriesBefore = computePlayoffSeriesSummary(t.matches || {}, 'pf_third_place');
+
+  const assignSeriesSlot = (
+    targetSeries: PlayoffSeriesSummary | null,
+    slot: 'A' | 'B',
+    playerId: string | null
+  ) => {
+    if (!targetSeries || !playerId) return;
+    for (const gm of targetSeries.matches) {
+      if (gm.status !== 'pending' || gm.moves.length > 0) continue;
+      const gNum = gm.seriesGame ?? 1;
+      const slotIsWhite = slot === 'A' ? gNum % 2 === 1 : gNum % 2 === 0;
+      if (slotIsWhite) gm.whiteId = playerId;
+      else gm.blackId = playerId;
+    }
+  };
+
+  if (sf1Series?.clinched && sf1Series.winnerId) {
+    assignSeriesSlot(finalSeriesBefore, 'A', sf1Series.winnerId);
+    if (sf1Series.loserId) assignSeriesSlot(thirdSeriesBefore, 'A', sf1Series.loserId);
+  }
+  if (sf2Series?.clinched && sf2Series.winnerId) {
+    assignSeriesSlot(finalSeriesBefore, 'B', sf2Series.winnerId);
+    if (sf2Series.loserId) assignSeriesSlot(thirdSeriesBefore, 'B', sf2Series.loserId);
+  }
+
+  const finalSeries = computePlayoffSeriesSummary(t.matches || {}, 'pf_final');
+  const thirdSeries = computePlayoffSeriesSummary(t.matches || {}, 'pf_third_place');
 
   let championId: string | null = null;
   let runnerUpId: string | null = null;
   let thirdPlaceId: string | null = null;
 
-  if (finalMatch?.status === 'finished' && finalMatch.winnerId) {
-    championId = finalMatch.winnerId;
-    runnerUpId = finalMatch.whiteId === finalMatch.winnerId ? finalMatch.blackId : finalMatch.whiteId;
+  if (finalSeries?.clinched && finalSeries.winnerId) {
+    championId = finalSeries.winnerId;
+    runnerUpId = finalSeries.loserId;
   }
-  if (thirdMatch?.status === 'finished' && thirdMatch.winnerId) {
-    thirdPlaceId = thirdMatch.winnerId;
+  if (thirdSeries?.clinched && thirdSeries.winnerId) {
+    thirdPlaceId = thirdSeries.winnerId;
   }
 
   // Strip brilliancy winner if that player is banned/DQ
@@ -568,7 +725,7 @@ export function recomputeTournamentStandings(t: Tournament): Tournament {
     }
   }
 
-  const completed = Boolean(championId && (!thirdMatch || thirdMatch.status === 'finished'));
+  const completed = Boolean(championId && (!thirdSeries || Boolean(thirdPlaceId)));
 
   const nextStage: Tournament['stage'] = completed
     ? 'completed'
@@ -599,13 +756,11 @@ export function recomputeTournamentStandings(t: Tournament): Tournament {
     };
   }
 
-  // Update eliminated flag only for playoff losers / DQ players
+  // Update eliminated flag only for playoff series losers / DQ players
   const playoffLosers = new Set<string>();
-  for (const m of Object.values(normalizedMatches)) {
-    if (m.stage === 'playoffs' && m.status === 'finished' && m.winnerId && !m.isThirdPlace) {
-      const loser = m.whiteId === m.winnerId ? m.blackId : m.whiteId;
-      if (loser) playoffLosers.add(loser);
-    }
+  for (const sid of ['pf_sf_1', 'pf_sf_2', 'pf_final']) {
+    const s = computePlayoffSeriesSummary(normalizedMatches, sid);
+    if (s?.clinched && s.loserId) playoffLosers.add(s.loserId);
   }
 
   const nextPlayers = (t.players || []).map((p) => ({
@@ -701,6 +856,8 @@ export function createEmptyTournament(
     entryFeePaid: config.entryFeePaid,
     brilliancyUnlockPaidCount: config.brilliancyUnlockPaidCount,
     brilliancyPrizeAmount: config.brilliancyPrizeAmount,
+    isFreeTournament: Boolean(config.isFreeTournament),
+    registrationOpen: Boolean(config.registrationOpen),
     hostEmails: [...config.hostEmails],
     googleFormUrl: config.googleFormUrl,
     appsScriptUrl: config.appsScriptUrl,

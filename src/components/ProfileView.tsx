@@ -47,6 +47,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     );
   }
 
+  const isFree = Boolean(tournament?.isFreeTournament || tournament?.entryFeePaid === 0);
+
   const standingRow =
     tournament && identity.player
       ? computeStandingsAndPrizePool(tournament).standings.find(
@@ -124,9 +126,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               </div>
             </div>
             <div className="rounded-xl bg-[#131720] p-3">
-              <div className="text-[10px] font-bold uppercase text-slate-400">Projected Payout</div>
-              <div className="font-mono-tabular mt-1 text-lg font-black text-[#fcd34d]">
-                {identity.player.entryTier === 'PAID'
+              <div className="text-[10px] font-bold uppercase text-slate-400">
+                {isFree ? 'Entry Fee' : 'Projected Payout'}
+              </div>
+              <div
+                className={`font-mono-tabular mt-1 text-lg font-black ${
+                  isFree ? 'text-emerald-300' : 'text-[#fcd34d]'
+                }`}
+              >
+                {isFree
+                  ? `FREE (${tournament?.currencySymbol || '₹'}0)`
+                  : identity.player.entryTier === 'PAID'
                   ? `${tournament?.currencySymbol || '₹'}${standingRow.projectedPayout ?? 0}`
                   : 'Title Only'}
               </div>

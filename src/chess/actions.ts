@@ -51,7 +51,11 @@ export type TournamentAction =
       appsScriptUrl?: string;
       hostEmails?: string[];
       entryFeePaid?: number;
-      roundRobinLegs?: 1 | 2;
+      brilliancyPrizeAmount?: number;
+      brilliancyUnlockPaidCount?: number;
+      isFreeTournament?: boolean;
+      registrationOpen?: boolean;
+      roundRobinLegs?: 1 | 2 | 3;
       defaultTimeControl?: TimeControl;
       proctorPolicy?: ProctorPolicy;
       includeThirdPlace?: boolean;
@@ -64,10 +68,11 @@ export type TournamentAction =
   | { type: 'REMOVE_PLAYER'; playerId: string }
   | { type: 'UPDATE_PLAYER'; playerId: string; name?: string; email?: string; className?: string; elo?: number; entryTier?: EntryTier; paymentRef?: string }
   | { type: 'TOGGLE_PLAYER_PAID'; playerId: string; entryTier: EntryTier }
+  | { type: 'CONVERT_ALL_TO_FREE' }
   | { type: 'LINK_PLAYER_UID'; playerId: string; uid: string; email: string }
-  | { type: 'BUILD_LEAGUE_SCHEDULE'; legs: 1 | 2; shuffle?: boolean; autoOdds?: boolean }
+  | { type: 'BUILD_LEAGUE_SCHEDULE'; legs: 1 | 2 | 3; shuffle?: boolean; autoOdds?: boolean }
   | { type: 'AUTO_APPLY_TIME_ODDS' }
-  | { type: 'SEED_PLAYOFFS'; includeThirdPlace?: boolean; autoOdds?: boolean }
+  | { type: 'SEED_PLAYOFFS'; includeThirdPlace?: boolean; semiBestOf?: number; finalBestOf?: number; thirdBestOf?: number; autoOdds?: boolean }
   | { type: 'RESET_ALL_MATCHES' }
   | { type: 'START_TOURNAMENT' }
   | {
@@ -97,6 +102,7 @@ export type TournamentAction =
   | { type: 'CLAIM_TIMEOUT'; matchId: string }
   | { type: 'HOST_OVERRIDE_RESULT'; matchId: string; winnerId: string | null; reason?: EndReason; resultText?: string }
   | { type: 'REMATCH_MATCH'; matchId: string; armageddon?: boolean }
+  | { type: 'ADD_SERIES_TIEBREAK'; seriesId: string; armageddon?: boolean }
   | { type: 'RESET_MATCH'; matchId: string }
   | { type: 'UPDATE_PROCTOR_STATUS'; status: ProctorStatus }
   | { type: 'ADD_INTEGRITY_EVENT'; event: IntegrityEvent }
@@ -116,6 +122,7 @@ export const HOST_ONLY_ACTIONS = new Set<TournamentAction['type']>([
   'REMOVE_PLAYER',
   'UPDATE_PLAYER',
   'TOGGLE_PLAYER_PAID',
+  'CONVERT_ALL_TO_FREE',
   'BUILD_LEAGUE_SCHEDULE',
   'AUTO_APPLY_TIME_ODDS',
   'SEED_PLAYOFFS',
@@ -128,6 +135,7 @@ export const HOST_ONLY_ACTIONS = new Set<TournamentAction['type']>([
   'RESUME_MATCH',
   'HOST_OVERRIDE_RESULT',
   'REMATCH_MATCH',
+  'ADD_SERIES_TIEBREAK',
   'RESET_MATCH',
   'ISSUE_WARNING',
   'SUSPEND_PLAYER',
@@ -344,10 +352,27 @@ export function applyTournamentAction(
       if (action.hostEmails) {
         t.hostEmails = Array.from(new Set(action.hostEmails.map(normalizeEmail).filter(Boolean)));
       }
-      if (action.entryFeePaid !== undefined && action.entryFeePaid > 0) {
+      if (action.isFreeTournament !== undefined) {
+        t.isFreeTournament = action.isFreeTournament;
+        if (action.isFreeTournament) {
+          t.entryFeePaid = 0;
+          t.brilliancyPrizeAmount = 0;
+          t.brilliancyUnlockPaidCount = 0;
+        }
+      }
+      if (action.registrationOpen !== undefined) {
+        t.registrationOpen = action.registrationOpen;
+      }
+      if (action.entryFeePaid !== undefined && action.entryFeePaid >= 0 && !t.isFreeTournament) {
         t.entryFeePaid = Math.round(action.entryFeePaid);
       }
-      if (action.roundRobinLegs === 1 || action.roundRobinLegs === 2) {
+      if (action.brilliancyPrizeAmount !== undefined && action.brilliancyPrizeAmount >= 0 && !t.isFreeTournament) {
+        t.brilliancyPrizeAmount = Math.round(action.brilliancyPrizeAmount);
+      }
+      if (action.brilliancyUnlockPaidCount !== undefined && action.brilliancyUnlockPaidCount >= 0 && !t.isFreeTournament) {
+        t.brilliancyUnlockPaidCount = Math.round(action.brilliancyUnlockPaidCount);
+      }
+      if (action.roundRobinLegs === 1 || action.roundRobinLegs === 2 || action.roundRobinLegs === 3) {
         t.roundRobinLegs = action.roundRobinLegs;
       }
       if (action.defaultTimeControl) t.defaultTimeControl = action.defaultTimeControl;
@@ -370,8 +395,8 @@ export function applyTournamentAction(
         email,
         className: action.className,
         elo: action.elo,
-        entryTier: action.entryTier,
-        paymentRef: action.paymentRef,
+        entryTier: t.isFreeTournament ? 'FREE' : action.entryTier,
+        paymentRef: t.isFreeTournament ? '' : action.paymentRef,
         seed: t.players.length + 1,
       });
       // Re-apply ban if previously banned by email, and allow re-adding previously removed emails
@@ -383,6 +408,11 @@ export function applyTournamentAction(
         p.disciplineAt = t.bans[banKey].issuedAt;
       }
       t.players.push(p);
+      // Re-seed by Elo desc before matches are generated so manually adding an 8th player seeds accurately
+      if (Object.keys(t.matches).length === 0) {
+        t.players.sort((a, b) => b.elo - a.elo || a.name.localeCompare(b.name));
+        t.players.forEach((pl, idx) => { pl.seed = idx + 1; });
+      }
       break;
     }
 
@@ -402,10 +432,15 @@ export function applyTournamentAction(
           existing.name = row.name.trim();
           if (row.className) existing.className = row.className.trim();
           if (Number.isFinite(row.elo) && row.elo >= 100) existing.elo = Math.round(row.elo);
-          if (action.overwriteExistingTier !== false && row.entryTier) {
-            existing.entryTier = row.entryTier;
+          if (t.isFreeTournament) {
+            existing.entryTier = 'FREE';
+            existing.paymentRef = '';
+          } else {
+            if (action.overwriteExistingTier !== false && row.entryTier) {
+              existing.entryTier = row.entryTier;
+            }
+            if (row.paymentRef) existing.paymentRef = row.paymentRef;
           }
-          if (row.paymentRef) existing.paymentRef = row.paymentRef;
           existing.syncedFromSheet = true;
           updatedCount += 1;
         } else {
@@ -414,8 +449,8 @@ export function applyTournamentAction(
             email,
             className: row.className,
             elo: row.elo,
-            entryTier: row.entryTier,
-            paymentRef: row.paymentRef,
+            entryTier: t.isFreeTournament ? 'FREE' : row.entryTier,
+            paymentRef: t.isFreeTournament ? '' : row.paymentRef,
             seed: t.players.length + 1,
             syncedFromSheet: true,
           });
@@ -485,9 +520,26 @@ export function applyTournamentAction(
     }
 
     case 'TOGGLE_PLAYER_PAID': {
+      if (t.isFreeTournament) {
+        return { tournament: current, error: 'Tournament is in Free Mode. Disable Free Mode in Config first.' };
+      }
       const p = playersMap.get(action.playerId);
       if (!p) return { tournament: current, error: 'Player not found.' };
       p.entryTier = action.entryTier;
+      break;
+    }
+
+    case 'CONVERT_ALL_TO_FREE': {
+      t.isFreeTournament = true;
+      t.registrationOpen = false;
+      t.entryFeePaid = 0;
+      t.brilliancyPrizeAmount = 0;
+      t.brilliancyUnlockPaidCount = 0;
+      t.players = t.players.map((p) => ({
+        ...p,
+        entryTier: 'FREE',
+        paymentRef: '',
+      }));
       break;
     }
 
@@ -515,7 +567,7 @@ export function applyTournamentAction(
         legs: action.legs,
         defaultTimeControl: t.defaultTimeControl,
         proctorPolicy: t.proctorPolicy,
-        autoOdds: action.autoOdds !== false,
+        autoOdds: Boolean(action.autoOdds),
         shuffle: Boolean(action.shuffle),
       });
       // Keep banned players in roster for records
@@ -583,7 +635,10 @@ export function applyTournamentAction(
         defaultTimeControl: t.defaultTimeControl,
         proctorPolicy: t.proctorPolicy,
         includeThirdPlace: action.includeThirdPlace ?? t.includeThirdPlace,
-        autoOdds: action.autoOdds !== false,
+        semiBestOf: action.semiBestOf ?? 3,
+        finalBestOf: action.finalBestOf ?? 5,
+        thirdBestOf: action.thirdBestOf ?? 1,
+        autoOdds: Boolean(action.autoOdds),
       });
       t.matches = { ...t.matches, ...pfMatches };
       t.totalRounds = leagueRounds + (top4PlayoffSeeds.length >= 4 ? 2 : 1);
@@ -619,7 +674,7 @@ export function applyTournamentAction(
           legs: t.roundRobinLegs,
           defaultTimeControl: t.defaultTimeControl,
           proctorPolicy: t.proctorPolicy,
-          autoOdds: true,
+          autoOdds: false,
         });
         t.matches = sched.matches;
         t.totalRounds = sched.totalRounds;
@@ -681,6 +736,12 @@ export function applyTournamentAction(
       m.whiteClockMs = m.whiteBaseMs;
       m.blackClockMs = m.blackBaseMs;
       m.oddsLabel = formatTimeOddsLabel(m.whiteBaseMs, m.whiteIncrementMs, m.blackBaseMs, m.blackIncrementMs);
+      m.timeControl = {
+        ...m.timeControl,
+        label: m.oddsLabel,
+        baseMs: m.whiteBaseMs,
+        incrementMs: m.whiteIncrementMs,
+      };
       break;
     }
 
@@ -722,6 +783,12 @@ export function applyTournamentAction(
       const m = t.matches[action.matchId];
       if (!m) return { tournament: current, error: 'Match not found.' };
       if (!m.whiteId || !m.blackId) return { tournament: current, error: 'Both players must be assigned.' };
+      if (m.status === 'finished') {
+        return { tournament: current, error: 'Match is already finished. Use Reset or Rematch instead.' };
+      }
+      if (isPlayerBannedOrDQ(playersMap.get(m.whiteId), t) || isPlayerBannedOrDQ(playersMap.get(m.blackId), t)) {
+        return { tournament: current, error: 'Cannot start a match involving a disqualified player.' };
+      }
       m.status = 'live';
       m.startedAt = m.startedAt || nowMs;
       m.lastMoveAt = m.moves.length > 0 ? nowMs : null;
@@ -1003,6 +1070,78 @@ export function applyTournamentAction(
       }
       m.gameNumber += 1;
       resetGameBoard(m, true, action.armageddon);
+      break;
+    }
+
+    case 'ADD_SERIES_TIEBREAK': {
+      const seriesGames = Object.values(t.matches)
+        .filter((m) => (m.seriesId || m.id) === action.seriesId)
+        .sort((a, b) => (a.seriesGame ?? 1) - (b.seriesGame ?? 1));
+      if (seriesGames.length === 0) return { tournament: current, error: 'Playoff series not found.' };
+      const first = seriesGames[0];
+      if (!first.whiteId || !first.blackId) return { tournament: current, error: 'Both players must be assigned first.' };
+      const nextGameNum = Math.max(...seriesGames.map((g) => g.seriesGame ?? 1)) + 1;
+      const newBestOf = Math.max(first.seriesBestOf || seriesGames.length, nextGameNum);
+      const id = `${action.seriesId}_g${nextGameNum}`;
+      const isArmageddon = action.armageddon !== false;
+      const swap = nextGameNum % 2 === 0;
+      const baseName = first.roundName.split(' • ')[0] || 'Playoff Series';
+      const wBase = isArmageddon ? 300_000 : first.whiteBaseMs;
+      const wInc = isArmageddon ? 0 : first.whiteIncrementMs;
+      const bBase = isArmageddon ? 240_000 : first.blackBaseMs;
+      const bInc = isArmageddon ? 0 : first.blackIncrementMs;
+      const label = isArmageddon ? 'Armageddon 5+0 vs 4+0' : formatTimeOddsLabel(wBase, wInc, bBase, bInc);
+      for (const gm of seriesGames) {
+        gm.seriesId = action.seriesId;
+        gm.seriesBestOf = newBestOf;
+      }
+      t.matches[id] = {
+        ...first,
+        id,
+        seriesId: action.seriesId,
+        seriesGame: nextGameNum,
+        seriesBestOf: newBestOf,
+        roundName: `${baseName} • Tiebreak G${nextGameNum}${isArmageddon ? ' (Armageddon)' : ''}`,
+        position: Math.max(...seriesGames.map((g) => g.position)) + 1,
+        whiteId: swap ? first.blackId : first.whiteId,
+        blackId: swap ? first.whiteId : first.blackId,
+        status: 'waiting',
+        isArmageddon,
+        whiteBaseMs: wBase,
+        whiteIncrementMs: wInc,
+        blackBaseMs: bBase,
+        blackIncrementMs: bInc,
+        whiteClockMs: wBase,
+        blackClockMs: bBase,
+        oddsLabel: label,
+        timeControl: {
+          id: isArmageddon ? 'armageddon' : 'custom_tb',
+          label,
+          category: 'Custom',
+          baseMs: wBase,
+          incrementMs: wInc,
+        },
+        fen: START_FEN,
+        moves: [],
+        pgn: '',
+        turn: 'w',
+        lastMoveAt: null,
+        pausedRemainingMs: null,
+        whiteReady: false,
+        blackReady: false,
+        drawOfferFrom: null,
+        takebackOfferFrom: null,
+        winnerId: null,
+        winnerColor: null,
+        endReason: null,
+        resultText: null,
+        brilliantAward: null,
+        startedAt: null,
+        endedAt: null,
+        gameNumber: 1,
+        previousGames: [],
+        integrityEvents: [],
+      };
       break;
     }
 

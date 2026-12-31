@@ -47,14 +47,16 @@ function parseEnvHostEmails(): string[] {
 export const DEFAULT_TOURNAMENT_CONFIG: TournamentRuntimeConfig = {
   code: 'NYCA27',
   name: 'New Year Chess Arena 2027',
-  subtitle: 'Round-Robin League • Top 4 Playoffs • Live Proctored Arena',
+  subtitle: '3× Round-Robin League • Top 4 Playoffs (SF Bo3 • Final Bo5) • Live Proctored Arena',
   datesLabel: 'Jan 1–5, 2027',
   startIso: '2027-01-01T00:00:00+05:30',
   endIso: '2027-01-05T23:59:59+05:30',
   currencySymbol: '₹',
-  entryFeePaid: 50,
-  brilliancyUnlockPaidCount: 7,
-  brilliancyPrizeAmount: 25,
+  entryFeePaid: 0,
+  brilliancyUnlockPaidCount: 0,
+  brilliancyPrizeAmount: 0,
+  isFreeTournament: true,
+  registrationOpen: false,
   // Add your Host Email ID(s) here or via VITE_HOST_EMAILS secret
   hostEmails: Array.from(new Set(['nilotpalupadhyay123@gmail.com', ...parseEnvHostEmails()])),
   googleFormUrl: (
@@ -65,7 +67,7 @@ export const DEFAULT_TOURNAMENT_CONFIG: TournamentRuntimeConfig = {
     viteEnv.VITE_APPS_SCRIPT_URL ||
     'https://script.google.com/macros/s/AKfycbzDw0JoSbU94tbP9GJtHnyNl0HfmbafNdxap1UculIcWHx_MEfmp_1HX9QZ2wS1HY7m/exec'
   ).trim(),
-  roundRobinLegs: 1,
+  roundRobinLegs: 3,
   format: 'league_playoffs' as TournamentFormat,
   updatedAt: 0,
 };
@@ -102,6 +104,31 @@ export function getEffectiveTournamentConfig(
     ...(remote?.hostEmails || []).map(normalizeEmail),
   ].filter(Boolean));
 
+  const isFreeTournament =
+    remote?.isFreeTournament ??
+    local.isFreeTournament ??
+    DEFAULT_TOURNAMENT_CONFIG.isFreeTournament ??
+    true;
+  const registrationOpen =
+    remote?.registrationOpen ??
+    local.registrationOpen ??
+    DEFAULT_TOURNAMENT_CONFIG.registrationOpen ??
+    false;
+
+  const rawFee = Number(
+    remote?.entryFeePaid ?? local.entryFeePaid ?? DEFAULT_TOURNAMENT_CONFIG.entryFeePaid
+  );
+  const rawUnlock = Number(
+    remote?.brilliancyUnlockPaidCount ??
+      local.brilliancyUnlockPaidCount ??
+      DEFAULT_TOURNAMENT_CONFIG.brilliancyUnlockPaidCount
+  );
+  const rawBrilPrize = Number(
+    remote?.brilliancyPrizeAmount ??
+      local.brilliancyPrizeAmount ??
+      DEFAULT_TOURNAMENT_CONFIG.brilliancyPrizeAmount
+  );
+
   return {
     ...DEFAULT_TOURNAMENT_CONFIG,
     ...local,
@@ -123,12 +150,26 @@ export function getEffectiveTournamentConfig(
       DEFAULT_TOURNAMENT_CONFIG.appsScriptUrl
     ).trim(),
     hostEmails: Array.from(hostEmailSet),
-    entryFeePaid: Number(remote?.entryFeePaid ?? local.entryFeePaid ?? DEFAULT_TOURNAMENT_CONFIG.entryFeePaid) || 50,
-    brilliancyUnlockPaidCount:
-      Number(remote?.brilliancyUnlockPaidCount ?? local.brilliancyUnlockPaidCount ?? 7) || 7,
-    brilliancyPrizeAmount:
-      Number(remote?.brilliancyPrizeAmount ?? local.brilliancyPrizeAmount ?? 25) || 25,
-    roundRobinLegs: (remote?.roundRobinLegs === 2 || local.roundRobinLegs === 2 ? 2 : 1) as 1 | 2,
+    isFreeTournament: Boolean(isFreeTournament),
+    registrationOpen: Boolean(registrationOpen),
+    entryFeePaid: isFreeTournament ? 0 : Number.isFinite(rawFee) && rawFee >= 0 ? rawFee : 50,
+    brilliancyUnlockPaidCount: isFreeTournament
+      ? 0
+      : Number.isFinite(rawUnlock) && rawUnlock >= 0
+      ? rawUnlock
+      : 7,
+    brilliancyPrizeAmount: isFreeTournament
+      ? 0
+      : Number.isFinite(rawBrilPrize) && rawBrilPrize >= 0
+      ? rawBrilPrize
+      : 25,
+    roundRobinLegs: (
+      remote?.roundRobinLegs === 1 || remote?.roundRobinLegs === 2 || remote?.roundRobinLegs === 3
+        ? remote.roundRobinLegs
+        : local.roundRobinLegs === 1 || local.roundRobinLegs === 2 || local.roundRobinLegs === 3
+        ? local.roundRobinLegs
+        : DEFAULT_TOURNAMENT_CONFIG.roundRobinLegs
+    ) as 1 | 2 | 3,
   };
 }
 

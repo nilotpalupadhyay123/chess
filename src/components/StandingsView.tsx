@@ -10,7 +10,8 @@ import {
   Trophy,
   Users,
 } from 'lucide-react';
-import { computePointsBreakdown, computeStandingsAndPrizePool, formatPtsDelta } from '../chess/scoring';
+import { computePlayoffSeriesSummary } from '../chess/bracket';
+import { ELO_SCORING_TIERS, computePointsBreakdown, computeStandingsAndPrizePool, formatPtsDelta } from '../chess/scoring';
 import { MatchGame, Player, Tournament } from '../types/tournament';
 import { DisciplineBadge, EntryTierBadge, PlayerAvatar, TrustBadge } from './Badges';
 
@@ -20,6 +21,7 @@ interface StandingsViewProps {
   isHost: boolean;
   onOpenMatch: (matchId: string) => void;
   onReviewMatch: (matchId: string) => void;
+  onAddTiebreak?: (seriesId: string) => void;
 }
 
 export const StandingsView: React.FC<StandingsViewProps> = ({
@@ -28,16 +30,22 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
   isHost,
   onOpenMatch,
   onReviewMatch,
+  onAddTiebreak,
 }) => {
   const [subTab, setSubTab] = useState<'table' | 'league' | 'playoffs'>('table');
   const [cashOnly, setCashOnly] = useState(false);
   const [roundFilter, setRoundFilter] = useState<number | 'all'>('all');
+  const [legFilter, setLegFilter] = useState<number | 'all'>('all');
 
   const sym = tournament.currencySymbol || '₹';
   const { standings, cashStandings, prizePool } = useMemo(
     () => computeStandingsAndPrizePool(tournament),
     [tournament]
   );
+  const isFree = Boolean(
+    tournament.isFreeTournament || prizePool.isFreeTournament || prizePool.entryFee === 0
+  );
+  const effectiveCashOnly = !isFree && cashOnly;
 
   const playerMap = useMemo(
     () => new Map<string, Player>(tournament.players.map((p) => [p.id, p])),
@@ -61,10 +69,18 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
     [leagueMatches]
   );
 
-  const filteredLeague =
-    roundFilter === 'all' ? leagueMatches : leagueMatches.filter((m) => m.round === roundFilter);
+  const leagueLegs = useMemo(
+    () => Array.from(new Set(leagueMatches.map((m) => m.leg || 1))).sort((a, b) => a - b),
+    [leagueMatches]
+  );
 
-  const shownRows = cashOnly ? cashStandings : standings;
+  const filteredLeague = leagueMatches.filter((m) => {
+    if (legFilter !== 'all' && (m.leg || 1) !== legFilter) return false;
+    if (roundFilter !== 'all' && m.round !== roundFilter) return false;
+    return true;
+  });
+
+  const shownRows = effectiveCashOnly ? cashStandings : standings;
 
   const champion = tournament.championId ? playerMap.get(tournament.championId) : undefined;
   const runnerUp = tournament.runnerUpId ? playerMap.get(tournament.runnerUpId) : undefined;
@@ -143,7 +159,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                   <>
                     <span className="truncate text-xs font-bold text-white">{p.name}</span>
                     <span className="font-mono-tabular text-[10px] text-slate-400">{p.elo}</span>
-                    <EntryTierBadge tier={p.entryTier} compact />
+                    {!isFree && <EntryTierBadge tier={p.entryTier} compact />}
                     <DisciplineBadge status={p.disciplineStatus} />
                   </>
                 ) : (
@@ -159,7 +175,15 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
           <div className="mt-2 flex flex-wrap items-center justify-between gap-1 rounded-lg bg-black/25 px-2.5 py-1.5 font-mono-tabular text-[10px] text-slate-400">
             <span>{stakes.tierLabel}</span>
             <span>
-              W:{formatPtsDelta(stakes.whiteWin.w)}/{formatPtsDelta(stakes.whiteWin.b)} • D:{formatPtsDelta(stakes.draw.w)}/{formatPtsDelta(stakes.draw.b)} • B:{formatPtsDelta(stakes.blackWin.w)}/{formatPtsDelta(stakes.blackWin.b)}
+              W:
+              <span className="text-emerald-300">{formatPtsDelta(stakes.whiteWin.w)}</span>/
+              <span className={stakes.whiteWin.b < 0 ? 'text-rose-400' : 'text-slate-400'}>{formatPtsDelta(stakes.whiteWin.b)}</span>
+              {' • '}D:
+              <span className={stakes.draw.w < 0 ? 'text-rose-400' : 'text-amber-300'}>{formatPtsDelta(stakes.draw.w)}</span>/
+              <span className={stakes.draw.b < 0 ? 'text-rose-400' : 'text-amber-300'}>{formatPtsDelta(stakes.draw.b)}</span>
+              {' • '}B:
+              <span className={stakes.blackWin.w < 0 ? 'text-rose-400' : 'text-slate-400'}>{formatPtsDelta(stakes.blackWin.w)}</span>/
+              <span className="text-emerald-300">{formatPtsDelta(stakes.blackWin.b)}</span>
             </span>
           </div>
         )}
@@ -235,21 +259,37 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                 </div>
                 <div className="mt-0.5 flex flex-wrap items-center gap-2 text-2xl font-black text-white">
                   <span>{champion.name}</span>
-                  <EntryTierBadge tier={champion.entryTier} />
+                  {!isFree && <EntryTierBadge tier={champion.entryTier} />}
                 </div>
                 <div className="mt-1 flex flex-wrap gap-3 text-xs text-slate-300">
                   {runnerUp && <span>Runner-Up: {runnerUp.name}</span>}
                   {thirdPlace && <span>3rd Place: {thirdPlace.name}</span>}
-                  {brilliancyWinner && <span>Best Brilliancy ({sym}{tournament.brilliancyPrizeAmount}): {brilliancyWinner.name}</span>}
+                  {brilliancyWinner && (
+                    <span>
+                      {isFree
+                        ? `Best Brilliancy (+1.0 pt): ${brilliancyWinner.name}`
+                        : `Best Brilliancy (${sym}${tournament.brilliancyPrizeAmount}): ${brilliancyWinner.name}`}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
-            <div className="rounded-xl border border-[#f5b82e]/30 bg-black/35 px-4 py-3 text-center">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-[#fcd34d]">
-                Cash Pool ({prizePool.totalPaidCount} Paid)
+            <div
+              className={`rounded-xl border px-4 py-3 text-center ${
+                isFree
+                  ? 'border-emerald-500/35 bg-emerald-500/10'
+                  : 'border-[#f5b82e]/30 bg-black/35'
+              }`}
+            >
+              <div
+                className={`text-[10px] font-bold uppercase tracking-wider ${
+                  isFree ? 'text-emerald-300' : 'text-[#fcd34d]'
+                }`}
+              >
+                {isFree ? 'Tournament Entry' : `Cash Pool (${prizePool.totalPaidCount} Paid)`}
               </div>
               <div className="font-mono-tabular text-2xl font-black text-white">
-                {sym}{prizePool.totalPool}
+                {isFree ? 'FREE' : `${sym}${prizePool.totalPool}`}
               </div>
             </div>
           </div>
@@ -284,7 +324,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
           })}
         </div>
 
-        {subTab === 'table' && (
+        {subTab === 'table' && !isFree && (
           <div className="inline-flex rounded-xl border border-white/10 bg-[#0e1117] p-1 text-xs font-bold">
             <button
               type="button"
@@ -315,22 +355,24 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
             <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
               <Users className="mb-3 h-9 w-9 text-slate-500" />
               <h3 className="text-sm font-bold text-white">
-                {cashOnly
+                {effectiveCashOnly
                   ? 'No Paid players registered yet'
-                  : 'Waiting for players to register / sync from Google Sheet'}
+                  : 'Waiting for players to sync from Google Sheet'}
               </h3>
               <p className="mt-1 text-xs text-slate-400">
-                {cashOnly
+                {effectiveCashOnly
                   ? `Toggle a player to PAID (${sym}${tournament.entryFeePaid}) in Host Panel after verifying UPI payment.`
+                  : isFree
+                  ? 'Standings, Elo-weighted points, and Top 4 playoff seeds appear automatically.'
                   : 'Standings, Elo-weighted points, and projected roll-down cash payouts appear automatically.'}
               </p>
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[820px] text-left text-xs">
+              <table className={`w-full ${isFree ? 'min-w-[700px]' : 'min-w-[820px]'} text-left text-xs`}>
                 <thead className="border-b border-white/8 bg-[#131720] text-[10px] font-bold uppercase tracking-wider text-slate-400">
                   <tr>
-                    <th className="px-4 py-3">{cashOnly ? 'Cash Rank' : 'Rank'}</th>
+                    <th className="px-4 py-3">{effectiveCashOnly ? 'Cash Rank' : 'Rank'}</th>
                     <th className="px-4 py-3">Player</th>
                     <th className="px-4 py-3">Class</th>
                     <th className="px-4 py-3 text-right">Elo</th>
@@ -338,13 +380,13 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                     <th className="px-4 py-3 text-right">Bril +1</th>
                     <th className="px-4 py-3 text-right">Points</th>
                     <th className="px-4 py-3 text-right">SB</th>
-                    <th className="px-4 py-3 text-right">Projected Payout</th>
+                    {!isFree && <th className="px-4 py-3 text-right">Projected Payout</th>}
                     <th className="px-4 py-3">Trust</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/[0.06]">
                   {shownRows.map((row) => {
-                    const top4 = !cashOnly && row.playoffSeed !== null && row.playoffSeed <= 4;
+                    const top4 = !effectiveCashOnly && row.playoffSeed !== null && row.playoffSeed <= 4;
                     return (
                       <tr
                         key={row.player.id}
@@ -359,7 +401,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                         <td className="font-mono-tabular px-4 py-3 font-black text-white">
                           {row.isDisqualified ? (
                             <span className="text-red-400">DQ</span>
-                          ) : cashOnly ? (
+                          ) : effectiveCashOnly ? (
                             `#${row.paidRank ?? '-'}`
                           ) : (
                             <span className="inline-flex items-center gap-1.5">
@@ -379,7 +421,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                               <span className={`font-bold ${row.isDisqualified ? 'line-through text-red-300' : 'text-white'}`}>
                                 {row.player.name}
                               </span>
-                              <EntryTierBadge tier={row.player.entryTier} compact />
+                              {!isFree && <EntryTierBadge tier={row.player.entryTier} compact />}
                               <DisciplineBadge status={row.player.disciplineStatus} />
                             </div>
                           </div>
@@ -394,24 +436,34 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                         <td className="font-mono-tabular px-4 py-3 text-right text-teal-300">
                           {row.brilliancyBonus > 0 ? `+${row.brilliancyBonus.toFixed(1)}` : '—'}
                         </td>
-                        <td className="font-mono-tabular px-4 py-3 text-right text-sm font-black text-emerald-300">
+                        <td
+                          className={`font-mono-tabular px-4 py-3 text-right text-sm font-black ${
+                            row.isDisqualified
+                              ? 'text-slate-500'
+                              : row.totalPoints < 0
+                              ? 'text-rose-400'
+                              : 'text-emerald-300'
+                          }`}
+                        >
                           {row.isDisqualified ? '0.0' : row.totalPoints.toFixed(2).replace(/\.00$/, '.0')}
                         </td>
                         <td className="font-mono-tabular px-4 py-3 text-right text-slate-400">
                           {row.tiebreakSB.toFixed(1)}
                         </td>
-                        <td className="font-mono-tabular px-4 py-3 text-right font-bold">
-                          {row.isDisqualified ? (
-                            <span className="text-red-400">{sym}0 (DQ)</span>
-                          ) : row.player.entryTier === 'PAID' ? (
-                            <span className="inline-flex items-center gap-1 text-[#fcd34d]">
-                              <Coins className="h-3 w-3" />
-                              {sym}{row.projectedPayout ?? 0}
-                            </span>
-                          ) : (
-                            <span className="text-slate-400">Title Only</span>
-                          )}
-                        </td>
+                        {!isFree && (
+                          <td className="font-mono-tabular px-4 py-3 text-right font-bold">
+                            {row.isDisqualified ? (
+                              <span className="text-red-400">{sym}0 (DQ)</span>
+                            ) : row.player.entryTier === 'PAID' ? (
+                              <span className="inline-flex items-center gap-1 text-[#fcd34d]">
+                                <Coins className="h-3 w-3" />
+                                {sym}{row.projectedPayout ?? 0}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">Title Only</span>
+                            )}
+                          </td>
+                        )}
                         <td className="px-4 py-3">
                           <TrustBadge trust={row.trust} />
                         </td>
@@ -422,12 +474,46 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
               </table>
             </div>
           )}
+          <div className="border-t border-white/8 bg-[#131720]/70 px-4 py-3 text-[11px] text-slate-400">
+            <strong className="text-slate-200">Elo-Weighted Scoring (Stage 1 League):</strong>{' '}
+            {ELO_SCORING_TIERS.map((t) =>
+              t.tier === 0
+                ? `${t.gapRange}: Win +${t.underdogWin.toFixed(1)} / 0.0, Draw +1.0`
+                : `${t.gapRange}: Upset +${t.underdogWin} / ${t.favoriteLoss}, Fav Win +${t.favoriteWin}`
+            ).join('  •  ')}
+          </div>
         </div>
       )}
 
       {/* 2. ROUND-ROBIN LEAGUE FIXTURES */}
       {subTab === 'league' && (
         <div className="space-y-4">
+          {leagueLegs.length > 1 && (
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => { setLegFilter('all'); setRoundFilter('all'); }}
+                className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold ${
+                  legFilter === 'all' ? 'bg-emerald-500 text-white' : 'bg-[#181d27] text-slate-300 hover:bg-[#202634]'
+                }`}
+              >
+                All Legs ({leagueMatches.length})
+              </button>
+              {leagueLegs.map((legNum) => (
+                <button
+                  key={legNum}
+                  type="button"
+                  onClick={() => { setLegFilter(legNum); setRoundFilter('all'); }}
+                  className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold ${
+                    legFilter === legNum ? 'bg-emerald-500 text-white' : 'bg-[#181d27] text-slate-300 hover:bg-[#202634]'
+                  }`}
+                >
+                  Leg {legNum}
+                </button>
+              ))}
+            </div>
+          )}
+
           {leagueRounds.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               <button
@@ -439,18 +525,24 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
               >
                 All Rounds
               </button>
-              {leagueRounds.map((r) => (
-                <button
-                  key={r}
-                  type="button"
-                  onClick={() => setRoundFilter(r)}
-                  className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold ${
-                    roundFilter === r ? 'bg-emerald-500 text-white' : 'bg-[#181d27] text-slate-300 hover:bg-[#202634]'
-                  }`}
-                >
-                  Rd {r}
-                </button>
-              ))}
+              {leagueRounds
+                .filter((r) =>
+                  legFilter === 'all'
+                    ? true
+                    : leagueMatches.some((m) => m.round === r && (m.leg || 1) === legFilter)
+                )
+                .map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setRoundFilter(r)}
+                    className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold ${
+                      roundFilter === r ? 'bg-emerald-500 text-white' : 'bg-[#181d27] text-slate-300 hover:bg-[#202634]'
+                    }`}
+                  >
+                    Rd {r}
+                  </button>
+                ))}
             </div>
           )}
 
@@ -459,7 +551,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
               <Swords className="mx-auto mb-2.5 h-8 w-8 text-slate-500" />
               <div className="text-sm font-bold text-white">No League fixtures generated yet</div>
               <p className="mt-1 text-xs text-slate-400">
-                Once players are synced, the Host can generate a Single or Double Berger Round-Robin schedule in Host Panel.
+                Once players are synced, the Host can generate the 3× Round-Robin schedule (3 matches per pair) in Host Panel.
               </p>
             </div>
           ) : (
@@ -470,7 +562,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
         </div>
       )}
 
-      {/* 3. TOP 4 PLAYOFFS */}
+      {/* 3. TOP 4 PLAYOFFS (SF Bo3 • Final Bo5) */}
       {subTab === 'playoffs' && (
         <div className="surface-card p-5">
           {playoffMatches.length === 0 ? (
@@ -478,24 +570,76 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
               <Crown className="mx-auto mb-2.5 h-9 w-9 text-[#f5b82e]/60" />
               <h3 className="text-base font-bold text-white">Top 4 Playoffs Not Seeded Yet</h3>
               <p className="mx-auto mt-1 max-w-md text-xs text-slate-400">
-                After Stage 1 Round-Robin completes, the Top 4 overall (Free or Paid, non-DQ) are automatically seeded into Semifinals (#1 vs #4, #2 vs #3), 3rd Place Match, and Grand Final.
+                {isFree
+                  ? 'After Stage 1 (3× Round-Robin) completes, the Top 4 overall (non-DQ) enter Best-of-3 Semifinals (#1 vs #4, #2 vs #3), a 3rd Place Match, and a Best-of-5 Grand Final.'
+                  : 'After Stage 1 (3× Round-Robin) completes, the Top 4 overall (Free or Paid, non-DQ) enter Best-of-3 Semifinals (#1 vs #4, #2 vs #3), a 3rd Place Match, and a Best-of-5 Grand Final.'}
               </p>
             </div>
           ) : (
-            <div className="grid gap-6 lg:grid-cols-2">
-              <div className="space-y-3">
-                <div className="rounded-lg bg-[#131720] px-3 py-1.5 text-center text-xs font-extrabold uppercase tracking-wider text-slate-300">
-                  Semifinals (#1 vs #4 • #2 vs #3)
-                </div>
-                {playoffMatches.filter((m) => m.isSemifinal).map(renderMatchCard)}
-              </div>
-              <div className="space-y-3">
-                <div className="rounded-lg bg-[#131720] px-3 py-1.5 text-center text-xs font-extrabold uppercase tracking-wider text-[#fcd34d]">
-                  Championship Stage
-                </div>
-                {playoffMatches.filter((m) => m.isFinal).map(renderMatchCard)}
-                {playoffMatches.filter((m) => m.isThirdPlace).map(renderMatchCard)}
-              </div>
+            <div className="space-y-6">
+              {[
+                { sid: 'pf_sf_1', title: 'Semifinal 1 (#1 vs #4)', accent: 'text-slate-200' },
+                { sid: 'pf_sf_2', title: 'Semifinal 2 (#2 vs #3)', accent: 'text-slate-200' },
+                { sid: 'pf_final', title: 'Grand Final', accent: 'text-[#fcd34d]' },
+                { sid: 'pf_third_place', title: '3rd Place Match', accent: 'text-slate-300' },
+              ].map(({ sid, title, accent }) => {
+                const s = computePlayoffSeriesSummary(tournament.matches || {}, sid);
+                if (!s) return null;
+                const pA = s.playerAId ? playerMap.get(s.playerAId) : undefined;
+                const pB = s.playerBId ? playerMap.get(s.playerBId) : undefined;
+                const winName = s.winnerId ? playerMap.get(s.winnerId)?.name : null;
+                return (
+                  <div key={sid} className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-[#131720] px-4 py-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={`text-xs font-extrabold uppercase tracking-wider ${accent}`}>
+                          {title}
+                        </span>
+                        {s.bestOf > 1 && (
+                          <span className="rounded bg-white/10 px-2 py-0.5 text-[10px] font-bold text-slate-300">
+                            Best of {s.bestOf} • First to {s.targetPoints}.0
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-mono-tabular flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-bold text-white">{pA?.name || 'TBD'}</span>
+                        <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-black text-emerald-300">
+                          {s.scoreA.toFixed(1)} – {s.scoreB.toFixed(1)}
+                        </span>
+                        <span className="font-bold text-white">{pB?.name || 'TBD'}</span>
+                        {s.clinched && winName && (
+                          <span className="rounded border border-[#f5b82e]/40 bg-[#f5b82e]/15 px-2 py-0.5 text-[10px] font-extrabold uppercase text-[#fcd34d]">
+                            Winner: {winName}
+                          </span>
+                        )}
+                        {s.isTiedAfterAllGames && (
+                          <span className="flex flex-wrap items-center gap-2">
+                            <span className="rounded border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-200">
+                              Series Tied
+                            </span>
+                            {isHost && onAddTiebreak && (
+                              <button
+                                type="button"
+                                onClick={() => onAddTiebreak(sid)}
+                                className="btn-chess-primary px-2.5 py-1 text-[10px]"
+                              >
+                                + Add Armageddon Tiebreak
+                              </button>
+                            )}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+                      {s.matches.map((m) => (
+                        <div key={m.id} className={s.clinched && m.status === 'pending' && m.moves.length === 0 ? 'opacity-60' : ''}>
+                          {renderMatchCard(m)}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

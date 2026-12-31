@@ -229,6 +229,9 @@ export function mergeTournamentWithExternalPlayers(opts: {
     }
   }
 
+  const isFree = Boolean(config.isFreeTournament);
+  const registrationOpen = Boolean(config.registrationOpen);
+
   for (const row of sheetRows) {
     const email = normalizeEmail(row.email);
     if (!email || !row.name?.trim() || seenEmails.has(email)) continue;
@@ -241,8 +244,8 @@ export function mergeTournamentWithExternalPlayers(opts: {
       email,
       className: row.className,
       elo: row.elo,
-      entryTier: row.entryTier,
-      paymentRef: row.paymentRef,
+      entryTier: isFree ? 'FREE' : row.entryTier,
+      paymentRef: isFree ? '' : row.paymentRef,
       seed: maxSeed,
       syncedFromSheet: true,
     });
@@ -254,8 +257,8 @@ export function mergeTournamentWithExternalPlayers(opts: {
     extraPlayers.push(created);
   }
 
-  if (extraPlayers.length === 0) {
-    return tournament;
+  if (extraPlayers.length === 0 && !tournament) {
+    return null;
   }
 
   const baseTournament = tournament || createEmptyTournament(config);
@@ -263,7 +266,9 @@ export function mergeTournamentWithExternalPlayers(opts: {
   const hasMatches = Object.keys(baseTournament.matches || {}).length > 0;
 
   let finalPlayers: Player[];
-  if (!hasMatches) {
+  if (extraPlayers.length === 0) {
+    finalPlayers = basePlayers;
+  } else if (!hasMatches) {
     finalPlayers = [...combined]
       .sort((a, b) => b.elo - a.elo || a.name.localeCompare(b.name))
       .map((p, idx) => ({ ...p, seed: idx + 1 }));
@@ -276,8 +281,19 @@ export function mergeTournamentWithExternalPlayers(opts: {
     finalPlayers = [...basePlayers, ...fixedExtra];
   }
 
+  if (isFree) {
+    finalPlayers = finalPlayers.map((p) =>
+      p.entryTier === 'FREE' && !p.paymentRef ? p : { ...p, entryTier: 'FREE', paymentRef: '' }
+    );
+  }
+
   return {
     ...baseTournament,
+    isFreeTournament: isFree,
+    registrationOpen,
+    entryFeePaid: isFree ? 0 : config.entryFeePaid,
+    brilliancyPrizeAmount: isFree ? 0 : config.brilliancyPrizeAmount,
+    brilliancyUnlockPaidCount: isFree ? 0 : config.brilliancyUnlockPaidCount,
     players: finalPlayers,
   };
 }

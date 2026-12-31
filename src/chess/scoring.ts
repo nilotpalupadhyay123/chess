@@ -6,6 +6,25 @@ import {
   Tournament,
 } from '../types/tournament';
 
+export interface EloScoringTierRow {
+  tier: 0 | 1 | 2 | 3;
+  label: string;
+  gapRange: string;
+  underdogWin: number;
+  favoriteLoss: number;
+  underdogDraw: number;
+  favoriteDraw: number;
+  favoriteWin: number;
+  underdogLoss: number;
+}
+
+export const ELO_SCORING_TIERS: EloScoringTierRow[] = [
+  { tier: 0, label: 'Even Match', gapRange: '0–100 Elo', underdogWin: 3.0, favoriteLoss: 0.0, underdogDraw: 1.0, favoriteDraw: 1.0, favoriteWin: 3.0, underdogLoss: 0.0 },
+  { tier: 1, label: 'Tier 1', gapRange: '101–250 Elo', underdogWin: 3.75, favoriteLoss: -0.5, underdogDraw: 1.5, favoriteDraw: -0.25, favoriteWin: 2.5, underdogLoss: 0.0 },
+  { tier: 2, label: 'Tier 2', gapRange: '251–400 Elo', underdogWin: 4.5, favoriteLoss: -1.0, underdogDraw: 2.0, favoriteDraw: -0.5, favoriteWin: 2.25, underdogLoss: 0.0 },
+  { tier: 3, label: 'Tier 3', gapRange: '401+ Elo', underdogWin: 5.25, favoriteLoss: -1.5, underdogDraw: 2.5, favoriteDraw: -0.75, favoriteWin: 2.0, underdogLoss: 0.0 },
+];
+
 export interface PointsBreakdown {
   diff: number;
   tier: 0 | 1 | 2 | 3; // 0 = dead-zone (<= 100)
@@ -152,6 +171,7 @@ export function suggestTimeOdds(whiteElo: number, blackElo: number): TimeOddsSug
 }
 
 export interface PrizePoolSummary {
+  isFreeTournament: boolean;
   totalPlayers: number;
   totalPaidCount: number;
   eligiblePaidCount: number;
@@ -445,23 +465,39 @@ export function computeStandingsAndPrizePool(tournament: Tournament): {
     }
   });
 
-  // Compute Hybrid Community-Funded Roll-Down ₹ Prize Pool
-  const entryFee = tournament.entryFeePaid || 50;
-  const unlockCount = tournament.brilliancyUnlockPaidCount || 7;
-  const allPaidRows = rawRows.filter((r) => r.player.entryTier === 'PAID');
+  // Compute Free Mode vs Hybrid Community-Funded Roll-Down ₹ Prize Pool
+  const isFreeTournament =
+    Boolean(tournament.isFreeTournament) ||
+    (typeof tournament.entryFeePaid === 'number' && tournament.entryFeePaid <= 0);
+  const entryFee = isFreeTournament
+    ? 0
+    : Number.isFinite(tournament.entryFeePaid)
+    ? tournament.entryFeePaid
+    : 50;
+  const unlockCount = isFreeTournament
+    ? 0
+    : Number.isFinite(tournament.brilliancyUnlockPaidCount)
+    ? tournament.brilliancyUnlockPaidCount
+    : 7;
+  const allPaidRows = isFreeTournament ? [] : rawRows.filter((r) => r.player.entryTier === 'PAID');
   const eligiblePaidRows = allPaidRows.filter((r) => !r.isDisqualified);
   const dqPaidCount = allPaidRows.length - eligiblePaidRows.length;
   const freeCount = rawRows.length - allPaidRows.length;
 
-  const totalPool = allPaidRows.length * entryFee;
-  const brilliancyUnlocked = allPaidRows.length >= unlockCount;
-  const brilliancyPrize = brilliancyUnlocked ? (tournament.brilliancyPrizeAmount || 25) : 0;
+  const totalPool = isFreeTournament ? 0 : allPaidRows.length * entryFee;
+  const brilliancyUnlocked = isFreeTournament ? true : allPaidRows.length >= unlockCount;
+  const brilliancyPrize =
+    isFreeTournament || !brilliancyUnlocked
+      ? 0
+      : Number.isFinite(tournament.brilliancyPrizeAmount)
+      ? Math.max(0, tournament.brilliancyPrizeAmount)
+      : 25;
 
   const nElig = eligiblePaidRows.length;
   const top5Count = Math.min(5, nElig);
   const sixPlusCount = Math.max(0, nElig - 5);
-  const basePerTop5 = entryFee; // ₹50 guaranteed back
-  const basePer6Plus = Math.round(entryFee * 0.5); // ₹25 refund
+  const basePerTop5 = entryFee; // ₹50 guaranteed back in paid mode, 0 in free mode
+  const basePer6Plus = Math.round(entryFee * 0.5); // ₹25 refund in paid mode, 0 in free mode
   const guaranteedTop5Total = top5Count * basePerTop5;
   const refund6PlusTotal = sixPlusCount * basePer6Plus;
 
@@ -484,31 +520,39 @@ export function computeStandingsAndPrizePool(tournament: Tournament): {
   const payoutsByPlayerId: Record<string, number> = {};
   const paidRankByPlayerId: Record<string, number> = {};
 
-  eligiblePaidRows.forEach((row, idx) => {
-    const pRank = idx + 1;
-    row.paidRank = pRank;
-    paidRankByPlayerId[row.player.id] = pRank;
+  if (isFreeTournament) {
+    for (const row of rawRows) {
+      row.projectedPayout = null;
+      row.paidRank = null;
+    }
+  } else {
+    eligiblePaidRows.forEach((row, idx) => {
+      const pRank = idx + 1;
+      row.paidRank = pRank;
+      paidRankByPlayerId[row.player.id] = pRank;
 
-    let amount = 0;
-    if (pRank === 1) amount = basePerTop5 + s1;
-    else if (pRank === 2) amount = basePerTop5 + s2;
-    else if (pRank === 3) amount = basePerTop5 + s3;
-    else if (pRank === 4 || pRank === 5) amount = basePerTop5;
-    else amount = basePer6Plus;
+      let amount = 0;
+      if (pRank === 1) amount = basePerTop5 + s1;
+      else if (pRank === 2) amount = basePerTop5 + s2;
+      else if (pRank === 3) amount = basePerTop5 + s3;
+      else if (pRank === 4 || pRank === 5) amount = basePerTop5;
+      else amount = basePer6Plus;
 
-    row.projectedPayout = amount;
-    payoutsByPlayerId[row.player.id] = amount;
-  });
+      row.projectedPayout = amount;
+      payoutsByPlayerId[row.player.id] = amount;
+    });
 
-  // DQ paid players strictly get ₹0 (forfeited)
-  for (const row of allPaidRows) {
-    if (row.isDisqualified) {
-      row.projectedPayout = 0;
-      payoutsByPlayerId[row.player.id] = 0;
+    // DQ paid players strictly get ₹0 (forfeited)
+    for (const row of allPaidRows) {
+      if (row.isDisqualified) {
+        row.projectedPayout = 0;
+        payoutsByPlayerId[row.player.id] = 0;
+      }
     }
   }
 
   const prizePool: PrizePoolSummary = {
+    isFreeTournament,
     totalPlayers: rawRows.length,
     totalPaidCount: allPaidRows.length,
     eligiblePaidCount: nElig,
@@ -518,7 +562,7 @@ export function computeStandingsAndPrizePool(tournament: Tournament): {
     totalPool,
     brilliancyUnlocked,
     brilliancyPrize,
-    brilliancyPaidNeeded: Math.max(0, unlockCount - allPaidRows.length),
+    brilliancyPaidNeeded: isFreeTournament ? 0 : Math.max(0, unlockCount - allPaidRows.length),
     guaranteedTop5Total,
     refund6PlusTotal,
     profitSurplus,

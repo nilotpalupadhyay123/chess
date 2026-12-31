@@ -385,7 +385,7 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
           if (!currentRaw) {
             errorMsg = 'Tournament document not initialized yet.';
             committed = false;
-            return null;
+            return undefined; // MUST return undefined (never null) to avoid deleting node on cold cache!
           }
           const normalized = normalizeTournamentArrays(currentRaw);
           const res = applyTournamentAction(normalized, action, Date.now() + serverOffsetMs, actor);

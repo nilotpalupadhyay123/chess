@@ -6,6 +6,7 @@ interface BannedScreenProps {
   banRecord: BanRecord;
   email: string;
   tournamentName: string;
+  isFreeTournament?: boolean;
   onSignOut: () => void;
 }
 
@@ -13,6 +14,7 @@ export const BannedScreen: React.FC<BannedScreenProps> = ({
   banRecord,
   email,
   tournamentName,
+  isFreeTournament = false,
   onSignOut,
 }) => {
   return (
@@ -29,9 +31,10 @@ export const BannedScreen: React.FC<BannedScreenProps> = ({
           Account Banned — Fair Play Violation
         </h1>
         <p className="mt-2 text-sm text-slate-300">
-          Your access to <strong className="text-white">{tournamentName}</strong> has been permanently revoked.
-          All active and remaining matches have been forfeited, and all cash payouts, refunds, and Brilliant Move
-          awards have been stripped.
+          Your access to <strong className="text-white">{tournamentName}</strong> has been permanently revoked.{' '}
+          {isFreeTournament
+            ? 'All active and remaining matches have been forfeited, and all standings points and Brilliant Move awards have been stripped.'
+            : 'All active and remaining matches have been forfeited, and all cash payouts, refunds, and Brilliant Move awards have been stripped.'}
         </p>
 
         <div className="mt-6 space-y-2.5 rounded-xl border border-red-500/25 bg-black/35 p-4 text-left text-xs">

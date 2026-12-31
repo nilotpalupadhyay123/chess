@@ -27,7 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { TournamentAction } from '../chess/actions';
-import { getMatchClockLabel } from '../chess/bracket';
+import { computePlayoffSeriesSummary, getMatchClockLabel } from '../chess/bracket';
 import {
   computePlayerTrust,
   computeStandingsAndPrizePool,
@@ -56,6 +56,8 @@ import { DisciplineBadge, EntryTierBadge, PlayerAvatar, TrustBadge } from './Bad
 interface HostPanelProps {
   tournament: Tournament;
   defaultAppsScriptUrl?: string;
+  isFreeTournament?: boolean;
+  registrationOpen?: boolean;
   sheetSyncing?: boolean;
   sheetLastSyncedAt?: number | null;
   hostId: string;
@@ -69,7 +71,11 @@ interface HostPanelProps {
     appsScriptUrl?: string;
     hostEmails?: string[];
     entryFeePaid?: number;
-    roundRobinLegs?: 1 | 2;
+    brilliancyPrizeAmount?: number;
+    brilliancyUnlockPaidCount?: number;
+    isFreeTournament?: boolean;
+    registrationOpen?: boolean;
+    roundRobinLegs?: 1 | 2 | 3;
   }) => Promise<void>;
   onSendSignal: (sig: Omit<WebRTCSignal, 'id' | 'timestamp'>) => void;
   incomingSignals: WebRTCSignal[];
@@ -90,6 +96,8 @@ function StreamVideo({ stream, className = '' }: { stream: MediaStream | null; c
 export const HostPanel: React.FC<HostPanelProps> = ({
   tournament,
   defaultAppsScriptUrl = '',
+  isFreeTournament,
+  registrationOpen,
   sheetSyncing = false,
   sheetLastSyncedAt = null,
   hostId,
@@ -101,6 +109,15 @@ export const HostPanel: React.FC<HostPanelProps> = ({
   onOpenMatch,
   onReviewMatch,
 }) => {
+  const isFree = Boolean(
+    isFreeTournament ??
+      (tournament.isFreeTournament ||
+        (typeof tournament.entryFeePaid === 'number' && tournament.entryFeePaid <= 0))
+  );
+  const regOpen =
+    registrationOpen !== undefined
+      ? registrationOpen
+      : tournament.registrationOpen !== false;
   const [subTab, setSubTab] = useState<'proctor' | 'roster' | 'matches' | 'prizes'>('roster');
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -136,7 +153,9 @@ export const HostPanel: React.FC<HostPanelProps> = ({
   const [cfgEnd, setCfgEnd] = useState(tournament.endIso);
   const [cfgFormUrl, setCfgFormUrl] = useState(tournament.googleFormUrl || '');
   const [cfgHostEmails, setCfgHostEmails] = useState((tournament.hostEmails || []).join(', '));
-  const [cfgFee, setCfgFee] = useState(String(tournament.entryFeePaid || 50));
+  const [cfgFee, setCfgFee] = useState(String(isFree ? 0 : tournament.entryFeePaid ?? 0));
+  const [cfgIsFree, setCfgIsFree] = useState(isFree);
+  const [cfgRegOpen, setCfgRegOpen] = useState(regOpen);
 
   // Proctor wall WebRTC
   const [remoteStreams, setRemoteStreams] = useState<Record<string, RemotePlayerStreams>>({});
@@ -149,10 +168,13 @@ export const HostPanel: React.FC<HostPanelProps> = ({
     playerName: string;
   } | null>(null);
 
-  // Per-match asymmetric clock draft
+  // Per-match player-agreed / custom clock draft & match list filter
   const [clockDrafts, setClockDrafts] = useState<
     Record<string, { wMin: string; wInc: string; bMin: string; bInc: string }>
   >({});
+  const [matchFilter, setMatchFilter] = useState<
+    'all' | 'active' | 'finished' | 'playoffs' | 'leg1' | 'leg2' | 'leg3'
+  >('all');
 
   useEffect(() => {
     const rec = new HostProctorReceiver(hostId, onSendSignal, (matchId, playerId, data) => {
@@ -186,10 +208,31 @@ export const HostPanel: React.FC<HostPanelProps> = ({
     else if (okMsg) flash(okMsg, 'ok');
   };
 
-  const { standings, prizePool } = useMemo(
-    () => computeStandingsAndPrizePool(tournament),
-    [tournament]
+  const effectiveForPool = useMemo(
+    () =>
+      isFree
+        ? {
+            ...tournament,
+            isFreeTournament: true,
+            entryFeePaid: 0,
+            brilliancyPrizeAmount: 0,
+            brilliancyUnlockPaidCount: 0,
+          }
+        : tournament,
+    [tournament, isFree]
   );
+
+  const { standings, prizePool } = useMemo(
+    () => computeStandingsAndPrizePool(effectiveForPool),
+    [effectiveForPool]
+  );
+
+  const rawPaidCount = useMemo(
+    () => tournament.players.filter((p) => p.entryTier === 'PAID').length,
+    [tournament.players]
+  );
+  const needsDbFreeCleanup =
+    isFree && (rawPaidCount > 0 || (tournament.entryFeePaid ?? 0) > 0 || !tournament.isFreeTournament || tournament.registrationOpen !== false);
 
   const playerMap = useMemo(
     () => new Map(tournament.players.map((p) => [p.id, p])),
@@ -306,7 +349,9 @@ export const HostPanel: React.FC<HostPanelProps> = ({
       runAction({ type: 'SUSPEND_PLAYER', playerId, reason }, `${p.name} suspended`);
     } else if (action === 'ban') {
       const reason = window.prompt(
-        `PERMANENTLY BAN & DISQUALIFY ${p.name} for cheating.\nThis forfeits their active match, all remaining games, and strips ALL payouts/refunds.\n\nEnter reason:`,
+        isFree
+          ? `PERMANENTLY BAN & DISQUALIFY ${p.name} for cheating.\nThis forfeits their active match, all remaining games, and strips all points & Brilliant Move awards.\n\nEnter reason:`
+          : `PERMANENTLY BAN & DISQUALIFY ${p.name} for cheating.\nThis forfeits their active match, all remaining games, and strips ALL payouts/refunds.\n\nEnter reason:`,
         'Fair Play Violation — Confirmed cheating'
       );
       if (!reason) return;
@@ -324,8 +369,8 @@ export const HostPanel: React.FC<HostPanelProps> = ({
           {[
             { id: 'roster' as const, icon: Users, label: `Roster & Sync (${tournament.players.length})` },
             { id: 'proctor' as const, icon: Video, label: `Live Proctor${totalAlerts ? ` (${totalAlerts})` : ''}` },
-            { id: 'matches' as const, icon: Shield, label: `Matches & Odds (${allMatches.length})` },
-            { id: 'prizes' as const, icon: Gift, label: 'Prizes & Config' },
+            { id: 'matches' as const, icon: Shield, label: `Matches & Clocks (${allMatches.length})` },
+            { id: 'prizes' as const, icon: Gift, label: isFree ? 'Awards & Config' : 'Prizes & Config' },
           ].map((t) => {
             const Icon = t.icon;
             const active = subTab === t.id;
@@ -371,7 +416,9 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                 Google Sheet Live Sync
               </div>
               <p className="text-[11px] leading-relaxed text-slate-400">
-                New Google Form registrations auto-sync live for everyone and persist automatically when you are signed in. Click below anytime to force-refresh metadata from the Sheet.
+                {regOpen
+                  ? 'New Google Form registrations auto-sync live for everyone and persist automatically when you are signed in. Click below anytime to force-refresh metadata from the Sheet.'
+                  : 'Registration is closed (Google Form locked). Existing Sheet responses still auto-sync live; click below anytime to force-refresh from the Sheet.'}
                 {sheetLastSyncedAt && (
                   <span className="ml-1 font-mono-tabular text-emerald-400">
                     (Last auto-check: {new Date(sheetLastSyncedAt).toLocaleTimeString()})
@@ -457,8 +504,8 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                     email: pEmail,
                     className: pClass || 'Open',
                     elo: Number(pElo) || 1000,
-                    entryTier: pTier,
-                    paymentRef: pRef,
+                    entryTier: isFree ? 'FREE' : pTier,
+                    paymentRef: isFree ? '' : pRef,
                   },
                   `Added ${pName}`
                 );
@@ -469,10 +516,18 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               }}
               className="surface-card space-y-2.5 p-4"
             >
-              <div className="flex items-center gap-2 text-sm font-extrabold text-white">
-                <Plus className="h-4 w-4 text-emerald-400" />
-                Add Player Manually
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-extrabold text-white">
+                  <Plus className="h-4 w-4 text-emerald-400" />
+                  Add Player Manually
+                </div>
+                <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono-tabular text-[10px] font-bold text-emerald-300">
+                  {tournament.players.length} total
+                </span>
               </div>
+              <p className="text-[11px] leading-relaxed text-slate-400">
+                Use this anytime to add an extra player (e.g. an 8th player) even while registration is closed. Seeds auto-sort by Elo before fixtures are built.
+              </p>
               <input
                 required
                 value={pName}
@@ -488,7 +543,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                 placeholder="Registered Email ID"
                 className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-xs text-white"
               />
-              <div className="grid grid-cols-3 gap-2">
+              <div className={`grid gap-2 ${isFree ? 'grid-cols-2' : 'grid-cols-3'}`}>
                 <input
                   value={pClass}
                   onChange={(e) => setPClass(e.target.value)}
@@ -502,21 +557,25 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                   placeholder="Elo"
                   className="font-mono-tabular rounded-xl border border-white/12 bg-[#0e1117] px-2.5 py-2 text-xs text-white"
                 />
-                <select
-                  value={pTier}
-                  onChange={(e) => setPTier(e.target.value as EntryTier)}
-                  className="rounded-xl border border-white/12 bg-[#0e1117] px-2 py-2 text-xs text-white"
-                >
-                  <option value="FREE">FREE</option>
-                  <option value="PAID">PAID ({sym}{tournament.entryFeePaid})</option>
-                </select>
+                {!isFree && (
+                  <select
+                    value={pTier}
+                    onChange={(e) => setPTier(e.target.value as EntryTier)}
+                    className="rounded-xl border border-white/12 bg-[#0e1117] px-2 py-2 text-xs text-white"
+                  >
+                    <option value="FREE">FREE</option>
+                    <option value="PAID">PAID ({sym}{tournament.entryFeePaid})</option>
+                  </select>
+                )}
               </div>
-              <input
-                value={pRef}
-                onChange={(e) => setPRef(e.target.value)}
-                placeholder="UPI / Payment Ref (optional)"
-                className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-xs text-white"
-              />
+              {!isFree && (
+                <input
+                  value={pRef}
+                  onChange={(e) => setPRef(e.target.value)}
+                  placeholder="UPI / Payment Ref (optional)"
+                  className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-xs text-white"
+                />
+              )}
               <button type="submit" className="btn-chess-secondary w-full py-2 text-xs">
                 Add to Roster
               </button>
@@ -525,41 +584,55 @@ export const HostPanel: React.FC<HostPanelProps> = ({
             {/* Stage 1 & Stage 2 Scheduler */}
             <div className="surface-card space-y-2.5 p-4">
               <div className="text-sm font-extrabold text-white">Tournament Scheduler</div>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => runAction({ type: 'BUILD_LEAGUE_SCHEDULE', legs: 1, autoOdds: true }, 'Generated Single Round-Robin (1x)')}
-                  className={`cursor-pointer rounded-xl border px-2 py-2 text-xs font-bold ${
-                    tournament.roundRobinLegs === 1 ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200' : 'border-white/10 bg-[#131720] text-slate-300'
-                  }`}
-                >
-                  Build 1× League
-                </button>
-                <button
-                  type="button"
-                  onClick={() => runAction({ type: 'BUILD_LEAGUE_SCHEDULE', legs: 2, autoOdds: true }, 'Generated Double Round-Robin (2x)')}
-                  className={`cursor-pointer rounded-xl border px-2 py-2 text-xs font-bold ${
-                    tournament.roundRobinLegs === 2 ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200' : 'border-white/10 bg-[#131720] text-slate-300'
-                  }`}
-                >
-                  Build 2× League
-                </button>
+              <p className="text-[11px] leading-relaxed text-slate-400">
+                Default format: <strong>3× Round-Robin</strong> (3 matches per pair) → Top 4 Playoffs (<strong>SF Bo3</strong>, <strong>Final Bo5</strong>). Clocks stay at 10+0 until Host sets player-agreed time controls.
+              </p>
+              <div className="grid grid-cols-3 gap-1.5">
+                {([1, 2, 3] as const).map((legs) => (
+                  <button
+                    key={legs}
+                    type="button"
+                    onClick={() =>
+                      runAction(
+                        { type: 'BUILD_LEAGUE_SCHEDULE', legs, autoOdds: false },
+                        `Generated ${legs === 3 ? 'Triple' : legs === 2 ? 'Double' : 'Single'} Round-Robin (${legs}×)!`
+                      )
+                    }
+                    className={`cursor-pointer rounded-xl border px-2 py-2 text-xs font-bold ${
+                      tournament.roundRobinLegs === legs
+                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200'
+                        : 'border-white/10 bg-[#131720] text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    {legs}× League
+                  </button>
+                ))}
               </div>
               <button
                 type="button"
-                onClick={() => runAction({ type: 'BUILD_LEAGUE_SCHEDULE', legs: tournament.roundRobinLegs, shuffle: true, autoOdds: true }, 'League reshuffled with balanced colors!')}
+                onClick={() =>
+                  runAction(
+                    { type: 'BUILD_LEAGUE_SCHEDULE', legs: tournament.roundRobinLegs, shuffle: true, autoOdds: false },
+                    `League (${tournament.roundRobinLegs}×) reshuffled with balanced colors!`
+                  )
+                }
                 className="btn-chess-secondary flex w-full items-center justify-center gap-1.5 py-2 text-xs"
               >
                 <Shuffle className="h-3.5 w-3.5 text-[#fcd34d]" />
-                Shuffle &amp; Rebuild Round-Robin
+                Shuffle &amp; Rebuild ({tournament.roundRobinLegs}× RR)
               </button>
               <button
                 type="button"
-                onClick={() => runAction({ type: 'SEED_PLAYOFFS', autoOdds: true }, 'Top 4 Playoffs seeded!')}
+                onClick={() =>
+                  runAction(
+                    { type: 'SEED_PLAYOFFS', semiBestOf: 3, finalBestOf: 5, thirdBestOf: 1, autoOdds: false },
+                    'Top 4 Playoffs seeded (Semifinals Bo3 • Grand Final Bo5)!'
+                  )
+                }
                 className="btn-chess-gold flex w-full items-center justify-center gap-1.5 py-2.5 text-xs"
               >
                 <Sparkles className="h-3.5 w-3.5" />
-                Seed Top 4 Playoffs (#1v#4, #2v#3)
+                Seed Playoffs (SF Bo3 • Final Bo5)
               </button>
               {allMatches.length > 0 && (
                 <button
@@ -586,11 +659,43 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                   Registered Roster ({tournament.players.length})
                 </h3>
                 <div className="font-mono-tabular text-[11px] text-slate-400">
-                  Paid: <strong className="text-[#fcd34d]">{prizePool.totalPaidCount}</strong> • Free:{' '}
-                  <strong>{prizePool.freeCount}</strong> • Cash Pool:{' '}
-                  <strong className="text-emerald-400">{sym}{prizePool.totalPool}</strong>
+                  {isFree ? (
+                    <>
+                      Mode: <strong className="text-emerald-300">100% FREE ({sym}0)</strong> • Registration:{' '}
+                      <strong className={regOpen ? 'text-emerald-300' : 'text-amber-200'}>
+                        {regOpen ? 'OPEN' : 'CLOSED'}
+                      </strong>
+                    </>
+                  ) : (
+                    <>
+                      Paid: <strong className="text-[#fcd34d]">{prizePool.totalPaidCount}</strong> • Free:{' '}
+                      <strong>{prizePool.freeCount}</strong> • Cash Pool:{' '}
+                      <strong className="text-emerald-400">{sym}{prizePool.totalPool}</strong>
+                    </>
+                  )}
                 </div>
               </div>
+              {needsDbFreeCleanup && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await onSaveGlobalConfig({
+                      isFreeTournament: true,
+                      registrationOpen: false,
+                      entryFeePaid: 0,
+                      brilliancyPrizeAmount: 0,
+                      brilliancyUnlockPaidCount: 0,
+                    });
+                    await runAction(
+                      { type: 'CONVERT_ALL_TO_FREE' },
+                      'All players & database config updated to 100% Free Mode (Registration Closed)!'
+                    );
+                  }}
+                  className="btn-chess-primary px-3 py-1.5 text-[11px]"
+                >
+                  Sync DB to Free ({rawPaidCount > 0 ? `${rawPaidCount} old Paid → Free` : 'Save Flags'})
+                </button>
+              )}
             </div>
 
             {tournament.players.length === 0 ? (
@@ -605,7 +710,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                       <th className="px-3 py-2.5">Player / Email</th>
                       <th className="px-3 py-2.5">Class</th>
                       <th className="px-3 py-2.5">Elo</th>
-                      <th className="px-3 py-2.5">Entry Tier (1-Click)</th>
+                      <th className="px-3 py-2.5">{isFree ? 'Entry' : 'Entry Tier (1-Click)'}</th>
                       <th className="px-3 py-2.5">Trust</th>
                       <th className="px-3 py-2.5 text-right">Actions</th>
                     </tr>
@@ -627,7 +732,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                                 </div>
                                 <div className="font-mono-tabular text-[10px] text-slate-400">
                                   {normalizeEmail(p.email)}
-                                  {p.paymentRef ? ` • Ref: ${p.paymentRef}` : ''}
+                                  {!isFree && p.paymentRef ? ` • Ref: ${p.paymentRef}` : ''}
                                 </div>
                               </div>
                             </div>
@@ -647,24 +752,28 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                             />
                           </td>
                           <td className="px-3 py-2.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                runAction(
-                                  {
-                                    type: 'TOGGLE_PLAYER_PAID',
-                                    playerId: p.id,
-                                    entryTier: p.entryTier === 'PAID' ? 'FREE' : 'PAID',
-                                  },
-                                  `${p.name} switched to ${p.entryTier === 'PAID' ? 'FREE' : 'PAID'}!`
-                                )
-                              }
-                              className="inline-flex cursor-pointer items-center gap-1.5 transition hover:scale-105"
-                              title="Click to toggle FREE / PAID after verifying UPI payment"
-                            >
-                              <EntryTierBadge tier={p.entryTier} />
-                              <span className="text-[10px] text-slate-500 underline">toggle</span>
-                            </button>
+                            {isFree ? (
+                              <EntryTierBadge tier="FREE" />
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  runAction(
+                                    {
+                                      type: 'TOGGLE_PLAYER_PAID',
+                                      playerId: p.id,
+                                      entryTier: p.entryTier === 'PAID' ? 'FREE' : 'PAID',
+                                    },
+                                    `${p.name} switched to ${p.entryTier === 'PAID' ? 'FREE' : 'PAID'}!`
+                                  )
+                                }
+                                className="inline-flex cursor-pointer items-center gap-1.5 transition hover:scale-105"
+                                title="Click to toggle FREE / PAID after verifying UPI payment"
+                              >
+                                <EntryTierBadge tier={p.entryTier} />
+                                <span className="text-[10px] text-slate-500 underline">toggle</span>
+                              </button>
+                            )}
                           </td>
                           <td className="px-3 py-2.5">
                             <TrustBadge trust={row.trust} showScore />
@@ -814,7 +923,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                             <div>
                               <div className="flex items-center gap-1.5 text-xs font-bold text-white">
                                 {p.name} <span className="text-[10px] font-normal text-slate-400">({side})</span>
-                                <EntryTierBadge tier={p.entryTier} compact />
+                                {!isFree && <EntryTierBadge tier={p.entryTier} compact />}
                               </div>
                               <div className="font-mono-tabular text-[10px] text-slate-400">
                                 Screen: {st?.screenActive ? st.displaySurface : 'OFF'} • Cam: {st?.cameraActive ? 'ON' : 'OFF'} • Tabs: {st?.tabSwitchCount || 0}
@@ -948,30 +1057,89 @@ export const HostPanel: React.FC<HostPanelProps> = ({
         </div>
       )}
 
-      {/* 3. MATCHES & ASYMMETRIC TIME ODDS */}
-      {subTab === 'matches' && (
+      {/* 3. MATCHES & PLAYER-AGREED TIME CONTROLS */}
+      {subTab === 'matches' && (() => {
+        const filteredMatches = allMatches.filter((m) => {
+          if (matchFilter === 'active') return m.status !== 'finished';
+          if (matchFilter === 'finished') return m.status === 'finished';
+          if (matchFilter === 'playoffs') return m.stage === 'playoffs';
+          if (matchFilter === 'leg1') return m.stage === 'league' && (m.leg === 1 || !m.leg);
+          if (matchFilter === 'leg2') return m.stage === 'league' && m.leg === 2;
+          if (matchFilter === 'leg3') return m.stage === 'league' && m.leg === 3;
+          return true;
+        });
+
+        const PRESETS = [
+          { label: '3+0', min: 3, inc: 0 },
+          { label: '3+2', min: 3, inc: 2 },
+          { label: '5+0', min: 5, inc: 0 },
+          { label: '5+3', min: 5, inc: 3 },
+          { label: '10+0', min: 10, inc: 0 },
+          { label: '10+2', min: 10, inc: 2 },
+          { label: '10+5', min: 10, inc: 5 },
+          { label: '15+10', min: 15, inc: 10 },
+        ];
+
+        return (
         <div className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/8 bg-[#181d27] p-3">
-            <div className="text-xs text-slate-300">
-              Independent White/Black clocks supported. Auto-suggest applies Elo Time Odds tiers (10+0, 8+0, 6+0, 5+0, 3+2).
+          <div className="space-y-2.5 rounded-2xl border border-white/8 bg-[#181d27] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-slate-300">
+                <strong className="text-white">Player-Agreed Time Control:</strong> Players discuss and decide the clock — enter it below (1-click preset or custom W/B) before opening check-in.
+              </div>
+              <button
+                type="button"
+                onClick={() => runAction({ type: 'AUTO_APPLY_TIME_ODDS' }, 'Applied optional Elo-based Time Odds to pending matches!')}
+                className="btn-chess-secondary px-3 py-1.5 text-[11px]"
+                title="Optional: auto-assign asymmetric Elo time odds"
+              >
+                Auto-Apply Elo Odds (Optional)
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => runAction({ type: 'AUTO_APPLY_TIME_ODDS' }, 'Applied Elo-based Time Odds to all pending matches!')}
-              className="btn-chess-secondary px-3 py-1.5 text-xs"
-            >
-              Auto-Apply Elo Odds to Pending
-            </button>
+            {allMatches.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { id: 'all' as const, label: `All (${allMatches.length})` },
+                  { id: 'active' as const, label: `Pending / Live (${allMatches.filter((m) => m.status !== 'finished').length})` },
+                  { id: 'finished' as const, label: `Finished (${allMatches.filter((m) => m.status === 'finished').length})` },
+                  { id: 'leg1' as const, label: 'Leg 1' },
+                  { id: 'leg2' as const, label: 'Leg 2' },
+                  { id: 'leg3' as const, label: 'Leg 3' },
+                  { id: 'playoffs' as const, label: `Playoffs (${allMatches.filter((m) => m.stage === 'playoffs').length})` },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setMatchFilter(f.id)}
+                    className={`cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-bold ${
+                      matchFilter === f.id
+                        ? 'bg-emerald-500 text-white'
+                        : 'bg-[#131720] text-slate-400 hover:bg-white/10 hover:text-white'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {allMatches.length === 0 ? (
             <div className="surface-card p-10 text-center text-xs text-slate-400">
-              No matches scheduled yet. Build the Round-Robin League inside <strong>Roster &amp; Sync</strong>.
+              No matches scheduled yet. Build the 3× Round-Robin League inside <strong>Roster &amp; Sync</strong>.
+            </div>
+          ) : filteredMatches.length === 0 ? (
+            <div className="surface-card p-8 text-center text-xs text-slate-400">
+              No matches in this filter yet.
             </div>
           ) : (
-            allMatches.map((m) => {
+            filteredMatches.map((m) => {
               const w = m.whiteId ? playerMap.get(m.whiteId) : null;
               const b = m.blackId ? playerMap.get(m.blackId) : null;
+              const series = m.stage === 'playoffs' && m.seriesId && (m.seriesBestOf || 1) > 1
+                ? computePlayoffSeriesSummary(tournament.matches, m.seriesId)
+                : null;
+              const isClinchedUnused = Boolean(series?.clinched && m.status === 'pending' && m.moves.length === 0);
               const draft = clockDrafts[m.id] || {
                 wMin: String(Math.round((m.whiteBaseMs || 600_000) / 60_000)),
                 wInc: String(Math.round((m.whiteIncrementMs || 0) / 1000)),
@@ -980,14 +1148,19 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               };
 
               return (
-                <div key={m.id} className="surface-card p-4">
+                <div key={m.id} className={`surface-card p-4 ${isClinchedUnused ? 'opacity-70' : ''}`}>
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      <div className="flex items-center gap-2 text-sm font-extrabold text-white">
+                      <div className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-white">
                         <span>{m.roundName}</span>
                         <span className="rounded bg-white/10 px-2 py-0.5 text-[10px] uppercase text-emerald-300">
                           {m.status}
                         </span>
+                        {isClinchedUnused && (
+                          <span className="rounded border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-200">
+                            Series Clinched
+                          </span>
+                        )}
                         <span className="font-mono-tabular text-xs text-[#fcd34d]">
                           {getMatchClockLabel(m)}
                         </span>
@@ -1015,85 +1188,126 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                     </select>
                   </div>
 
-                  {/* Independent Asymmetric Per-Player Clock Editor */}
+                  {/* Player-Agreed Time Control Presets + Custom W/B Clock Editor */}
                   {m.status !== 'live' && m.status !== 'finished' && w && b && (
-                    <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl bg-[#131720] p-2.5 text-[11px]">
-                      <span className="font-bold text-slate-400">W:</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={120}
-                        value={draft.wMin}
-                        onChange={(e) => setClockDrafts((d) => ({ ...d, [m.id]: { ...draft, wMin: e.target.value } }))}
-                        className="font-mono-tabular w-12 rounded bg-[#0e1117] px-1.5 py-1 text-white"
-                      />
-                      <span className="text-slate-500">+</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={60}
-                        value={draft.wInc}
-                        onChange={(e) => setClockDrafts((d) => ({ ...d, [m.id]: { ...draft, wInc: e.target.value } }))}
-                        className="font-mono-tabular w-12 rounded bg-[#0e1117] px-1.5 py-1 text-white"
-                      />
-                      <span className="mx-1 text-slate-600">|</span>
-                      <span className="font-bold text-slate-400">B:</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={120}
-                        value={draft.bMin}
-                        onChange={(e) => setClockDrafts((d) => ({ ...d, [m.id]: { ...draft, bMin: e.target.value } }))}
-                        className="font-mono-tabular w-12 rounded bg-[#0e1117] px-1.5 py-1 text-white"
-                      />
-                      <span className="text-slate-500">+</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={60}
-                        value={draft.bInc}
-                        onChange={(e) => setClockDrafts((d) => ({ ...d, [m.id]: { ...draft, bInc: e.target.value } }))}
-                        className="font-mono-tabular w-12 rounded bg-[#0e1117] px-1.5 py-1 text-white"
-                      />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          runAction(
-                            {
-                              type: 'CONFIGURE_MATCH',
-                              matchId: m.id,
-                              whiteBaseMs: (Number(draft.wMin) || 10) * 60_000,
-                              whiteIncrementMs: (Number(draft.wInc) || 0) * 1000,
-                              blackBaseMs: (Number(draft.bMin) || 10) * 60_000,
-                              blackIncrementMs: (Number(draft.bInc) || 0) * 1000,
-                            },
-                            'Asymmetric clocks saved'
-                          )
-                        }
-                        className="cursor-pointer rounded bg-emerald-500/20 px-2.5 py-1 font-bold text-emerald-300 hover:bg-emerald-500/35"
-                      >
-                        Apply Clocks
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const sug = suggestTimeOdds(w.elo, b.elo);
-                          runAction(
-                            {
-                              type: 'CONFIGURE_MATCH',
-                              matchId: m.id,
-                              whiteBaseMs: sug.whiteBaseMs,
-                              whiteIncrementMs: sug.whiteIncrementMs,
-                              blackBaseMs: sug.blackBaseMs,
-                              blackIncrementMs: sug.blackIncrementMs,
-                            },
-                            `Suggested: ${sug.label}`
-                          );
-                        }}
-                        className="cursor-pointer rounded bg-white/10 px-2.5 py-1 font-semibold text-slate-200 hover:bg-white/20"
-                      >
-                        Auto-Suggest
-                      </button>
+                    <div className="mt-3 space-y-2 rounded-xl bg-[#131720] p-2.5 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="mr-1 text-[10px] font-bold uppercase text-slate-400">Quick Preset:</span>
+                        {PRESETS.map((pr) => (
+                          <button
+                            key={pr.label}
+                            type="button"
+                            onClick={() => {
+                              setClockDrafts((d) => ({
+                                ...d,
+                                [m.id]: {
+                                  wMin: String(pr.min),
+                                  wInc: String(pr.inc),
+                                  bMin: String(pr.min),
+                                  bInc: String(pr.inc),
+                                },
+                              }));
+                              runAction(
+                                {
+                                  type: 'CONFIGURE_MATCH',
+                                  matchId: m.id,
+                                  whiteBaseMs: pr.min * 60_000,
+                                  whiteIncrementMs: pr.inc * 1000,
+                                  blackBaseMs: pr.min * 60_000,
+                                  blackIncrementMs: pr.inc * 1000,
+                                },
+                                `Set time control to ${pr.label}`
+                              );
+                            }}
+                            className={`cursor-pointer rounded-md border px-2 py-0.5 font-mono-tabular text-[10px] font-bold transition ${
+                              getMatchClockLabel(m) === pr.label
+                                ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                                : 'border-white/10 bg-[#0e1117] text-slate-300 hover:border-white/25 hover:text-white'
+                            }`}
+                          >
+                            {pr.label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-slate-400">W:</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={120}
+                          value={draft.wMin}
+                          onChange={(e) => setClockDrafts((d) => ({ ...d, [m.id]: { ...draft, wMin: e.target.value } }))}
+                          className="font-mono-tabular w-12 rounded bg-[#0e1117] px-1.5 py-1 text-white"
+                        />
+                        <span className="text-slate-500">+</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={60}
+                          value={draft.wInc}
+                          onChange={(e) => setClockDrafts((d) => ({ ...d, [m.id]: { ...draft, wInc: e.target.value } }))}
+                          className="font-mono-tabular w-12 rounded bg-[#0e1117] px-1.5 py-1 text-white"
+                        />
+                        <span className="mx-1 text-slate-600">|</span>
+                        <span className="font-bold text-slate-400">B:</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={120}
+                          value={draft.bMin}
+                          onChange={(e) => setClockDrafts((d) => ({ ...d, [m.id]: { ...draft, bMin: e.target.value } }))}
+                          className="font-mono-tabular w-12 rounded bg-[#0e1117] px-1.5 py-1 text-white"
+                        />
+                        <span className="text-slate-500">+</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={60}
+                          value={draft.bInc}
+                          onChange={(e) => setClockDrafts((d) => ({ ...d, [m.id]: { ...draft, bInc: e.target.value } }))}
+                          className="font-mono-tabular w-12 rounded bg-[#0e1117] px-1.5 py-1 text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            runAction(
+                              {
+                                type: 'CONFIGURE_MATCH',
+                                matchId: m.id,
+                                whiteBaseMs: (Number(draft.wMin) || 10) * 60_000,
+                                whiteIncrementMs: (Number(draft.wInc) || 0) * 1000,
+                                blackBaseMs: (Number(draft.bMin) || 10) * 60_000,
+                                blackIncrementMs: (Number(draft.bInc) || 0) * 1000,
+                              },
+                              'Agreed time control saved!'
+                            )
+                          }
+                          className="cursor-pointer rounded bg-emerald-500/20 px-2.5 py-1 font-bold text-emerald-300 hover:bg-emerald-500/35"
+                        >
+                          Apply Custom
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const sug = suggestTimeOdds(w.elo, b.elo);
+                            runAction(
+                              {
+                                type: 'CONFIGURE_MATCH',
+                                matchId: m.id,
+                                whiteBaseMs: sug.whiteBaseMs,
+                                whiteIncrementMs: sug.whiteIncrementMs,
+                                blackBaseMs: sug.blackBaseMs,
+                                blackIncrementMs: sug.blackIncrementMs,
+                              },
+                              `Elo Odds applied: ${sug.label}`
+                            );
+                          }}
+                          className="cursor-pointer rounded bg-white/10 px-2.5 py-1 font-semibold text-slate-300 hover:bg-white/20"
+                          title="Optional: apply Elo-based time odds instead"
+                        >
+                          Elo Odds
+                        </button>
+                      </div>
                     </div>
                   )}
 
@@ -1160,7 +1374,8 @@ export const HostPanel: React.FC<HostPanelProps> = ({
             })
           )}
         </div>
-      )}
+        );
+      })()}
 
       {/* 4. PRIZES, BRILLIANT MOVE & GLOBAL TOURNAMENT CONFIG */}
       {subTab === 'prizes' && (
@@ -1171,7 +1386,9 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               <div className="flex items-center justify-between">
                 <h3 className="flex items-center gap-2 text-sm font-extrabold text-white">
                   <Sparkles className="h-4 w-4 text-teal-400" />
-                  {sym}{tournament.brilliancyPrizeAmount} Best Brilliant Move Award
+                  {isFree
+                    ? 'Best Brilliant Move Award (+1.0 pt)'
+                    : `${sym}${tournament.brilliancyPrizeAmount} Best Brilliant Move Award`}
                 </h3>
                 <span
                   className={`rounded px-2 py-0.5 text-[10px] font-bold uppercase ${
@@ -1180,11 +1397,17 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                       : 'bg-slate-800 text-slate-400'
                   }`}
                 >
-                  {prizePool.brilliancyUnlocked ? 'Unlocked' : `Needs ${prizePool.brilliancyPaidNeeded} more Paid`}
+                  {isFree
+                    ? 'Unlocked (Free Title)'
+                    : prizePool.brilliancyUnlocked
+                    ? 'Unlocked'
+                    : `Needs ${prizePool.brilliancyPaidNeeded} more Paid`}
                 </span>
               </div>
               <p className="text-[11px] text-slate-400">
-                Open to BOTH Free &amp; Paid players. Inspect any completed match inside Game Review to award +1.0 pt and nominate a move here.
+                {isFree
+                  ? 'Open to all players. Inspect any completed match inside Game Review to award +1.0 pt and nominate a move here.'
+                  : 'Open to BOTH Free & Paid players. Inspect any completed match inside Game Review to award +1.0 pt and nominate a move here.'}
               </p>
 
               {nominatedAwards.length === 0 ? (
@@ -1223,7 +1446,11 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                           }
                           className={isWinner ? 'btn-chess-primary px-3 py-1 text-[11px]' : 'btn-chess-secondary px-3 py-1 text-[11px]'}
                         >
-                          {isWinner ? 'Winner ✓' : `Crown ${sym}${tournament.brilliancyPrizeAmount} Winner`}
+                          {isWinner
+                            ? 'Winner ✓'
+                            : isFree
+                            ? 'Crown Best Move Winner'
+                            : `Crown ${sym}${tournament.brilliancyPrizeAmount} Winner`}
                         </button>
                       </div>
                     );
@@ -1232,35 +1459,85 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               )}
             </div>
 
-            {/* Live Cash Pool Summary */}
-            <div className="surface-card space-y-2.5 p-4 text-xs">
-              <div className="flex items-center gap-2 text-sm font-extrabold text-white">
-                <Coins className="h-4 w-4 text-[#f5b82e]" />
-                Cash Roll-Down Summary
+            {/* Free Tournament Mode OR Live Cash Pool Summary */}
+            {isFree ? (
+              <div className="surface-card space-y-2.5 p-4 text-xs">
+                <div className="flex items-center gap-2 text-sm font-extrabold text-white">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                  Free Tournament Status
+                </div>
+                <div className="font-mono-tabular space-y-1.5 rounded-xl bg-[#131720] p-3">
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Entry Fee</span>
+                    <span className="font-bold text-emerald-300">FREE ({sym}0)</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Registration</span>
+                    <span className={`font-bold ${regOpen ? 'text-emerald-300' : 'text-amber-200'}`}>
+                      {regOpen ? 'OPEN' : 'CLOSED (Form Locked)'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Cash Pool</span>
+                    <span>None (Title Event)</span>
+                  </div>
+                  <div className="flex justify-between border-t border-white/10 pt-1.5 font-bold text-white">
+                    <span>Total Players</span>
+                    <span>{tournament.players.length}</span>
+                  </div>
+                </div>
+                {needsDbFreeCleanup && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onSaveGlobalConfig({
+                        isFreeTournament: true,
+                        registrationOpen: false,
+                        entryFeePaid: 0,
+                        brilliancyPrizeAmount: 0,
+                        brilliancyUnlockPaidCount: 0,
+                      });
+                      await runAction(
+                        { type: 'CONVERT_ALL_TO_FREE' },
+                        'Database roster converted to 100% Free Mode!'
+                      );
+                    }}
+                    className="btn-chess-primary w-full py-2 text-xs"
+                  >
+                    Convert DB Roster to Free ({rawPaidCount} old Paid)
+                  </button>
+                )}
               </div>
-              <div className="font-mono-tabular space-y-1.5 rounded-xl bg-[#131720] p-3">
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Total Cash Pool ({prizePool.totalPaidCount} × {sym}{prizePool.entryFee})</span>
-                  <span className="font-bold text-[#fcd34d]">{sym}{prizePool.totalPool}</span>
+            ) : (
+              <div className="surface-card space-y-2.5 p-4 text-xs">
+                <div className="flex items-center gap-2 text-sm font-extrabold text-white">
+                  <Coins className="h-4 w-4 text-[#f5b82e]" />
+                  Cash Roll-Down Summary
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Best Brilliant Move Reserve</span>
-                  <span>{sym}{prizePool.brilliancyPrize}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Guaranteed Top 5 Paid Base</span>
-                  <span>{sym}{prizePool.guaranteedTop5Total}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">6th+ Paid 50% Refunds</span>
-                  <span>{sym}{prizePool.refund6PlusTotal}</span>
-                </div>
-                <div className="flex justify-between border-t border-white/10 pt-1.5 font-bold text-emerald-300">
-                  <span>Surplus Split (1st 50% / 2nd 30% / 3rd 20%)</span>
-                  <span>{sym}{prizePool.profitSurplus}</span>
+                <div className="font-mono-tabular space-y-1.5 rounded-xl bg-[#131720] p-3">
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Total Cash Pool ({prizePool.totalPaidCount} × {sym}{prizePool.entryFee})</span>
+                    <span className="font-bold text-[#fcd34d]">{sym}{prizePool.totalPool}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Best Brilliant Move Reserve</span>
+                    <span>{sym}{prizePool.brilliancyPrize}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Guaranteed Top 5 Paid Base</span>
+                    <span>{sym}{prizePool.guaranteedTop5Total}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">6th+ Paid 50% Refunds</span>
+                    <span>{sym}{prizePool.refund6PlusTotal}</span>
+                  </div>
+                  <div className="flex justify-between border-t border-white/10 pt-1.5 font-bold text-emerald-300">
+                    <span>Surplus Split (1st 50% / 2nd 30% / 3rd 20%)</span>
+                    <span>{sym}{prizePool.profitSurplus}</span>
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
           </div>
 
           {/* Central Config Editor */}
@@ -1271,6 +1548,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                 .split(/[,;\s]+/)
                 .map(normalizeEmail)
                 .filter(Boolean);
+              const parsedFee = cfgIsFree ? 0 : Math.max(0, Number(cfgFee) || 0);
               const patch = {
                 name: cfgName.trim(),
                 datesLabel: cfgDates.trim(),
@@ -1279,7 +1557,10 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                 googleFormUrl: cfgFormUrl.trim(),
                 appsScriptUrl: (appsScriptDraft.trim() || tournament.appsScriptUrl || defaultAppsScriptUrl).trim(),
                 hostEmails,
-                entryFeePaid: Number(cfgFee) || 50,
+                isFreeTournament: cfgIsFree,
+                registrationOpen: cfgRegOpen,
+                entryFeePaid: parsedFee,
+                ...(cfgIsFree ? { brilliancyPrizeAmount: 0, brilliancyUnlockPaidCount: 0 } : {}),
               };
               await onSaveGlobalConfig(patch);
               await runAction({ type: 'UPDATE_META', ...patch }, 'Tournament config saved & synced!');
@@ -1301,8 +1582,17 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                   <input value={cfgDates} onChange={(e) => setCfgDates(e.target.value)} className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">Paid Entry Fee ({sym})</label>
-                  <input type="number" value={cfgFee} onChange={(e) => setCfgFee(e.target.value)} className="font-mono-tabular w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white" />
+                  <label className="mb-1 block text-[10px] font-bold uppercase text-slate-400">
+                    {cfgIsFree ? `Entry Fee (Free Mode = ${sym}0)` : `Paid Entry Fee (${sym})`}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    disabled={cfgIsFree}
+                    value={cfgIsFree ? '0' : cfgFee}
+                    onChange={(e) => setCfgFee(e.target.value)}
+                    className="font-mono-tabular w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white disabled:opacity-50"
+                  />
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-2">
@@ -1326,6 +1616,32 @@ export const HostPanel: React.FC<HostPanelProps> = ({
             </div>
 
             <div className="flex flex-wrap gap-3 border-t border-white/8 pt-3 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !cfgIsFree;
+                  setCfgIsFree(next);
+                  if (next) setCfgFee('0');
+                }}
+                className={`cursor-pointer rounded-xl border px-3 py-1.5 text-xs font-bold ${
+                  cfgIsFree
+                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                    : 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                }`}
+              >
+                Mode: {cfgIsFree ? '100% FREE' : 'Hybrid Paid'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setCfgRegOpen((v) => !v)}
+                className={`cursor-pointer rounded-xl border px-3 py-1.5 text-xs font-bold ${
+                  cfgRegOpen
+                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                    : 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                }`}
+              >
+                Registration: {cfgRegOpen ? 'OPEN' : 'CLOSED'}
+              </button>
               <button
                 type="button"
                 onClick={() => runAction({ type: 'UPDATE_META', allowTakebacks: !tournament.allowTakebacks })}

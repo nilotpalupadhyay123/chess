@@ -17,7 +17,7 @@ export const EntryTierBadge: React.FC<{ tier: EntryTier; compact?: boolean }> = 
   }
   return (
     <span
-      className={`inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-500/35 bg-slate-500/15 font-mono-tabular font-bold uppercase tracking-wider text-slate-300 ${
+      className={`inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 font-mono-tabular font-bold uppercase tracking-wider text-emerald-300 ${
         compact ? 'px-1.5 py-0.5 text-[9px]' : 'px-2 py-0.5 text-[10px]'
       }`}
     >

@@ -24,6 +24,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Trophy,
   Undo2,
   Volume2,
   VolumeX,
@@ -31,6 +32,7 @@ import {
 } from 'lucide-react';
 import { TournamentAction } from '../chess/actions';
 import {
+  computePlayoffSeriesSummary,
   formatClock,
   getLiveClocks,
   getMatchClockLabel,
@@ -91,6 +93,7 @@ interface MatchArenaProps {
   match: MatchGame;
   role: UserRole;
   currentPlayerId?: string;
+  isFreeTournament?: boolean;
   hostId: string;
   themeId: BoardThemeId;
   onThemeChange: (id: BoardThemeId) => void;
@@ -132,6 +135,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   match,
   role,
   currentPlayerId,
+  isFreeTournament = false,
   hostId,
   themeId,
   onThemeChange,
@@ -261,17 +265,24 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
 
   const clocks = getLiveClocks(match, nowMs);
 
-  // Auto-claim timeout when either player's independent clock hits 0
+  // Auto-claim timeout when either player's independent clock hits 0 (participants/Host only, with retry on blip)
   useEffect(() => {
     if (match.status !== 'live' || match.moves.length === 0) {
       timeoutClaimedRef.current = false;
       return;
     }
+    if (!isActiveParticipant && !isHost) return;
     if ((clocks.w <= 0 || clocks.b <= 0) && !timeoutClaimedRef.current) {
       timeoutClaimedRef.current = true;
-      dispatch({ type: 'CLAIM_TIMEOUT', matchId: match.id });
+      dispatch({ type: 'CLAIM_TIMEOUT', matchId: match.id }).then((res) => {
+        if (!res.ok) {
+          window.setTimeout(() => {
+            timeoutClaimedRef.current = false;
+          }, 2500);
+        }
+      });
     }
-  }, [clocks.w, clocks.b, match.status, match.moves.length, match.id, dispatch]);
+  }, [clocks.w, clocks.b, match.status, match.moves.length, match.id, isActiveParticipant, isHost, dispatch]);
 
   // Low-time beep
   useEffect(() => {
@@ -829,7 +840,9 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                   <span className="font-mono-tabular text-[11px] font-semibold text-slate-400">
                     ({player.elo})
                   </span>
-                  <EntryTierBadge tier={player.entryTier} compact />
+                  {!isFreeTournament && !tournament.isFreeTournament && (
+                    <EntryTierBadge tier={player.entryTier} compact />
+                  )}
                   <DisciplineBadge status={player.disciplineStatus} />
                   {trust && <TrustBadge trust={trust} />}
                 </>
@@ -1150,21 +1163,45 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
             <span>
               <strong className="text-slate-200">W Win:</strong>{' '}
               <span className="text-emerald-400">{whitePlayer.name} {formatPtsDelta(pointsBreakdown.whiteWin.w)}</span> /{' '}
-              <span className="text-slate-400">{blackPlayer.name} {formatPtsDelta(pointsBreakdown.whiteWin.b)}</span>
+              <span className={pointsBreakdown.whiteWin.b < 0 ? 'font-bold text-rose-400' : 'text-slate-400'}>{blackPlayer.name} {formatPtsDelta(pointsBreakdown.whiteWin.b)}</span>
             </span>
             <span>
               <strong className="text-slate-200">Draw:</strong>{' '}
-              <span className="text-amber-300">{formatPtsDelta(pointsBreakdown.draw.w)}</span> /{' '}
-              <span className="text-amber-300">{formatPtsDelta(pointsBreakdown.draw.b)}</span>
+              <span className={pointsBreakdown.draw.w < 0 ? 'font-bold text-rose-400' : 'text-amber-300'}>{formatPtsDelta(pointsBreakdown.draw.w)}</span> /{' '}
+              <span className={pointsBreakdown.draw.b < 0 ? 'font-bold text-rose-400' : 'text-amber-300'}>{formatPtsDelta(pointsBreakdown.draw.b)}</span>
             </span>
             <span>
               <strong className="text-slate-200">B Win:</strong>{' '}
-              <span className="text-slate-400">{whitePlayer.name} {formatPtsDelta(pointsBreakdown.blackWin.w)}</span> /{' '}
+              <span className={pointsBreakdown.blackWin.w < 0 ? 'font-bold text-rose-400' : 'text-slate-400'}>{whitePlayer.name} {formatPtsDelta(pointsBreakdown.blackWin.w)}</span> /{' '}
               <span className="text-emerald-400">{blackPlayer.name} {formatPtsDelta(pointsBreakdown.blackWin.b)}</span>
             </span>
           </div>
         </div>
       )}
+
+      {/* Playoff Series Score Strip (Bo3 Semifinals / Bo5 Grand Final) */}
+      {match.stage === 'playoffs' && match.seriesId && (match.seriesBestOf || 1) > 1 && (() => {
+        const s = computePlayoffSeriesSummary(tournament.matches || {}, match.seriesId);
+        if (!s) return null;
+        const pA = s.playerAId ? tournament.players.find((p) => p.id === s.playerAId) : undefined;
+        const pB = s.playerBId ? tournament.players.find((p) => p.id === s.playerBId) : undefined;
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#f5b82e]/30 bg-[#261f10]/60 px-4 py-2 text-xs">
+            <div className="flex items-center gap-2 font-bold text-[#fcd34d]">
+              <Trophy className="h-3.5 w-3.5" />
+              <span>Best of {s.bestOf} Series • Game {match.seriesGame ?? 1}/{s.bestOf}</span>
+              <span className="text-[11px] font-semibold text-slate-300">(First to {s.targetPoints}.0)</span>
+            </div>
+            <div className="font-mono-tabular flex items-center gap-2 font-bold">
+              <span className="text-white">{pA?.name || 'TBD'}</span>
+              <span className="rounded bg-black/40 px-2 py-0.5 text-emerald-300">
+                {s.scoreA.toFixed(1)} – {s.scoreB.toFixed(1)}
+              </span>
+              <span className="text-white">{pB?.name || 'TBD'}</span>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Bold Red Entire-Screen Blocked Alert */}
       {isActiveParticipant && blockedNotMonitor && (

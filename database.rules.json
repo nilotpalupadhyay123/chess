@@ -33,6 +33,12 @@
       "$code": {
         ".write": "auth != null"
       }
+    },
+    "friendly": {
+      ".read": true,
+      "$code": {
+        ".write": "auth != null"
+      }
     }
   }
 }
