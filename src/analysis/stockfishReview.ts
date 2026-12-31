@@ -19,6 +19,18 @@ export interface EngineLine {
 
 export type StockfishVariant = 'lite' | 'full';
 
+export interface EngineDownloadProgress {
+  percent: number; // 0..1
+  loaded: number;
+  total: number;
+  speedBytesPerSec: number;
+  speedText: string;
+  eta: number;
+  etaText: string;
+}
+
+const sharedReviewClients = new Map<StockfishVariant, StockfishClient>();
+
 export interface EvalResult {
   cp: number; // White POV centipawns
   mate: number | null; // White POV mate in N
@@ -290,7 +302,10 @@ export class StockfishClient {
     return new URL(rel, baseUrl).href;
   }
 
-  async init(multiPv = 2): Promise<void> {
+  async init(
+    multiPv = 2,
+    onDownload?: (progress: EngineDownloadProgress) => void
+  ): Promise<void> {
     if (this.destroyed) throw new Error('StockfishClient destroyed');
     if (this.readyPromise) return this.readyPromise;
 
@@ -298,9 +313,23 @@ export class StockfishClient {
       try {
         const w = new Worker(this.getWorkerUrl());
         this.worker = w;
+        let lastActivityAt = Date.now();
+        let ch: MessageChannel | null = null;
+
+        const cleanupPort = () => {
+          if (ch) {
+            try {
+              ch.port1.close();
+            } catch {
+              // ignore
+            }
+            ch = null;
+          }
+        };
 
         const failInit = (err: Error) => {
-          clearTimeout(timeout);
+          clearInterval(watchdog);
+          cleanupPort();
           try {
             w.terminate();
           } catch {
@@ -311,25 +340,30 @@ export class StockfishClient {
           reject(err);
         };
 
-        const timeoutMs = this.variant === 'full' ? 120_000 : 20_000;
-        const timeout = setTimeout(() => {
-          failInit(
-            new Error(
-              this.variant === 'full'
-                ? 'Stockfish 19 Full NNUE (94.6 MB) timed out downloading. Try again or use Lite (1.8 MB).'
-                : 'Stockfish 19 failed to initialize in time.'
-            )
-          );
-        }, timeoutMs);
+        // Stall watchdog: stays alive as long as bytes keep streaming (handles slow Wi-Fi gracefully!)
+        const stallLimitMs = this.variant === 'full' ? 45_000 : 20_000;
+        const watchdog = setInterval(() => {
+          if (Date.now() - lastActivityAt > stallLimitMs) {
+            failInit(
+              new Error(
+                this.variant === 'full'
+                  ? 'Download stalled for 45s. Switch to Lite WASM (1.8 MB) or retry on faster Wi-Fi.'
+                  : 'Stockfish 19 failed to initialize in time.'
+              )
+            );
+          }
+        }, 2000);
 
         const onMsg = (ev: MessageEvent<string>) => {
+          lastActivityAt = Date.now();
           const line = String(ev.data || '');
           if (line.includes('uciok')) {
             w.postMessage(`setoption name MultiPV value ${multiPv}`);
             w.postMessage('setoption name Hash value 48');
             w.postMessage('isready');
           } else if (line.includes('readyok')) {
-            clearTimeout(timeout);
+            clearInterval(watchdog);
+            cleanupPort();
             w.removeEventListener('message', onMsg);
             resolve();
           }
@@ -339,6 +373,19 @@ export class StockfishClient {
         w.addEventListener('error', (err) => {
           failInit(new Error(err?.message || 'Failed to load Stockfish WASM worker.'));
         });
+
+        // Wire Stockfish.js 19 native streaming download progress port (MB, speed, ETA)
+        if (typeof MessageChannel !== 'undefined' && this.variant === 'full') {
+          ch = new MessageChannel();
+          ch.port1.onmessage = (ev: MessageEvent<EngineDownloadProgress>) => {
+            const d = ev.data;
+            if (!d || typeof d.loaded !== 'number') return;
+            lastActivityAt = Date.now();
+            onDownload?.(d);
+          };
+          w.postMessage({ progressPort: ch.port2 }, [ch.port2]);
+        }
+
         w.postMessage('uci');
       } catch (err) {
         this.readyPromise = null;
@@ -658,6 +705,7 @@ export async function runGameReview(opts: {
   depth?: number;
   variant?: StockfishVariant;
   onProgress?: (current: number, total: number, statusText: string) => void;
+  onDownloadProgress?: (progress: EngineDownloadProgress) => void;
   signal?: AbortSignal;
 }): Promise<GameReviewReport> {
   const fens: string[] = [new Chess().fen()];
@@ -720,17 +768,47 @@ export async function runGameReview(opts: {
   const moveTimeMs = getMoveTimeForDepth(depth);
 
   const variant = opts.variant ?? 'lite';
-  const client = new StockfishClient(variant);
+  const reuseFull = variant === 'full';
+  let client = reuseFull ? sharedReviewClients.get(variant) || null : null;
+  let createdFresh = false;
+  if (!client) {
+    client = new StockfishClient(variant);
+    createdFresh = true;
+    if (reuseFull) sharedReviewClients.set(variant, client);
+  }
+
+  const onAbortDuringInit = () => {
+    client?.destroy();
+    if (reuseFull) sharedReviewClients.delete(variant);
+  };
+  opts.signal?.addEventListener('abort', onAbortDuringInit, { once: true });
+
   opts.onProgress?.(
     0,
     fens.length,
-    variant === 'full'
-      ? 'Downloading Stockfish 19 Full NNUE (94.6 MB, cached after first load)...'
+    !createdFresh
+      ? 'Stockfish 19 Full NNUE ready from memory!'
+      : variant === 'full'
+      ? 'Downloading Stockfish 19 Full NNUE (79.5 MB gzip / 94.6 MB WASM)...'
       : 'Loading Stockfish 19 Lite WASM (1.8 MB)...'
   );
 
+  let abortedOrFailed = false;
   try {
-    await client.init(2);
+    await client.init(2, (dl) => {
+      opts.onDownloadProgress?.(dl);
+      const loadedMb = (dl.loaded / 1048576).toFixed(1);
+      const totalMb = (dl.total / 1048576).toFixed(1);
+      const pct = Math.min(100, Math.round(dl.percent * 100));
+      opts.onProgress?.(
+        pct,
+        100,
+        dl.percent >= 1
+          ? 'Compiling Stockfish 19 Full NNUE WASM...'
+          : `Downloading Full NNUE: ${loadedMb} / ${totalMb} MB (${dl.speedText}${dl.etaText ? ` • ETA ${dl.etaText}` : ''})`
+      );
+    });
+    opts.signal?.removeEventListener('abort', onAbortDuringInit);
     const evals: EvalResult[] = [];
     for (let i = 0; i < fens.length; i++) {
       if (opts.signal?.aborted) throw new Error('Analysis cancelled');
@@ -882,7 +960,14 @@ export async function runGameReview(opts: {
       depth,
       analyzedAt: Date.now(),
     };
+  } catch (err) {
+    abortedOrFailed = true;
+    throw err;
   } finally {
-    client.destroy();
+    opts.signal?.removeEventListener('abort', onAbortDuringInit);
+    if (!reuseFull || abortedOrFailed || opts.signal?.aborted) {
+      client.destroy();
+      if (reuseFull) sharedReviewClients.delete(variant);
+    }
   }
 }

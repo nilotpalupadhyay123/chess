@@ -129,7 +129,16 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
 
   const [report, setReport] = useState<GameReviewReport | null>(null);
   const [loading, setLoading] = useState(false);
-  const [progress, setProgress] = useState({ cur: 0, total: 1, msg: '' });
+  const [progress, setProgress] = useState<{
+    cur: number;
+    total: number;
+    msg: string;
+    speedText?: string;
+    etaText?: string;
+    loadedMb?: string;
+    totalMb?: string;
+    isDownload?: boolean;
+  }>({ cur: 0, total: 1, msg: '' });
   const [error, setError] = useState('');
   const [plyIndex, setPlyIndex] = useState<number>(-1); // -1 = start, 0..N-1 = move index
   const [copiedPgn, setCopiedPgn] = useState(false);
@@ -413,7 +422,26 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
         depth,
         variant: engineVariant,
         signal: ctrl.signal,
-        onProgress: (cur, total, msg) => setProgress({ cur, total, msg }),
+        onProgress: (cur, total, msg) =>
+          setProgress((prev) =>
+            msg.startsWith('Downloading Full NNUE')
+              ? { ...prev, cur, total, msg, isDownload: true }
+              : { cur, total, msg, isDownload: false }
+          ),
+        onDownloadProgress: (dl) =>
+          setProgress({
+            cur: Math.min(100, Math.round(dl.percent * 100)),
+            total: 100,
+            msg:
+              dl.percent >= 1
+                ? 'Compiling Stockfish 19 Full NNUE WebAssembly...'
+                : 'Downloading Stockfish 19 Full NNUE...',
+            speedText: dl.speedText,
+            etaText: dl.etaText,
+            loadedMb: (dl.loaded / 1048576).toFixed(1),
+            totalMb: (dl.total / 1048576).toFixed(1),
+            isDownload: true,
+          }),
       });
       if (!ctrl.signal.aborted) {
         setReport(res);
@@ -851,7 +879,19 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                 />
               </div>
               <div className="mt-2 font-mono-tabular text-xs text-[#8b877f]">
-                {Math.round((progress.cur / Math.max(1, progress.total)) * 100)}% complete
+                {progress.isDownload && progress.loadedMb && progress.totalMb ? (
+                  <div className="space-y-1">
+                    <div className="font-bold text-[#a9da78]">
+                      {progress.loadedMb} / {progress.totalMb} MB ({Math.round((progress.cur / Math.max(1, progress.total)) * 100)}%)
+                    </div>
+                    <div>
+                      {progress.speedText || 'Starting...'}
+                      {progress.etaText ? ` • ETA ${progress.etaText}` : ''}
+                    </div>
+                  </div>
+                ) : (
+                  <>{Math.round((progress.cur / Math.max(1, progress.total)) * 100)}% complete</>
+                )}
               </div>
               <button
                 type="button"
