@@ -1060,6 +1060,12 @@ export function applyTournamentAction(
       }
       m.fen = replay.fen();
       m.turn = replay.turn();
+      replay.setHeader('Event', t.name);
+      replay.setHeader('Round', m.roundName);
+      replay.setHeader('White', playersMap.get(m.whiteId || '')?.name || 'White');
+      replay.setHeader('Black', playersMap.get(m.blackId || '')?.name || 'Black');
+      replay.setHeader('TimeControl', m.oddsLabel || m.timeControl.label);
+      replay.setHeader('Result', '*');
       m.pgn = m.moves.length ? replay.pgn() : '';
       m.drawOfferFrom = null;
       if (m.moves.length === 0) {

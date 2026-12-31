@@ -526,6 +526,7 @@ export interface FriendlyGame {
   turn: Color;
   lastMoveAt: number | null;
   drawOfferFrom: Color | null;
+  takebackOfferFrom?: Color | null;
   winnerEmail: string | null;
   winnerColor: Color | null;
   resultText: string | null;
@@ -559,6 +560,7 @@ export interface FriendlyRoom {
   turn: Color;
   lastMoveAt: number | null;
   drawOfferFrom: Color | null;
+  takebackOfferFrom?: Color | null;
   winnerId: string | null;
   winnerColor: Color | null;
   resultText: string | null;

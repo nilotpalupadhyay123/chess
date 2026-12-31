@@ -14,6 +14,7 @@ import {
   ShieldCheck,
   Sparkles,
   Swords,
+  Undo2,
   Users,
   Volume2,
   VolumeX,
@@ -49,11 +50,15 @@ import {
   offerFriendlyDraw,
   offerRoomDraw,
   rematchFriendlyRoom,
+  requestFriendlyTakeback,
+  requestRoomTakeback,
   resignFriendlyGame,
   resignFriendlyRoom,
   respondFriendlyChallenge,
   respondFriendlyDraw,
+  respondFriendlyTakeback,
   respondRoomDraw,
+  respondRoomTakeback,
   saveGuestName,
   subscribeFriendlyRoom,
 } from '../services/friendlyService';
@@ -233,6 +238,9 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
     }
     if (prevStatusRef.current && prevStatusRef.current !== 'finished' && liveItem.status === 'finished') {
       playGameEndSound();
+      setPremoves([]);
+    }
+    if (liveItem.moves.length < prevPlyRef.current) {
       setPremoves([]);
     }
     if (liveItem.moves.length > prevPlyRef.current && prevStatusRef.current !== null) {
@@ -455,6 +463,12 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
 
     const incomingDraw =
       liveItem.status === 'active' && myColor && liveItem.drawOfferFrom && liveItem.drawOfferFrom !== myColor;
+    const incomingTakeback =
+      liveItem.status === 'active' && myColor && liveItem.takebackOfferFrom && liveItem.takebackOfferFrom !== myColor;
+    const canRequestTakeback =
+      liveItem.status === 'active' &&
+      Boolean(myColor) &&
+      liveItem.moves.some((mv) => mv.color === myColor);
 
     return (
       <div className="space-y-4">
@@ -602,6 +616,46 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
               </div>
             </div>
 
+            {incomingTakeback && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-purple-400/45 bg-purple-500/15 p-3 text-xs">
+                <span className="font-bold text-purple-200">Opponent requested a takeback</span>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      isRoomView
+                        ? respondRoomTakeback(activeRoom!.roomCode, roomPlayerId, true, getServerNow).then((r) => {
+                            if (!r.ok) flash(r.error || 'Could not accept takeback.', 'err');
+                            else flash('Takeback accepted.');
+                          })
+                        : respondFriendlyTakeback(tournamentCode, activeGame!.id, myEmail, true, getServerNow).then((r) => {
+                            if (!r.ok) flash(r.error || 'Could not accept takeback.', 'err');
+                            else flash('Takeback accepted.');
+                          })
+                    }
+                    className="cursor-pointer rounded-lg bg-emerald-500 px-2.5 py-1 font-bold text-white"
+                  >
+                    Accept
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      isRoomView
+                        ? respondRoomTakeback(activeRoom!.roomCode, roomPlayerId, false, getServerNow).then((r) => {
+                            if (!r.ok) flash(r.error || 'Could not decline takeback.', 'err');
+                          })
+                        : respondFriendlyTakeback(tournamentCode, activeGame!.id, myEmail, false, getServerNow).then((r) => {
+                            if (!r.ok) flash(r.error || 'Could not decline takeback.', 'err');
+                          })
+                    }
+                    className="cursor-pointer rounded-lg bg-white/10 px-2.5 py-1 font-bold text-slate-200"
+                  >
+                    Decline
+                  </button>
+                </div>
+              </div>
+            )}
+
             {incomingDraw && (
               <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-400/40 bg-amber-500/15 p-3 text-xs">
                 <span className="font-bold text-amber-200">Opponent offered a draw</span>
@@ -642,6 +696,25 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
 
             {myColor && liveItem.status === 'active' && (
               <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={!canRequestTakeback || liveItem.takebackOfferFrom === myColor}
+                  onClick={() =>
+                    isRoomView
+                      ? requestRoomTakeback(activeRoom!.roomCode, roomPlayerId, getServerNow).then((r) => {
+                          if (!r.ok) flash(r.error || 'Could not request takeback.', 'err');
+                          else flash('Takeback request sent to opponent.');
+                        })
+                      : requestFriendlyTakeback(tournamentCode, activeGame!.id, myEmail, getServerNow).then((r) => {
+                          if (!r.ok) flash(r.error || 'Could not request takeback.', 'err');
+                          else flash('Takeback request sent to opponent.');
+                        })
+                  }
+                  className="btn-chess-secondary inline-flex flex-1 items-center justify-center gap-1.5 px-3 py-2 text-xs disabled:opacity-45"
+                >
+                  <Undo2 className="h-3.5 w-3.5" />
+                  {liveItem.takebackOfferFrom === myColor ? 'Takeback Sent' : 'Takeback'}
+                </button>
                 <button
                   type="button"
                   onClick={() =>

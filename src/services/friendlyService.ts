@@ -260,6 +260,7 @@ function finalizeFriendlyFromChess(g: FriendlyGame, chess: Chess, nowMs: number)
   g.endedAt = nowMs;
   g.lastMoveAt = null;
   g.drawOfferFrom = null;
+  g.takebackOfferFrom = null;
   if (chess.isCheckmate()) {
     const winnerColor: Color = chess.turn() === 'w' ? 'b' : 'w';
     g.winnerColor = winnerColor;
@@ -275,6 +276,41 @@ function finalizeFriendlyFromChess(g: FriendlyGame, chess: Chess, nowMs: number)
   else if (chess.isThreefoldRepetition()) g.endReason = 'threefold_repetition';
   else if (chess.isStalemate()) g.endReason = 'stalemate';
   else g.endReason = 'fifty_move';
+}
+
+function applyTakebackRollback(
+  moves: FriendlyGame['moves'],
+  requester: Color,
+  baseMs: number,
+  nowMs: number,
+  headers: { event: string; white: string; black: string; timeControl: string }
+) {
+  const lastMove = moves[moves.length - 1];
+  const popCount = lastMove && lastMove.color === requester ? 1 : moves.length >= 2 ? 2 : 1;
+  const remaining = moves.slice(0, Math.max(0, moves.length - popCount));
+  const replay = new Chess();
+  for (const mv of remaining) {
+    replay.move({
+      from: mv.from,
+      to: mv.to,
+      promotion: mv.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
+    });
+  }
+  replay.setHeader('Event', headers.event);
+  replay.setHeader('White', headers.white);
+  replay.setHeader('Black', headers.black);
+  replay.setHeader('TimeControl', headers.timeControl);
+  replay.setHeader('Result', '*');
+  const prev = remaining.length > 0 ? remaining[remaining.length - 1] : null;
+  return {
+    moves: remaining,
+    fen: replay.fen(),
+    turn: replay.turn(),
+    pgn: remaining.length ? replay.pgn() : '',
+    whiteClockMs: prev ? prev.whiteClockMs : baseMs,
+    blackClockMs: prev ? prev.blackClockMs : baseMs,
+    lastMoveAt: prev ? nowMs : null,
+  };
 }
 
 export async function createFriendlyChallenge(opts: {
@@ -325,6 +361,7 @@ export async function createFriendlyChallenge(opts: {
     turn: 'w',
     lastMoveAt: null,
     drawOfferFrom: null,
+    takebackOfferFrom: null,
     winnerEmail: null,
     winnerColor: null,
     resultText: null,
@@ -437,6 +474,7 @@ export async function makeFriendlyMove(
             endedAt: nowMs,
             lastMoveAt: null,
             drawOfferFrom: null,
+            takebackOfferFrom: null,
           },
         };
       }
@@ -453,6 +491,7 @@ export async function makeFriendlyMove(
             endedAt: nowMs,
             lastMoveAt: null,
             drawOfferFrom: null,
+            takebackOfferFrom: null,
           },
         };
       }
@@ -485,6 +524,7 @@ export async function makeFriendlyMove(
       next.turn = chess.turn();
       next.lastMoveAt = nowMs;
       next.drawOfferFrom = null;
+      next.takebackOfferFrom = null;
       next.moves.push({
         ply: next.moves.length + 1,
         san: moved.san,
@@ -622,6 +662,76 @@ export async function respondFriendlyDraw(
           endedAt: nowMs,
           lastMoveAt: null,
           drawOfferFrom: null,
+          takebackOfferFrom: null,
+        },
+      };
+    },
+    getServerNow
+  );
+}
+
+export async function requestFriendlyTakeback(
+  code: string,
+  gameId: string,
+  userEmail: string,
+  getServerNow: () => number
+) {
+  const email = normalizeEmail(userEmail);
+  return mutateFriendlyGame(
+    code,
+    gameId,
+    (g) => {
+      if (g.status !== 'active') return { game: g, error: 'Game is not active.' };
+      const myColor: Color | null =
+        email === g.whiteEmail ? 'w' : email === g.blackEmail ? 'b' : null;
+      if (!myColor) return { game: g, error: 'Only participants can request a takeback.' };
+      if (!g.moves.some((mv) => mv.color === myColor)) {
+        return { game: g, error: 'Make a move before requesting a takeback.' };
+      }
+      if (g.takebackOfferFrom === myColor) {
+        return { game: g, error: 'Takeback request already sent.' };
+      }
+      return { game: { ...g, takebackOfferFrom: myColor } };
+    },
+    getServerNow
+  );
+}
+
+export async function respondFriendlyTakeback(
+  code: string,
+  gameId: string,
+  userEmail: string,
+  accept: boolean,
+  getServerNow: () => number
+) {
+  const email = normalizeEmail(userEmail);
+  return mutateFriendlyGame(
+    code,
+    gameId,
+    (g, nowMs) => {
+      if (g.status !== 'active' || !g.takebackOfferFrom) {
+        return { game: g, error: 'No takeback request to respond to.' };
+      }
+      const myColor: Color | null =
+        email === g.whiteEmail ? 'w' : email === g.blackEmail ? 'b' : null;
+      if (!myColor || myColor === g.takebackOfferFrom) {
+        return { game: g, error: 'Invalid takeback response.' };
+      }
+      if (!accept) {
+        return { game: { ...g, takebackOfferFrom: null } };
+      }
+      const rolled = applyTakebackRollback(g.moves, g.takebackOfferFrom, g.baseMs, nowMs, {
+        event: 'Unrated Friendly Match',
+        white: g.whiteName || 'White',
+        black: g.blackName || 'Black',
+        timeControl: g.timeControlLabel,
+      });
+      return {
+        game: {
+          ...g,
+          ...rolled,
+          drawOfferFrom: null,
+          takebackOfferFrom: null,
         },
       };
     },
@@ -655,6 +765,7 @@ export async function claimFriendlyTimeout(
             endedAt: nowMs,
             lastMoveAt: null,
             drawOfferFrom: null,
+            takebackOfferFrom: null,
           },
         };
       }
@@ -671,6 +782,7 @@ export async function claimFriendlyTimeout(
             endedAt: nowMs,
             lastMoveAt: null,
             drawOfferFrom: null,
+            takebackOfferFrom: null,
           },
         };
       }
@@ -924,6 +1036,7 @@ export async function createFriendlyRoom(opts: {
     turn: 'w',
     lastMoveAt: null,
     drawOfferFrom: null,
+    takebackOfferFrom: null,
     winnerId: null,
     winnerColor: null,
     resultText: null,
@@ -1012,6 +1125,7 @@ function finalizeRoomFromChess(r: FriendlyRoom, chess: Chess, nowMs: number) {
   r.endedAt = nowMs;
   r.lastMoveAt = null;
   r.drawOfferFrom = null;
+  r.takebackOfferFrom = null;
   if (chess.isCheckmate()) {
     const wc: Color = chess.turn() === 'w' ? 'b' : 'w';
     r.winnerColor = wc;
@@ -1101,6 +1215,7 @@ export async function makeRoomMove(
       next.turn = chess.turn();
       next.lastMoveAt = nowMs;
       next.drawOfferFrom = null;
+      next.takebackOfferFrom = null;
       next.moves.push({
         ply: next.moves.length + 1,
         san: moved.san,
@@ -1229,6 +1344,70 @@ export async function respondRoomDraw(
           endedAt: nowMs,
           lastMoveAt: null,
           drawOfferFrom: null,
+          takebackOfferFrom: null,
+        },
+      };
+    },
+    getServerNow
+  );
+}
+
+export async function requestRoomTakeback(
+  roomCode: string,
+  playerId: string,
+  getServerNow: () => number
+) {
+  return mutateRoom(
+    roomCode,
+    (r) => {
+      if (r.status !== 'active') return { room: r, error: 'Game is not active.' };
+      const myColor: Color | null =
+        playerId === r.whiteId ? 'w' : playerId === r.blackId ? 'b' : null;
+      if (!myColor) return { room: r, error: 'Only seated players can request a takeback.' };
+      if (!r.moves.some((mv) => mv.color === myColor)) {
+        return { room: r, error: 'Make a move before requesting a takeback.' };
+      }
+      if (r.takebackOfferFrom === myColor) {
+        return { room: r, error: 'Takeback request already sent.' };
+      }
+      return { room: { ...r, takebackOfferFrom: myColor } };
+    },
+    getServerNow
+  );
+}
+
+export async function respondRoomTakeback(
+  roomCode: string,
+  playerId: string,
+  accept: boolean,
+  getServerNow: () => number
+) {
+  return mutateRoom(
+    roomCode,
+    (r, nowMs) => {
+      if (r.status !== 'active' || !r.takebackOfferFrom) {
+        return { room: r, error: 'No takeback request to respond to.' };
+      }
+      const myColor: Color | null =
+        playerId === r.whiteId ? 'w' : playerId === r.blackId ? 'b' : null;
+      if (!myColor || myColor === r.takebackOfferFrom) {
+        return { room: r, error: 'Invalid takeback response.' };
+      }
+      if (!accept) {
+        return { room: { ...r, takebackOfferFrom: null } };
+      }
+      const rolled = applyTakebackRollback(r.moves, r.takebackOfferFrom, r.baseMs, nowMs, {
+        event: `Friendly Room ${r.roomCode}`,
+        white: r.whiteName || 'White',
+        black: r.blackName || 'Black',
+        timeControl: r.timeControlLabel,
+      });
+      return {
+        room: {
+          ...r,
+          ...rolled,
+          drawOfferFrom: null,
+          takebackOfferFrom: null,
         },
       };
     },
@@ -1313,6 +1492,7 @@ export async function rematchFriendlyRoom(
           turn: 'w',
           lastMoveAt: null,
           drawOfferFrom: null,
+          takebackOfferFrom: null,
           winnerId: null,
           winnerColor: null,
           resultText: null,
