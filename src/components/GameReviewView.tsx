@@ -209,10 +209,27 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
       ? tournament.players.find((p) => p.id === activeMatch.blackId)?.name || 'Black'
       : initialBlackName || 'Black';
 
+  // Support custom [FEN "..."] PGNs cleanly in the board explorer and review replay
+  const initialFen = useMemo(() => {
+    if (activeMatch) return START_FEN;
+    try {
+      const loader = new Chess();
+      loader.loadPgn(customPgn);
+      const fenHeader = loader.getHeaders().FEN;
+      if (fenHeader) {
+        new Chess(fenHeader); // validate
+        return fenHeader;
+      }
+    } catch {
+      // ignore invalid PGN / FEN header
+    }
+    return START_FEN;
+  }, [activeMatch, customPgn]);
+
   // Parse raw game moves even BEFORE running full Stockfish Game Review so you can ALWAYS explore!
   const rawGameMoves = useMemo(() => {
     const out: Array<{ ply: number; san: string; from: string; to: string; promotion?: string; color: Color; fen: string }> = [];
-    const replay = new Chess();
+    const replay = new Chess(initialFen);
     if (activeMatch) {
       for (const m of activeMatch.moves || []) {
         try {
@@ -241,7 +258,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
       // ignore invalid PGN
     }
     return out;
-  }, [activeMatch, customPgn]);
+  }, [activeMatch, customPgn, initialFen]);
 
   const mainMoves: MainMoveDisplay[] = useMemo(() => {
     if (report) {
@@ -274,9 +291,9 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
   const maxGamePly = mainMoves.length - 1;
 
   const getGameFenAt = (idx: number): string => {
-    if (idx < 0) return START_FEN;
+    if (idx < 0) return initialFen;
     if (mainMoves[idx]) return mainMoves[idx].fen;
-    return START_FEN;
+    return initialFen;
   };
 
   const getGameLastMoveAt = (idx: number): { from: string; to: string } | null => {
@@ -767,10 +784,15 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
           <select
             value={selectedMatchId}
             onChange={(e) => {
+              abortRef.current?.abort();
+              abortRef.current = null;
+              setLoading(false);
+              setError('');
+              setProgress({ cur: 0, total: 1, msg: '' });
               setSelectedMatchId(e.target.value);
               setReport(null);
               resetAllVariations();
-              setPlyIndex(-1);
+              commitPlyIndex(-1);
             }}
             className="rounded-lg border border-white/15 bg-[#1d1b18] px-2.5 py-1.5 text-xs font-semibold text-white focus:border-[#81b64c] focus:outline-none"
           >
@@ -1041,10 +1063,12 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                 type="button"
                 onClick={() => {
                   const blob = new Blob([exportPgn()], { type: 'text/plain;charset=utf-8' });
+                  const url = URL.createObjectURL(blob);
                   const a = document.createElement('a');
-                  a.href = URL.createObjectURL(blob);
+                  a.href = url;
                   a.download = 'nyca27-game-review.pgn';
                   a.click();
+                  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
                 }}
                 className="cursor-pointer rounded-lg p-1.5 text-[#b9b5ad] hover:bg-white/10 hover:text-white"
                 title="Download PGN"
@@ -1603,11 +1627,16 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  abortRef.current?.abort();
+                  abortRef.current = null;
+                  setLoading(false);
+                  setError('');
+                  setProgress({ cur: 0, total: 1, msg: '' });
                   setSelectedMatchId('custom');
                   setShowPasteModal(false);
                   resetAllVariations();
                   setReport(null);
-                  setPlyIndex(-1);
+                  commitPlyIndex(-1);
                 }}
                 className="btn-chess-primary px-5 py-2 text-xs"
               >

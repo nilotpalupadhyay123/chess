@@ -153,6 +153,8 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
   const [copiedPgn, setCopiedPgn] = useState(false);
   const [nowMs, setNowMs] = useState(getServerNow());
   const timeoutClaimedRef = useRef(false);
+  const inFlightPremoveFenRef = useRef<string | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
   const prevPlyRef = useRef(0);
   const prevStatusRef = useRef<string | null>(null);
   const prevItemKeyRef = useRef<string | null>(null);
@@ -198,8 +200,18 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
 
   const flash = (text: string, kind: 'ok' | 'err' = 'ok') => {
     setNotice({ kind, text });
-    window.setTimeout(() => setNotice(null), 4200);
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => {
+      flashTimerRef.current = null;
+      setNotice(null);
+    }, 4200);
   };
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    };
+  }, []);
 
   // --- Shared live view data for either FriendlyRoom (code) OR FriendlyGame (direct) ---
   const activeGame = useMemo(
@@ -334,11 +346,15 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
     }
   }, [clocks.w, clocks.b, liveItem, myColor, isRoomView, activeRoom, activeGame, tournamentCode, getServerNow]);
 
-  // Execute queued premoves
+  // Execute queued premoves (guarded per FEN so async RTDB writes never drop/race pm2)
   useEffect(() => {
     if (!liveItem || liveItem.status !== 'active' || !myColor || liveItem.turn !== myColor || premoves.length === 0) {
+      if (!liveItem || liveItem.turn !== myColor || premoves.length === 0) {
+        inFlightPremoveFenRef.current = null;
+      }
       return;
     }
+    if (inFlightPremoveFenRef.current === liveItem.fen) return;
     const [nextPm, ...rest] = premoves;
     try {
       const c = new Chess(liveItem.fen);
@@ -348,16 +364,29 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
         promotion: (nextPm.promotion as 'q' | 'r' | 'b' | 'n' | undefined) || undefined,
       });
       if (!legal) {
+        inFlightPremoveFenRef.current = null;
         setPremoves([]);
         return;
       }
+      inFlightPremoveFenRef.current = liveItem.fen;
       setPremoves(rest);
-      if (isRoomView) {
-        makeRoomMove(activeRoom!.roomCode, roomPlayerId, nextPm.from, nextPm.to, legal.promotion || nextPm.promotion, getServerNow);
-      } else {
-        makeFriendlyMove(tournamentCode, activeGame!.id, myEmail, nextPm.from, nextPm.to, legal.promotion || nextPm.promotion, getServerNow);
-      }
+      const submittedFen = liveItem.fen;
+      const movePromise = isRoomView
+        ? makeRoomMove(activeRoom!.roomCode, roomPlayerId, nextPm.from, nextPm.to, legal.promotion || nextPm.promotion, getServerNow)
+        : makeFriendlyMove(tournamentCode, activeGame!.id, myEmail, nextPm.from, nextPm.to, legal.promotion || nextPm.promotion, getServerNow);
+      movePromise.then((res) => {
+        if (!res?.ok && inFlightPremoveFenRef.current === submittedFen) {
+          inFlightPremoveFenRef.current = null;
+          setPremoves([]);
+        }
+      }).catch(() => {
+        if (inFlightPremoveFenRef.current === submittedFen) {
+          inFlightPremoveFenRef.current = null;
+          setPremoves([]);
+        }
+      });
     } catch {
+      inFlightPremoveFenRef.current = null;
       setPremoves([]);
     }
   }, [liveItem, myColor, premoves, isRoomView, activeRoom, activeGame, roomPlayerId, tournamentCode, myEmail, getServerNow]);

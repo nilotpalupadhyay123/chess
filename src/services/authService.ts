@@ -22,7 +22,7 @@ export function isFirebaseAuthAvailable(): boolean {
 export function subscribeAuthState(cb: (user: AuthenticatedUser | null) => void): () => void {
   const bundle = getFirebaseBundle();
   if (bundle?.auth) {
-    return onAuthStateChanged(bundle.auth, (fbUser) => {
+    const emitFirebaseUser = (fbUser: typeof bundle.auth.currentUser) => {
       if (!fbUser || !fbUser.email) {
         cb(null);
         return;
@@ -52,7 +52,14 @@ export function subscribeAuthState(cb: (user: AuthenticatedUser | null) => void)
         ).catch(() => {});
       }
       cb(user);
-    });
+    };
+    const onProfileUpdated = () => emitFirebaseUser(bundle.auth!.currentUser);
+    window.addEventListener('nyca-auth-profile-updated', onProfileUpdated);
+    const unsub = onAuthStateChanged(bundle.auth, emitFirebaseUser);
+    return () => {
+      window.removeEventListener('nyca-auth-profile-updated', onProfileUpdated);
+      unsub();
+    };
   }
 
   // Local Demo fallback auth observer (only active when Firebase is not configured)
@@ -164,6 +171,7 @@ export async function registerWithEmail(
     const cred = await createUserWithEmailAndPassword(bundle.auth, cleanEmail, password);
     if (cleanName) {
       await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
+      window.dispatchEvent(new Event('nyca-auth-profile-updated'));
       if (bundle.firestore) {
         await setDoc(
           doc(bundle.firestore, 'users', cred.user.uid),

@@ -377,14 +377,14 @@ export const HostPanel: React.FC<HostPanelProps> = ({
   const handleSyncSheet = async () => {
     setSyncing(true);
     const urlToUse = (appsScriptDraft.trim() || tournament.appsScriptUrl || defaultAppsScriptUrl).trim();
-    if (urlToUse && urlToUse !== tournament.appsScriptUrl) {
-      await onSaveGlobalConfig({ appsScriptUrl: urlToUse });
-    }
     const res = await fetchPlayersFromAppsScript(urlToUse);
     setSyncing(false);
     if (!res.ok) {
       flash(res.error || 'Sheet sync failed.', 'err');
       return;
+    }
+    if (urlToUse && urlToUse !== tournament.appsScriptUrl) {
+      await onSaveGlobalConfig({ appsScriptUrl: urlToUse });
     }
     if (res.rows.length === 0) {
       flash('Connected to Sheet, but 0 valid player rows found (check Email & Name columns).', 'err');
@@ -866,6 +866,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                           <td className="px-3 py-2.5 text-slate-300">{p.className}</td>
                           <td className="px-3 py-2.5">
                             <input
+                              key={p.elo}
                               type="number"
                               defaultValue={p.elo}
                               onBlur={(e) => {
@@ -1650,7 +1651,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                         Resume
                       </button>
                     )}
-                    {w && b && m.status !== 'live' && (
+                    {w && b && m.status !== 'live' && m.status !== 'finished' && (
                       <>
                         <button
                           type="button"
@@ -1896,8 +1897,15 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               };
               await onSaveGlobalConfig(patch);
               const ok = await runAction({ type: 'UPDATE_META', ...patch }, 'Tournament config saved & synced!');
-              if (ok && cfgIsFree) {
-                await runAction({ type: 'CONVERT_ALL_TO_FREE' }, 'Tournament config saved & roster converted to Free!');
+              const needsFreeConversion =
+                cfgIsFree &&
+                (!tournament.isFreeTournament ||
+                  tournament.players.some((p) => p.entryTier !== 'FREE' || Boolean(p.paymentRef)));
+              if (ok && needsFreeConversion) {
+                await runAction(
+                  { type: 'CONVERT_ALL_TO_FREE' },
+                  'Tournament config saved & roster converted to Free!'
+                );
               }
               if (ok) cfgDirtyRef.current = false;
             }}

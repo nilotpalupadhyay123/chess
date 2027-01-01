@@ -90,6 +90,7 @@ interface MatchArenaProps {
   match: MatchGame;
   role: UserRole;
   currentPlayerId?: string;
+  engineLocked?: boolean;
   isFreeTournament?: boolean;
   hostId: string;
   themeId: BoardThemeId;
@@ -133,6 +134,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   match,
   role,
   currentPlayerId,
+  engineLocked = false,
   isFreeTournament = false,
   hostId,
   themeId,
@@ -154,6 +156,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const isWhitePlayer = Boolean(currentPlayerId && match.whiteId === currentPlayerId && role === 'player');
   const isBlackPlayer = Boolean(currentPlayerId && match.blackId === currentPlayerId && role === 'player');
   const isActiveParticipant = isWhitePlayer || isBlackPlayer;
+  const evalLocked = isActiveParticipant || engineLocked;
   const isHost = role === 'host';
   const playerColor: Color | null = isWhitePlayer ? 'w' : isBlackPlayer ? 'b' : null;
   const myId = isActiveParticipant ? currentPlayerId! : null;
@@ -169,6 +172,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const [resignConfirm, setResignConfirm] = useState(false);
   const [showThemes, setShowThemes] = useState(false);
   const [copiedPgn, setCopiedPgn] = useState(false);
+  const [finishedOverlayDismissed, setFinishedOverlayDismissed] = useState(false);
   const [moveError, setMoveError] = useState('');
   const [nowMs, setNowMs] = useState(getServerNow());
   const [feedsPaused, setFeedsPaused] = useState(false);
@@ -227,6 +231,8 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const prevStatusRef = useRef(match.status);
   const lowTimeBeepedRef = useRef(false);
   const timeoutClaimedRef = useRef(false);
+  const inFlightPremoveFenRef = useRef<string | null>(null);
+  const resignTimerRef = useRef<number | null>(null);
 
   const screenStreamRef = useRef<MediaStream | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
@@ -297,9 +303,25 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   // Reset timeout-claim guard whenever switching matches
   useEffect(() => {
     timeoutClaimedRef.current = false;
+    inFlightPremoveFenRef.current = null;
     setResignConfirm(false);
+    setFinishedOverlayDismissed(false);
     setMoveError('');
   }, [match.id]);
+
+  useEffect(() => {
+    if (match.status !== 'finished') setFinishedOverlayDismissed(false);
+  }, [match.status]);
+
+  useEffect(() => {
+    return () => {
+      if (resignTimerRef.current !== null) window.clearTimeout(resignTimerRef.current);
+      if (evalEngineRef.current) {
+        evalEngineRef.current.destroy();
+        evalEngineRef.current = null;
+      }
+    };
+  }, []);
 
   // Auto-claim timeout when either player's independent clock hits 0 (participants/Host only, with retry on blip)
   useEffect(() => {
@@ -341,6 +363,10 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     }
     prevStatusRef.current = match.status;
 
+    if (matchMoves.length < prevPlyRef.current) {
+      setPremoves([]);
+      inFlightPremoveFenRef.current = null;
+    }
     if (matchMoves.length > prevPlyRef.current) {
       const last = matchMoves[matchMoves.length - 1];
       if (last.san.includes('#') || last.san.includes('+')) playCheckSound();
@@ -361,10 +387,17 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     prevWarningRef.current = myProctorStatus?.warningMessage;
   }, [myProctorStatus?.warningMessage]);
 
-  // Execute queued premoves
+  // Execute queued premoves (guarded per FEN so async RTDB writes never race/drop pm2)
   useEffect(() => {
-    if (!isActiveParticipant || !playerColor || match.status !== 'live') return;
-    if (match.turn !== playerColor || premoves.length === 0) return;
+    if (!isActiveParticipant || !playerColor || match.status !== 'live') {
+      inFlightPremoveFenRef.current = null;
+      return;
+    }
+    if (match.turn !== playerColor || premoves.length === 0) {
+      inFlightPremoveFenRef.current = null;
+      return;
+    }
+    if (inFlightPremoveFenRef.current === match.fen) return;
 
     const [nextPm, ...rest] = premoves;
     try {
@@ -375,9 +408,12 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
         promotion: (nextPm.promotion as 'q' | 'r' | 'b' | 'n' | undefined) || undefined,
       });
       if (!legal) {
+        inFlightPremoveFenRef.current = null;
         setPremoves([]);
         return;
       }
+      const submittedFen = match.fen;
+      inFlightPremoveFenRef.current = submittedFen;
       setPremoves(rest);
       dispatch({
         type: 'MAKE_MOVE',
@@ -386,8 +422,19 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
         from: nextPm.from,
         to: nextPm.to,
         promotion: legal.promotion || nextPm.promotion,
+      }).then((res) => {
+        if (!res.ok && inFlightPremoveFenRef.current === submittedFen) {
+          inFlightPremoveFenRef.current = null;
+          setPremoves([]);
+        }
+      }).catch(() => {
+        if (inFlightPremoveFenRef.current === submittedFen) {
+          inFlightPremoveFenRef.current = null;
+          setPremoves([]);
+        }
       });
     } catch {
+      inFlightPremoveFenRef.current = null;
       setPremoves([]);
     }
   }, [match.fen, match.turn, match.status, premoves, isActiveParticipant, playerColor, match.id, currentPlayerId, dispatch]);
@@ -410,11 +457,12 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   useEffect(() => {
     if (!broadcasterRef.current) return;
     for (const sig of incomingSignals) {
+      if (sig.matchId !== match.id) continue;
       if (lastProcessedSignalRef.current.has(sig.id)) continue;
       lastProcessedSignalRef.current.add(sig.id);
       broadcasterRef.current.handleSignal(sig).catch(() => {});
     }
-  }, [incomingSignals]);
+  }, [incomingSignals, match.id]);
 
   // Host WebRTC receiver + relay snapshots to ALL spectators
   useEffect(() => {
@@ -433,11 +481,12 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   useEffect(() => {
     if (!isHost || !hostReceiverRef.current) return;
     for (const sig of incomingSignals) {
+      if (sig.matchId !== match.id) continue;
       if (hostSeenSigRef.current.has(sig.id)) continue;
       hostSeenSigRef.current.add(sig.id);
       hostReceiverRef.current.handleSignal(sig).catch(() => {});
     }
-  }, [isHost, incomingSignals]);
+  }, [isHost, incomingSignals, match.id]);
 
   useEffect(() => {
     if (!isHost || !hostReceiverRef.current || match.status === 'finished') return;
@@ -638,9 +687,9 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isActiveParticipant, myId, match.id, match.status]);
 
-  // Spectator/Host-only Stockfish Eval (NEVER runs for active participants!)
+  // Spectator/Host-only Stockfish Eval (NEVER runs for active participants or players with another live match!)
   useEffect(() => {
-    if (isActiveParticipant || !spectatorEvalOn) {
+    if (evalLocked || !spectatorEvalOn) {
       if (evalEngineRef.current) {
         evalEngineRef.current.destroy();
         evalEngineRef.current = null;
@@ -660,7 +709,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isActiveParticipant, spectatorEvalOn, match.fen, viewPly, match.moves]);
+  }, [evalLocked, spectatorEvalOn, match.fen, viewPly, match.moves]);
 
   // STRICT Entire-Screen Share handler
   const handleEnableScreen = async () => {
@@ -752,8 +801,17 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
               matchId: match.id,
               reason: 'Auto-paused: Entire Screen share stopped',
             });
+            pushProctorStatus({ screenActive: false, displaySurface: 'unknown' });
+          } else {
+            if (needsScreen) {
+              dispatch({ type: 'PLAYER_READY', matchId: match.id, playerId: myId, ready: false });
+            }
+            pushProctorStatus({
+              screenActive: false,
+              displaySurface: 'unknown',
+              ...(needsScreen ? { ready: false } : {}),
+            });
           }
-          pushProctorStatus({ screenActive: false, displaySurface: 'unknown' });
         }
       };
     }
@@ -790,7 +848,22 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
               ply: movesLenRef.current,
             },
           });
-          pushProctorStatus({ cameraActive: false });
+          if (matchStatusRef.current === 'live' && needsCamera) {
+            dispatch({
+              type: 'PAUSE_MATCH',
+              matchId: match.id,
+              reason: 'Auto-paused: Webcam disconnected',
+            });
+            pushProctorStatus({ cameraActive: false });
+          } else {
+            if (needsCamera && matchStatusRef.current !== 'live') {
+              dispatch({ type: 'PLAYER_READY', matchId: match.id, playerId: myId, ready: false });
+            }
+            pushProctorStatus({
+              cameraActive: false,
+              ...(needsCamera && matchStatusRef.current !== 'live' ? { ready: false } : {}),
+            });
+          }
         }
       };
     }
@@ -851,7 +924,8 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const bottomAdv = bottomMat.advantage;
 
   const rawMatchChat = chatMessages.filter((c) => c.matchId === match.id);
-  const hideSpectatorComms = isActiveParticipant && match.status !== 'finished';
+  const hideSpectatorComms =
+    (isActiveParticipant && match.status !== 'finished') || (!isActiveParticipant && engineLocked);
   // Fair Play Isolation: active players ONLY see Host + the two match participants (NEVER third-party roster spectators!)
   const participantEmails = new Set(
     [whitePlayer?.email, blackPlayer?.email].map((e) => (e || '').trim().toLowerCase()).filter(Boolean)
@@ -1195,8 +1269,8 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
             </>
           )}
 
-          {/* Eval Toggle STRICTLY Hidden from active participants */}
-          {!isActiveParticipant && (
+          {/* Eval Toggle STRICTLY Hidden from active participants and players in another live match */}
+          {!evalLocked && (
             <button
               type="button"
               onClick={() => setSpectatorEvalOn((v) => !v)}
@@ -1528,7 +1602,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
           {renderPlayerBar(topPlayer, topTrust, topColor, topClock, topTurn, topCaptured, topAdv)}
 
           <div className="relative flex items-stretch gap-2">
-            {!isActiveParticipant && spectatorEvalOn && (
+            {!evalLocked && spectatorEvalOn && (
               <EvalBar cp={spectatorEval.cp} mate={spectatorEval.mate} orientation={orientation} />
             )}
 
@@ -1686,7 +1760,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
               )}
 
               {/* Finished Overlay */}
-              {match.status === 'finished' && (
+              {match.status === 'finished' && !finishedOverlayDismissed && (
                 <div className="pointer-events-auto absolute inset-0 z-30 flex items-center justify-center rounded-md bg-black/65 p-4 backdrop-blur-[2px]">
                   <div className="animate-pop-in surface-card w-full max-w-sm p-5 text-center">
                     <div className="mx-auto mb-2 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#f5b82e]/15 text-[#fcd34d]">
@@ -1729,6 +1803,13 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                           </button>
                         </div>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => setFinishedOverlayDismissed(true)}
+                        className="btn-chess-secondary w-full py-2 text-xs"
+                      >
+                        Inspect Board &amp; Moves
+                      </button>
                       <button type="button" onClick={onBack} className="cursor-pointer py-1.5 text-xs font-semibold text-slate-400 hover:text-white">
                         Back to Standings
                       </button>
@@ -1882,7 +1963,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
           )}
 
           {sidebarTab === 'chat' && (
-            <div className="flex flex-1 flex-col">
+            <div className="flex min-h-0 flex-1 flex-col">
               <div className="flex-1 space-y-2 overflow-y-auto p-3">
                 <div className={`rounded-lg border px-2.5 py-1.5 text-[10px] font-semibold ${
                   hideSpectatorComms
@@ -2082,7 +2163,11 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                       type="button"
                       onClick={() => {
                         setResignConfirm(true);
-                        setTimeout(() => setResignConfirm(false), 3500);
+                        if (resignTimerRef.current !== null) window.clearTimeout(resignTimerRef.current);
+                        resignTimerRef.current = window.setTimeout(() => {
+                          resignTimerRef.current = null;
+                          setResignConfirm(false);
+                        }, 3500);
                       }}
                       className="btn-chess-secondary flex flex-1 items-center justify-center gap-1.5 py-2 text-xs hover:text-red-400"
                     >

@@ -160,10 +160,14 @@ async function loadOrDownloadFullWasmBlobUrl(
         const idleWatcher = setInterval(() => {
           if (Date.now() - lastByteAt > 25_000) partCtrl.abort();
         }, 2000);
+        let completed = false;
         try {
           while (true) {
             const { done, value } = await reader.read();
-            if (done) break;
+            if (done) {
+              completed = true;
+              break;
+            }
             if (!value) continue;
             lastByteAt = Date.now();
             if (offset + value.byteLength > part.size) {
@@ -177,6 +181,7 @@ async function loadOrDownloadFullWasmBlobUrl(
           }
         } finally {
           clearInterval(idleWatcher);
+          if (!completed) reader.cancel().catch(() => {});
         }
         clearTimeout(stallTimer);
         if (offset !== part.size) {
@@ -692,6 +697,10 @@ export class StockfishClient {
 
           w.postMessage('uci');
         } catch (err) {
+          if (this.wasmBlobUrl) {
+            URL.revokeObjectURL(this.wasmBlobUrl);
+            this.wasmBlobUrl = null;
+          }
           this.readyPromise = null;
           reject(err instanceof Error ? err : new Error('Failed to start Stockfish worker.'));
         }
@@ -736,17 +745,30 @@ export class StockfishClient {
     }
   }
 
+  private opQueue: Promise<unknown> = Promise.resolve();
+
+  private enqueueOp<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.opQueue.then(fn, fn);
+    this.opQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
   async setSkillLevel(skill: number) {
     await this.init(1);
-    if (this.waitForStopPromise) {
-      await this.waitForStopPromise;
-      this.waitForStopPromise = null;
-    }
-    const clamped = Math.max(0, Math.min(20, Math.round(skill)));
-    if (this.worker && clamped !== this.currentSkill) {
-      this.currentSkill = clamped;
-      this.worker.postMessage(`setoption name Skill Level value ${clamped}`);
-    }
+    return this.enqueueOp(async () => {
+      if (this.waitForStopPromise) {
+        await this.waitForStopPromise;
+        this.waitForStopPromise = null;
+      }
+      const clamped = Math.max(0, Math.min(20, Math.round(skill)));
+      if (this.worker && !this.destroyed && clamped !== this.currentSkill) {
+        this.currentSkill = clamped;
+        this.worker.postMessage(`setoption name Skill Level value ${clamped}`);
+      }
+    });
   }
 
   async evaluate(fen: string, depth = 10, moveTimeMs?: number): Promise<EvalResult> {
@@ -772,22 +794,20 @@ export class StockfishClient {
       return { cp: 0, mate: null, bestMoveUci: null, pvUci: [], secondBestCp: null, lines: [], depth };
     }
 
-    // Cancel any previous in-flight search AND wait for its stale bestmove to drain
-    // so an earlier position's move can never leak into this search!
-    if (this.cancelActiveEval) {
-      const fn = this.cancelActiveEval;
-      this.cancelActiveEval = null;
-      fn();
-    }
-    if (this.waitForStopPromise) {
-      await this.waitForStopPromise;
-      this.waitForStopPromise = null;
-    }
-    if (this.destroyed || this.worker !== w) throw new Error('Worker unavailable');
-    const seq = ++this.evalSeq;
-    const sideSign = chess.turn() === 'w' ? 1 : -1;
+    // Cancel any currently running search immediately, then serialize via opQueue
+    // so concurrent evaluate() calls can never overwrite each other or deadlock!
+    this.cancelSearch();
 
-    return new Promise<EvalResult>((resolve) => {
+    return this.enqueueOp(async () => {
+      if (this.waitForStopPromise) {
+        await this.waitForStopPromise;
+        this.waitForStopPromise = null;
+      }
+      if (this.destroyed || this.worker !== w) throw new Error('Worker unavailable');
+      const seq = ++this.evalSeq;
+      const sideSign = chess.turn() === 'w' ? 1 : -1;
+
+      return new Promise<EvalResult>((resolve) => {
       let bestCp = 0;
       let bestMate: number | null = null;
       let secondCp: number | null = null;
@@ -836,7 +856,9 @@ export class StockfishClient {
         clearCancelRef();
         w.removeEventListener('message', onMsg);
         w.removeEventListener('error', onErr);
-        this.waitForStopPromise = this.waitForBestmoveAfterStop(w);
+        if (!this.destroyed && this.worker === w) {
+          this.waitForStopPromise = this.waitForBestmoveAfterStop(w);
+        }
         resolve({
           cp: bestCp,
           mate: bestMate,
@@ -854,8 +876,9 @@ export class StockfishClient {
       };
 
       const guard = setTimeout(() => {
-        if (seq !== this.evalSeq) return;
-        this.waitForStopPromise = this.waitForBestmoveAfterStop(w);
+        if (!this.destroyed && this.worker === w) {
+          this.waitForStopPromise = this.waitForBestmoveAfterStop(w);
+        }
         finish();
       }, Math.max(3000, timeBudget + 2200));
 
@@ -906,6 +929,7 @@ export class StockfishClient {
       w.addEventListener('error', onErr);
       w.postMessage(`position fen ${fen}`);
       w.postMessage(`go depth ${depth} movetime ${timeBudget}`);
+      });
     });
   }
 
@@ -1153,7 +1177,9 @@ export async function runGameReview(opts: {
 
   const onAbortDuringInit = () => {
     client?.destroy();
-    if (reuseFull) sharedReviewClients.delete(variant);
+    if (reuseFull && sharedReviewClients.get(variant) === client) {
+      sharedReviewClients.delete(variant);
+    }
   };
   opts.signal?.addEventListener('abort', onAbortDuringInit, { once: true });
 
@@ -1217,6 +1243,7 @@ export async function runGameReview(opts: {
       );
       const posStart = performance.now();
       const res = await client.evaluate(fens[i], depth, moveTimeMs);
+      if (opts.signal?.aborted) throw new Error('Analysis cancelled');
       totalPosElapsedMs += Math.max(0, performance.now() - posStart);
       evals.push(res);
 
@@ -1387,7 +1414,9 @@ export async function runGameReview(opts: {
     opts.signal?.removeEventListener('abort', onAbortDuringInit);
     if (!reuseFull || abortedOrFailed || opts.signal?.aborted) {
       client.destroy();
-      if (reuseFull) sharedReviewClients.delete(variant);
+      if (reuseFull && sharedReviewClients.get(variant) === client) {
+        sharedReviewClients.delete(variant);
+      }
     }
   }
 }

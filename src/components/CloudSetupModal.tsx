@@ -43,7 +43,7 @@ const RTDB_RULES_SNIPPET = `{
     "index": {
       "$code": {
         ".read": true,
-        ".write": "auth != null",
+        ".write": "auth != null && newData.exists()",
         ".validate": "newData.hasChildren(['code', 'name', 'updatedAt'])"
       }
     },
@@ -51,7 +51,7 @@ const RTDB_RULES_SNIPPET = `{
       "$code": {
         ".read": true,
         "$msgId": {
-          ".write": "auth != null",
+          ".write": "auth != null && newData.exists()",
           ".validate": "newData.hasChildren(['id', 'matchId', 'senderName', 'senderRole', 'text', 'timestamp']) && newData.child('text').isString() && newData.child('text').val().length >= 1 && newData.child('text').val().length <= 500 && (newData.child('senderRole').val() === 'player' || newData.child('senderRole').val() === 'spectator' || (newData.child('senderRole').val() === 'host' && auth.token.email != null && auth.token.email.toLowerCase() === 'nilotpalupadhyay123@gmail.com'))"
         }
       }
@@ -60,7 +60,7 @@ const RTDB_RULES_SNIPPET = `{
       "$code": {
         ".read": true,
         "$rxId": {
-          ".write": "auth != null",
+          ".write": "auth != null && newData.exists()",
           ".validate": "newData.hasChildren(['id', 'matchId', 'emoji', 'senderName', 'timestamp']) && newData.child('emoji').isString() && newData.child('emoji').val().length <= 16"
         }
       }
@@ -69,7 +69,7 @@ const RTDB_RULES_SNIPPET = `{
       "$code": {
         ".read": "auth != null",
         "$sigId": {
-          ".write": "auth != null",
+          ".write": "auth != null && newData.exists()",
           ".validate": "newData.hasChildren(['id', 'matchId', 'fromPeerId', 'toPeerId', 'kind', 'timestamp'])"
         }
       }
@@ -79,7 +79,7 @@ const RTDB_RULES_SNIPPET = `{
         ".read": true,
         "$matchId": {
           "$playerId": {
-            ".write": "auth != null",
+            ".write": "auth != null && newData.exists()",
             ".validate": "newData.hasChildren(['matchId', 'playerId', 'source', 'updatedAt']) && (newData.child('source').val() === 'host_relay' || newData.child('source').val() === 'player_fallback')"
           }
         }
@@ -89,7 +89,7 @@ const RTDB_RULES_SNIPPET = `{
       "$code": {
         ".read": true,
         "$gameId": {
-          ".write": "auth != null",
+          ".write": "auth != null && newData.exists()",
           ".validate": "newData.hasChildren(['id', 'tournamentCode', 'challengerEmail', 'opponentEmail', 'status', 'baseMs', 'incrementMs', 'fen']) && newData.child('baseMs').isNumber() && newData.child('baseMs').val() >= 30000 && newData.child('baseMs').val() <= 7200000"
         }
       }

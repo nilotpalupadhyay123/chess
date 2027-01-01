@@ -547,9 +547,18 @@ export const VariationMoveList: React.FC<VariationMoveListProps> = ({
       className={`${maxHeightClass} min-h-[140px] overflow-y-auto rounded-xl border border-white/8 bg-[#1d1b18] p-2`}
     >
       {mainMoves.length === 0 ? (
-        <div className="py-6 text-center text-xs text-[#8b877f]">
-          No moves loaded yet. Drag pieces freely or paste a PGN.
-        </div>
+        branches[-1] && branches[-1].length > 0 ? (
+          <div className="space-y-1">
+            <div className="px-1 text-[10px] font-semibold text-[#8b877f]">
+              Exploring from starting position
+            </div>
+            {renderBranchLines(-1, [], branches[-1], 0)}
+          </div>
+        ) : (
+          <div className="py-6 text-center text-xs text-[#8b877f]">
+            No moves loaded yet. Drag pieces freely or paste a PGN.
+          </div>
+        )
       ) : (
         <div className="space-y-0.5 font-mono-tabular text-xs">
           {rows.map((r) => {

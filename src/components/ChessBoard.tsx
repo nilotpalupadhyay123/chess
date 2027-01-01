@@ -264,6 +264,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     const el = boardRef.current;
     if (!el) return null;
     const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
     const relX = (clientX - rect.left) / rect.width;
     const relY = (clientY - rect.top) / rect.height;
     if (relX < 0 || relX >= 1 || relY < 0 || relY >= 1) return null;
@@ -509,6 +510,17 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     }
   };
 
+  const handleBoardPointerCancel = (e: React.PointerEvent) => {
+    try {
+      boardRef.current?.releasePointerCapture?.(e.pointerId);
+    } catch {
+      // ignore
+    }
+    arrowDragRef.current = null;
+    setPreviewArrow(null);
+    setDragState(null);
+  };
+
   const renderedRanks = orientation === 'w' ? RANKS : [...RANKS].reverse();
   const renderedFiles = orientation === 'w' ? FILES : [...FILES].reverse();
   const allArrows = [
@@ -525,7 +537,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
         className="chess-board-no-select relative grid aspect-square w-full grid-cols-8 grid-rows-8 overflow-hidden rounded-[6px] shadow-[0_12px_36px_rgba(0,0,0,0.45)]"
         onPointerMove={handleBoardPointerMove}
         onPointerUp={handleBoardPointerUp}
-        onPointerCancel={handleBoardPointerUp}
+        onPointerCancel={handleBoardPointerCancel}
         onContextMenu={(e) => e.preventDefault()}
       >
         {renderedRanks.map((rank, rIdx) =>

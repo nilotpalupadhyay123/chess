@@ -1,5 +1,5 @@
 import { Chess } from 'chess.js';
-import { onValue, ref, set } from 'firebase/database';
+import { onValue, ref, runTransaction, set } from 'firebase/database';
 import { START_FEN, uid } from '../chess/bracket';
 import { isPlayerBannedOrDQ } from '../chess/scoring';
 import { getModePreference, normalizeEmail } from '../config/tournamentConfig';
@@ -1052,8 +1052,19 @@ export async function createFriendlyRoom(opts: {
   const rtdb = getFriendlyRtdb();
   if (rtdb) {
     try {
-      await set(ref(rtdb, `friendlyRooms/${roomCode}`), stripUndefined(room));
-      return { ok: true, room };
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const candidateCode = attempt === 0 ? roomCode : generateRoomCode();
+        const candidateRoom: FriendlyRoom = { ...room, roomCode: candidateCode };
+        const tx = await runTransaction(
+          ref(rtdb, `friendlyRooms/${candidateCode}`),
+          (existing) => (existing ? undefined : stripUndefined(candidateRoom)),
+          { applyLocally: false }
+        );
+        if (tx.committed) {
+          return { ok: true, room: candidateRoom };
+        }
+      }
+      return { ok: false, error: 'Could not allocate an unused room code. Please try again.' };
     } catch (err) {
       return {
         ok: false,
@@ -1066,10 +1077,15 @@ export async function createFriendlyRoom(opts: {
   }
 
   const map = readLocalRooms();
-  map[roomCode] = room;
+  let localCode = roomCode;
+  for (let attempt = 0; attempt < 3 && map[localCode]; attempt++) {
+    localCode = generateRoomCode();
+  }
+  const finalRoom: FriendlyRoom = { ...room, roomCode: localCode };
+  map[localCode] = finalRoom;
   writeLocalRooms(map);
-  emitLocalRoom(roomCode);
-  return { ok: true, room };
+  emitLocalRoom(localCode);
+  return { ok: true, room: finalRoom };
 }
 
 export async function joinFriendlyRoom(

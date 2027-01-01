@@ -12,6 +12,8 @@ function parseEntryTier(raw: unknown): EntryTier {
     s.includes('unpaid') ||
     s.includes('not paid') ||
     s.includes('non-paid') ||
+    s.includes('unverified') ||
+    s.includes('not verified') ||
     s.includes('free')
   ) {
     return 'FREE';
@@ -74,7 +76,7 @@ function normalizeRow(raw: Record<string, unknown>): SheetPlayerRow | null {
 
   const entryRaw = pickField(raw, ['entryTier', 'entry tier', 'entry', 'tier', 'paid', 'payment status', 'fee']);
   const paymentRef = String(
-    pickField(raw, ['paymentRef', 'upi', 'utr', 'transaction', 'ref', 'receipt'])
+    pickField(raw, ['paymentRef', 'payment ref', 'upi', 'utr', 'transaction', 'reference', 'receipt'])
   ).trim();
 
   const timestamp = String(pickField(raw, ['timestamp', 'submitted']) || '').trim();
@@ -171,40 +173,41 @@ export async function fetchPlayersFromAppsScript(appsScriptUrl: string): Promise
  * Fallback CSV parser (supports direct paste from Google Sheets export).
  */
 export function parsePlayersCsv(csvText: string): SheetPlayerRow[] {
-  const lines = csvText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length < 2) return [];
+  const records: string[][] = [];
+  let row: string[] = [];
+  let cur = '';
+  let inQuotes = false;
 
-  const splitCsvLine = (line: string): string[] => {
-    const out: string[] = [];
-    let cur = '';
-    let inQuotes = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (ch === '"') {
-        if (inQuotes && line[i + 1] === '"') {
-          cur += '"';
-          i += 1;
-        } else {
-          inQuotes = !inQuotes;
-        }
-      } else if (ch === ',' && !inQuotes) {
-        out.push(cur.trim());
-        cur = '';
+  for (let i = 0; i < csvText.length; i++) {
+    const ch = csvText[i];
+    if (ch === '"') {
+      if (inQuotes && csvText[i + 1] === '"') {
+        cur += '"';
+        i += 1;
       } else {
-        cur += ch;
+        inQuotes = !inQuotes;
       }
+    } else if (ch === ',' && !inQuotes) {
+      row.push(cur.trim());
+      cur = '';
+    } else if ((ch === '\n' || ch === '\r') && !inQuotes) {
+      if (ch === '\r' && csvText[i + 1] === '\n') i += 1;
+      row.push(cur.trim());
+      cur = '';
+      if (row.some((c) => c.length > 0)) records.push(row);
+      row = [];
+    } else {
+      cur += ch;
     }
-    out.push(cur.trim());
-    return out;
-  };
+  }
+  row.push(cur.trim());
+  if (row.some((c) => c.length > 0)) records.push(row);
+  if (records.length < 2) return [];
 
-  const headers = splitCsvLine(lines[0]);
+  const headers = records[0];
   const rows: SheetPlayerRow[] = [];
-  for (let i = 1; i < lines.length; i++) {
-    const vals = splitCsvLine(lines[i]);
+  for (let i = 1; i < records.length; i++) {
+    const vals = records[i];
     const obj: Record<string, unknown> = {};
     headers.forEach((h, idx) => {
       obj[h] = vals[idx] ?? '';
@@ -232,6 +235,7 @@ export function mergeTournamentWithExternalPlayers(opts: {
 
   const basePlayers = tournament?.players || [];
   const seenEmails = new Set<string>(basePlayers.map((p) => normalizeEmail(p.email)).filter(Boolean));
+  const seenIds = new Set<string>(basePlayers.map((p) => p.id).filter(Boolean));
   const extraPlayers: Player[] = [];
   let maxSeed = basePlayers.reduce((m, p) => Math.max(m, Number(p.seed) || 0), 0);
 
@@ -241,10 +245,11 @@ export function mergeTournamentWithExternalPlayers(opts: {
   if (useFirestoreBackup) {
     for (const fp of firestoreRoster) {
       const email = normalizeEmail(fp.email);
-      if (!email || seenEmails.has(email)) continue;
+      if (!email || seenEmails.has(email) || (fp.id && seenIds.has(fp.id))) continue;
       const key = emailToDocKey(email);
       if (removed[key]) continue;
       seenEmails.add(email);
+      if (fp.id) seenIds.add(fp.id);
       maxSeed += 1;
       const merged: Player = {
         ...fp,
@@ -270,7 +275,6 @@ export function mergeTournamentWithExternalPlayers(opts: {
       if (!email || !row.name?.trim() || seenEmails.has(email)) continue;
       const key = emailToDocKey(email);
       if (removed[key]) continue;
-      seenEmails.add(email);
       maxSeed += 1;
       const created = createPlayer({
         name: row.name.trim(),
@@ -282,6 +286,12 @@ export function mergeTournamentWithExternalPlayers(opts: {
         seed: maxSeed,
         syncedFromSheet: true,
       });
+      if (seenIds.has(created.id)) {
+        maxSeed -= 1;
+        continue;
+      }
+      seenEmails.add(email);
+      seenIds.add(created.id);
       if (bans[key]) {
         created.disciplineStatus = bans[key].status;
         created.disciplineReason = bans[key].reason;

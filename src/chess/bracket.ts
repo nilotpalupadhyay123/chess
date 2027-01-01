@@ -909,12 +909,18 @@ export function recomputeTournamentStandings(t: Tournament): Tournament {
   let runnerUpId: string | null = null;
   let thirdPlaceId: string | null = null;
 
+  const isEligible = (id: string | null | undefined): id is string => {
+    if (!id) return false;
+    const p = t.players.find((pl) => pl.id === id);
+    return Boolean(p && !isPlayerBannedOrDQ(p, t));
+  };
+
   if (finalSeries?.clinched && finalSeries.winnerId) {
-    championId = finalSeries.winnerId;
-    runnerUpId = finalSeries.loserId;
+    championId = isEligible(finalSeries.winnerId) ? finalSeries.winnerId : null;
+    runnerUpId = isEligible(finalSeries.loserId) ? finalSeries.loserId : null;
   }
   if (thirdSeries?.clinched && thirdSeries.winnerId) {
-    thirdPlaceId = thirdSeries.winnerId;
+    thirdPlaceId = isEligible(thirdSeries.winnerId) ? thirdSeries.winnerId : null;
   }
 
   // Strip brilliancy winner if that player is banned/DQ

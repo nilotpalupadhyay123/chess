@@ -162,17 +162,17 @@ export function getEffectiveTournamentConfig(
     registrationOpen: Boolean(registrationOpen),
     entryFeePaid: isFreeTournament
       ? 0
-      : Number.isFinite(rawFee) && rawFee > 0
+      : Number.isFinite(rawFee) && rawFee >= 0
       ? rawFee
       : 50,
     brilliancyUnlockPaidCount: isFreeTournament
       ? 0
-      : Number.isFinite(rawUnlock) && rawUnlock > 0
+      : Number.isFinite(rawUnlock) && rawUnlock >= 0
       ? rawUnlock
       : 7,
     brilliancyPrizeAmount: isFreeTournament
       ? 0
-      : Number.isFinite(rawBrilPrize) && rawBrilPrize > 0
+      : Number.isFinite(rawBrilPrize) && rawBrilPrize >= 0
       ? rawBrilPrize
       : 25,
     roundRobinLegs: (

@@ -130,22 +130,29 @@ export function subscribeFirestoreBans(
   };
 }
 
-export async function persistBanToFirestore(ban: BanRecord): Promise<void> {
+export async function persistBanToFirestore(ban: BanRecord): Promise<{ ok: boolean; error?: string }> {
   const bundle = getFirebaseBundle();
-  if (!bundle?.firestore || !ban) return;
+  if (!bundle?.firestore || !ban) return { ok: true };
   const emailKey = emailToDocKey(ban.email || ban.id || '');
-  if (!emailKey && !ban.uid) return;
+  if (!emailKey && !ban.uid) return { ok: true };
   const payload = stripUndefined<BanRecord>({
     ...ban,
     id: emailKey || ban.id,
     email: normalizeEmail(ban.email),
     updatedAt: Date.now(),
   });
-  if (emailKey) {
-    await setDoc(doc(bundle.firestore, 'bans', emailKey), payload, { merge: true });
-  }
-  if (ban.uid) {
-    await setDoc(doc(bundle.firestore, 'bannedUids', ban.uid), payload, { merge: true });
+  try {
+    const batch = writeBatch(bundle.firestore);
+    if (emailKey) {
+      batch.set(doc(bundle.firestore, 'bans', emailKey), payload, { merge: true });
+    }
+    if (ban.uid) {
+      batch.set(doc(bundle.firestore, 'bannedUids', ban.uid), payload, { merge: true });
+    }
+    await batch.commit();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Failed to save Firestore ban record.' };
   }
 }
 
@@ -155,12 +162,14 @@ export async function removeBanFromFirestore(email: string, uid?: string | null)
   const emailKey = emailToDocKey(email || '');
   if (!emailKey && !uid) return { ok: true };
   try {
+    const batch = writeBatch(bundle.firestore);
     if (emailKey) {
-      await deleteDoc(doc(bundle.firestore, 'bans', emailKey));
+      batch.delete(doc(bundle.firestore, 'bans', emailKey));
     }
     if (uid) {
-      await deleteDoc(doc(bundle.firestore, 'bannedUids', uid));
+      batch.delete(doc(bundle.firestore, 'bannedUids', uid));
     }
+    await batch.commit();
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Failed to remove Firestore ban record.' };
@@ -307,16 +316,30 @@ export async function pruneOrphanedFirestoreRoster(
   }
 }
 
-export async function persistBrilliancyToFirestore(award: BrilliantMoveAward): Promise<void> {
+export async function persistBrilliancyToFirestore(award: BrilliantMoveAward): Promise<{ ok: boolean; error?: string }> {
   const bundle = getFirebaseBundle();
-  if (!bundle?.firestore) return;
-  await setDoc(doc(bundle.firestore, 'brilliancies', award.id), stripUndefined(award), { merge: true }).catch(() => {});
+  if (!bundle?.firestore) return { ok: true };
+  try {
+    await setDoc(doc(bundle.firestore, 'brilliancies', award.id), stripUndefined(award), { merge: true });
+    return { ok: true };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : 'Failed to persist brilliancy award.';
+    console.warn('Firestore brilliancy save failed:', error);
+    return { ok: false, error };
+  }
 }
 
-export async function deleteBrilliancyFromFirestore(awardId: string): Promise<void> {
+export async function deleteBrilliancyFromFirestore(awardId: string): Promise<{ ok: boolean; error?: string }> {
   const bundle = getFirebaseBundle();
-  if (!bundle?.firestore) return;
-  await deleteDoc(doc(bundle.firestore, 'brilliancies', awardId)).catch(() => {});
+  if (!bundle?.firestore) return { ok: true };
+  try {
+    await deleteDoc(doc(bundle.firestore, 'brilliancies', awardId));
+    return { ok: true };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : 'Failed to delete brilliancy award.';
+    console.warn('Firestore brilliancy delete failed:', error);
+    return { ok: false, error };
+  }
 }
 
 /**

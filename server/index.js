@@ -325,8 +325,11 @@ function resetGameBoard(m, swapColors, armageddon) {
 }
 
 function applyAction(current, action, hostPassHash) {
-  if (HOST_ONLY_ACTIONS.has(action.type) && hostPassHash !== current.hostPassHash) {
-    return { error: 'Host passcode required for this action.' };
+  if (HOST_ONLY_ACTIONS.has(action.type)) {
+    const expected = current.hostPassHash;
+    if (typeof expected !== 'string' || expected.length === 0 || hostPassHash !== expected) {
+      return { error: 'Host passcode required for this action.' };
+    }
   }
   const t = JSON.parse(JSON.stringify(current));
   const now = Date.now();
@@ -537,7 +540,13 @@ function applyAction(current, action, hostPassHash) {
       });
 
       const pgnChess = new Chess();
-      for (const mv of m.moves) pgnChess.move({ from: mv.from, to: mv.to, promotion: mv.promotion || undefined });
+      for (const mv of m.moves) {
+        try {
+          pgnChess.move({ from: mv.from, to: mv.to, promotion: mv.promotion || undefined });
+        } catch {
+          break;
+        }
+      }
       pgnChess.setHeader('Event', t.name);
       pgnChess.setHeader('Round', m.roundName);
       pgnChess.setHeader('White', t.players.find((p) => p.id === m.whiteId)?.name || 'White');
@@ -726,8 +735,18 @@ const MIME = {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let raw = '';
-    req.on('data', (c) => { raw += c; if (raw.length > 2e6) req.destroy(); });
+    let aborted = false;
+    req.on('data', (c) => {
+      if (aborted) return;
+      raw += c;
+      if (raw.length > 2e6) {
+        aborted = true;
+        reject(new Error('Payload too large'));
+        req.destroy();
+      }
+    });
     req.on('end', () => {
+      if (aborted) return;
       try { resolve(raw ? JSON.parse(raw) : {}); } catch (e) { reject(e); }
     });
     req.on('error', reject);
@@ -755,7 +774,7 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/tournaments' && req.method === 'GET') {
     const list = Object.values(tournaments)
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-      .map((t) => ({ code: t.code, name: t.name, players: t.players.length, started: t.started }));
+      .map((t) => ({ code: t.code, name: t.name, players: Array.isArray(t.players) ? t.players.length : 0, started: t.started }));
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(list));
     return;
@@ -765,11 +784,14 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readBody(req);
       const code = String(body.code || '').toUpperCase();
-      if (!code) { res.writeHead(400); res.end(JSON.stringify({ error: 'Missing code' })); return; }
-      if (tournaments[code] && body.hostPassHash !== tournaments[code].hostPassHash) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Tournament already exists; matching hostPassHash required.' }));
-        return;
+      if (!code || !Array.isArray(body.players)) { res.writeHead(400); res.end(JSON.stringify({ error: 'Missing code or invalid players array' })); return; }
+      if (tournaments[code]) {
+        const expected = tournaments[code].hostPassHash;
+        if (typeof expected !== 'string' || expected.length === 0 || body.hostPassHash !== expected) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Tournament already exists; matching hostPassHash required.' }));
+          return;
+        }
       }
       tournaments[code] = body;
       scheduleSave();
@@ -815,7 +837,14 @@ const server = http.createServer(async (req, res) => {
 
   // Serve built static frontend from dist/
   if (fs.existsSync(DIST_DIR)) {
-    let reqPath = decodeURIComponent(url.pathname);
+    let reqPath;
+    try {
+      reqPath = decodeURIComponent(url.pathname);
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      res.end('Malformed URL path');
+      return;
+    }
     if (reqPath === '/') reqPath = '/index.html';
     const filePath = path.join(DIST_DIR, reqPath);
     if (filePath.startsWith(DIST_DIR + path.sep) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
@@ -880,7 +909,13 @@ wss.on('connection', (ws) => {
         ws.send(JSON.stringify({ kind: 'ack', reqId: data.reqId, ok: false, error: 'Tournament not found.' }));
         return;
       }
-      const res = applyAction(current, data.action, data.hostPassHash);
+      let res;
+      try {
+        res = applyAction(current, data.action, data.hostPassHash);
+      } catch (err) {
+        ws.send(JSON.stringify({ kind: 'ack', reqId: data.reqId, ok: false, error: err instanceof Error ? err.message : 'Action failed.' }));
+        return;
+      }
       if (res.error) {
         ws.send(JSON.stringify({ kind: 'ack', reqId: data.reqId, ok: false, error: res.error }));
         return;

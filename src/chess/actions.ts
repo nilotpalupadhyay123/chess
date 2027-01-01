@@ -242,7 +242,12 @@ function finalizeMatchFromChess(
   return true;
 }
 
-function resetGameBoard(match: MatchGame, swapColors: boolean, armageddon?: boolean) {
+function resetGameBoard(
+  match: MatchGame,
+  swapColors: boolean,
+  armageddon?: boolean,
+  defaultTimeControl?: TimeControl
+) {
   if (swapColors) {
     const tmp = match.whiteId;
     match.whiteId = match.blackId;
@@ -269,6 +274,13 @@ function resetGameBoard(match: MatchGame, swapColors: boolean, armageddon?: bool
       incrementMs: 0,
     };
   } else {
+    if (match.isArmageddon) {
+      const tc = defaultTimeControl || DEFAULT_TOURNAMENT_TIME_CONTROL;
+      match.whiteBaseMs = tc.baseMs;
+      match.whiteIncrementMs = tc.incrementMs;
+      match.blackBaseMs = tc.baseMs;
+      match.blackIncrementMs = tc.incrementMs;
+    }
     match.isArmageddon = false;
     match.oddsLabel = formatTimeOddsLabel(
       match.whiteBaseMs,
@@ -665,8 +677,23 @@ export function applyTournamentAction(
       }
       t.players = t.players.map((p) => {
         if (p.id !== action.playerId) return p;
+        const oldEmail = normalizeEmail(p.email);
         const nextEmail = targetEmail || p.email;
-        const banRec = t.bans[emailToDocKey(nextEmail)];
+        const normNext = normalizeEmail(nextEmail);
+        const oldKey = emailToDocKey(oldEmail || p.id);
+        const newKey = emailToDocKey(normNext || p.id);
+        if (oldKey && newKey && oldKey !== newKey) {
+          if (t.bans[oldKey]) {
+            t.bans[newKey] = { ...t.bans[oldKey], id: newKey, email: normNext };
+            delete t.bans[oldKey];
+          }
+          if (oldEmail && oldEmail !== normNext) {
+            t.removedEmails = t.removedEmails || {};
+            t.removedEmails[oldKey] = nowMs;
+            delete t.removedEmails[newKey];
+          }
+        }
+        const banRec = t.bans[newKey];
         return {
           ...p,
           name: action.name !== undefined ? action.name.trim() || p.name : p.name,
@@ -695,7 +722,6 @@ export function applyTournamentAction(
 
     case 'CONVERT_ALL_TO_FREE': {
       t.isFreeTournament = true;
-      t.registrationOpen = false;
       t.entryFeePaid = 0;
       t.brilliancyPrizeAmount = 0;
       t.brilliancyUnlockPaidCount = 0;
@@ -956,8 +982,14 @@ export function applyTournamentAction(
         if (nextWhite && nextBlack && nextWhite === nextBlack) {
           return { tournament: current, error: 'A player cannot play against themselves.' };
         }
-        if (action.whiteId !== undefined) m.whiteId = action.whiteId;
-        if (action.blackId !== undefined) m.blackId = action.blackId;
+        if (action.whiteId !== undefined && action.whiteId !== m.whiteId) {
+          m.whiteId = action.whiteId;
+          m.whiteReady = false;
+        }
+        if (action.blackId !== undefined && action.blackId !== m.blackId) {
+          m.blackId = action.blackId;
+          m.blackReady = false;
+        }
 
         if (action.isArmageddon === true) {
           m.isArmageddon = true;
@@ -1022,6 +1054,9 @@ export function applyTournamentAction(
         const tmp = target.whiteId;
         target.whiteId = target.blackId;
         target.blackId = tmp;
+        const tmpReady = target.whiteReady;
+        target.whiteReady = target.blackReady;
+        target.blackReady = tmpReady;
         if (swapClocks) {
           const tmpB = target.whiteBaseMs;
           const tmpI = target.whiteIncrementMs;
@@ -1428,6 +1463,7 @@ export function applyTournamentAction(
       if (m.brilliantAward && t.brilliancyWinnerAwardId === m.brilliantAward.id) {
         t.brilliancyWinnerAwardId = null;
         t.brilliancyWinnerId = null;
+        t.brilliancyPaid = false;
       }
       m.brilliantAward = null;
       if (m.moves.length > 0) {
@@ -1446,7 +1482,7 @@ export function applyTournamentAction(
       }
       m.gameNumber += 1;
       const isMultiGameSeries = Boolean(m.seriesBestOf && m.seriesBestOf > 1);
-      resetGameBoard(m, !isMultiGameSeries, action.armageddon);
+      resetGameBoard(m, !isMultiGameSeries, action.armageddon, t.defaultTimeControl);
       break;
     }
 
@@ -1557,10 +1593,11 @@ export function applyTournamentAction(
       if (m.brilliantAward && t.brilliancyWinnerAwardId === m.brilliantAward.id) {
         t.brilliancyWinnerAwardId = null;
         t.brilliancyWinnerId = null;
+        t.brilliancyPaid = false;
       }
       m.brilliantAward = null;
       m.integrityEvents = [];
-      resetGameBoard(m, false, false);
+      resetGameBoard(m, false, false, t.defaultTimeControl);
       break;
     }
 
@@ -1615,17 +1652,19 @@ export function applyTournamentAction(
       p.disciplineAt = nowMs;
 
       const banKey = emailToDocKey(p.email || p.id);
+      const existingBan = t.bans[banKey];
+      const alreadyBanned = existingBan?.status === 'banned' || p.disciplineStatus === 'banned';
       t.bans[banKey] = {
         id: banKey,
         email: p.email,
         uid: p.uid || null,
         playerId: p.id,
         playerName: p.name,
-        status: p.disciplineStatus || 'warned',
-        reason: msg,
+        status: alreadyBanned ? 'banned' : p.disciplineStatus || 'warned',
+        reason: alreadyBanned ? existingBan?.reason || p.disciplineReason || msg : msg,
         warningsCount: p.warningsCount,
-        issuedBy: normalizeEmail(actor?.email) || 'host',
-        issuedAt: nowMs,
+        issuedBy: normalizeEmail(actor?.email) || existingBan?.issuedBy || 'host',
+        issuedAt: existingBan?.issuedAt || nowMs,
         updatedAt: nowMs,
       };
 
@@ -1661,13 +1700,16 @@ export function applyTournamentAction(
     case 'SUSPEND_PLAYER': {
       const p = playersMap.get(action.playerId);
       if (!p) return { tournament: current, error: 'Player not found.' };
+      const banKey = emailToDocKey(p.email || p.id);
+      if (p.disciplineStatus === 'banned' || t.bans[banKey]?.status === 'banned') {
+        return { tournament: current, error: 'Player is already permanently banned.' };
+      }
       const reason = action.reason.trim() || 'Suspended pending Fair Play review.';
       p.disciplineStatus = 'suspended';
       p.disciplineReason = reason;
       p.disciplineAt = nowMs;
       p.suspicionScore = Math.max(p.suspicionScore || 0, 80);
 
-      const banKey = emailToDocKey(p.email || p.id);
       t.bans[banKey] = {
         id: banKey,
         email: p.email,
@@ -1719,6 +1761,7 @@ export function applyTournamentAction(
       p.eliminated = true;
       p.suspicionScore = 100;
 
+      const existingBan = t.bans[emailToDocKey(p.email || p.id)];
       const banRec: BanRecord = {
         id: emailToDocKey(p.email || p.id),
         email: normalizeEmail(p.email),
@@ -1728,8 +1771,8 @@ export function applyTournamentAction(
         status: 'banned',
         reason,
         warningsCount: p.warningsCount || 0,
-        issuedBy: normalizeEmail(actor?.email) || 'host',
-        issuedAt: nowMs,
+        issuedBy: normalizeEmail(actor?.email) || existingBan?.issuedBy || 'host',
+        issuedAt: existingBan?.issuedAt || nowMs,
         updatedAt: nowMs,
       };
       t.bans[banRec.id] = banRec;
@@ -1779,6 +1822,7 @@ export function applyTournamentAction(
       if (t.brilliancyWinnerId === p.id) {
         t.brilliancyWinnerId = null;
         t.brilliancyWinnerAwardId = null;
+        t.brilliancyPaid = false;
       }
       break;
     }
@@ -1844,6 +1888,7 @@ export function applyTournamentAction(
       if (m.brilliantAward && t.brilliancyWinnerAwardId === m.brilliantAward.id) {
         t.brilliancyWinnerAwardId = null;
         t.brilliancyWinnerId = null;
+        t.brilliancyPaid = false;
       }
       m.brilliantAward = null;
       break;

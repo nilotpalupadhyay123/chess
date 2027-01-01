@@ -112,6 +112,23 @@ export function App() {
   const [reviewPgn, setReviewPgn] = useState<{ pgn: string; white: string; black: string } | null>(null);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [showCloudModal, setShowCloudModal] = useState(false);
+  const [syncWarning, setSyncWarning] = useState<string | null>(null);
+  const syncWarningTimerRef = useRef<number | null>(null);
+
+  const flashSyncWarning = (msg: string) => {
+    setSyncWarning(msg);
+    if (syncWarningTimerRef.current !== null) window.clearTimeout(syncWarningTimerRef.current);
+    syncWarningTimerRef.current = window.setTimeout(() => {
+      syncWarningTimerRef.current = null;
+      setSyncWarning(null);
+    }, 6000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (syncWarningTimerRef.current !== null) window.clearTimeout(syncWarningTimerRef.current);
+    };
+  }, []);
 
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [reactions, setReactions] = useState<ReactionBurst[]>([]);
@@ -430,7 +447,7 @@ export function App() {
         playerId: identity.player?.id,
       };
       const prePlayer =
-        action.type === 'REMOVE_PLAYER' || action.type === 'REINSTATE_PLAYER'
+        action.type === 'REMOVE_PLAYER' || action.type === 'REINSTATE_PLAYER' || action.type === 'UPDATE_PLAYER'
           ? tournament?.players.find((x) => x.id === action.playerId)
           : undefined;
       const removedEmail = action.type === 'REMOVE_PLAYER' ? prePlayer?.email : undefined;
@@ -466,7 +483,10 @@ export function App() {
           if (p) {
             const persistedBan = committedTournament.bans?.[emailToDocKey(p.email || p.id)];
             if (persistedBan) {
-              persistBanToFirestore(persistedBan).catch(() => {});
+              const banRes = await persistBanToFirestore(persistedBan);
+              if (!banRes.ok) {
+                console.warn('Firestore ban mirror failed:', banRes.error);
+              }
             }
           }
           if (action.type === 'BAN_PLAYER') {
@@ -483,7 +503,16 @@ export function App() {
           syncRosterToFirestore(committedTournament.players).catch(() => {});
         } else if (action.type === 'REINSTATE_PLAYER') {
           const p = committedTournament.players.find((x) => x.id === action.playerId) || prePlayer;
-          if (p) removeBanFromFirestore(p.email, prevBanUid || p.uid).catch(() => {});
+          if (p) {
+            const rmBan = await removeBanFromFirestore(p.email, prevBanUid || p.uid);
+            if (!rmBan.ok) {
+              console.warn('Firestore ban delete failed:', rmBan.error);
+              return {
+                ...res,
+                warning: `Reinstated in RTDB, but Firestore ban delete failed: ${rmBan.error || 'Permission denied'}`,
+              };
+            }
+          }
           syncRosterToFirestore(committedTournament.players).catch(() => {});
         } else if (
           action.type === 'SYNC_SHEET_PLAYERS' ||
@@ -492,6 +521,20 @@ export function App() {
           action.type === 'TOGGLE_PLAYER_PAID' ||
           action.type === 'CONVERT_ALL_TO_FREE'
         ) {
+          if (action.type === 'UPDATE_PLAYER' && prePlayer) {
+            const updated = committedTournament.players.find((x) => x.id === action.playerId);
+            const oldKey = emailToDocKey(prePlayer.email);
+            const newKey = updated ? emailToDocKey(updated.email) : oldKey;
+            if (updated && oldKey && newKey && oldKey !== newKey) {
+              const rmOld = await removePlayerFromFirestoreRoster(prePlayer.email);
+              if (!rmOld.ok) console.warn('Old Firestore roster doc delete failed:', rmOld.error);
+              const migratedBan = committedTournament.bans?.[newKey];
+              if (migratedBan) {
+                await persistBanToFirestore(migratedBan).catch(() => {});
+                await removeBanFromFirestore(prePlayer.email, null).catch(() => {});
+              }
+            }
+          }
           syncRosterToFirestore(committedTournament.players).catch(() => {});
         } else if (action.type === 'REMOVE_PLAYER') {
           if (removedEmail) {
@@ -635,6 +678,7 @@ export function App() {
     const res = await saveFirestoreConfig(cleanPatch);
     if (!res.ok) {
       console.warn('Firestore config save failed:', res.error);
+      flashSyncWarning(`Saved locally, but Firestore config sync failed: ${res.error || 'Permission denied'}`);
     }
   };
 
@@ -1054,6 +1098,7 @@ export function App() {
                 match={resolvedMatch}
                 role={identity.role}
                 currentPlayerId={identity.player?.id}
+                engineLocked={engineLocked}
                 isFreeTournament={Boolean(effectiveConfig.isFreeTournament)}
                 hostId={hostClientIdRef.current}
                 themeId={themeId}
@@ -1231,6 +1276,21 @@ export function App() {
       )}
       {showCloudModal && (
         <CloudSetupModal activeMode={transport.mode} onClose={() => setShowCloudModal(false)} />
+      )}
+      {syncWarning && (
+        <div className="fixed bottom-16 right-4 z-50 max-w-sm rounded-xl border border-amber-400/40 bg-[#1e1a14]/95 px-4 py-2.5 text-xs font-semibold text-amber-200 shadow-2xl backdrop-blur md:bottom-4">
+          <div className="flex items-start justify-between gap-2">
+            <span>{syncWarning}</span>
+            <button
+              type="button"
+              onClick={() => setSyncWarning(null)}
+              className="cursor-pointer text-amber-300/80 hover:text-white"
+              aria-label="Dismiss warning"
+            >
+              ×
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );
