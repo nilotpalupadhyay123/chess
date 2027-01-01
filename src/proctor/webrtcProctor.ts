@@ -17,10 +17,11 @@ export function isDesktopProctorCapable(): boolean {
 }
 
 /**
- * STRICT Entire-Screen capture (capped to 854x480 @ 5-8fps to protect player laptops).
- * Immediately rejects & stops any single-tab ('browser') or single-window ('window') share!
+ * Screen capture (capped to 854x480 @ 5-8fps to protect player laptops).
+ * - Regular players (default): STRICT Entire-Screen only — immediately rejects & stops single-tab ('browser') or single-window ('window') share!
+ * - Authorized Host (`allowWindowOrTab: true`): allows sharing a single Window, Browser Tab, or Entire Screen while coordinating.
  */
-export async function requestScreenCapture(): Promise<{
+export async function requestScreenCapture(opts?: { allowWindowOrTab?: boolean }): Promise<{
   stream: MediaStream | null;
   displaySurface: DisplaySurfaceType;
   blockedNotMonitor: boolean;
@@ -34,14 +35,22 @@ export async function requestScreenCapture(): Promise<{
       error: 'Screen sharing is not supported in this browser. Use desktop Chrome, Edge, or Brave.',
     };
   }
+  const allowWindowOrTab = Boolean(opts?.allowWindowOrTab);
   try {
+    const videoConstraints: MediaTrackConstraints & { displaySurface?: string } = allowWindowOrTab
+      ? {
+          width: { ideal: 854, max: 854 },
+          height: { ideal: 480, max: 480 },
+          frameRate: { ideal: 6, max: 8 },
+        }
+      : {
+          displaySurface: 'monitor',
+          width: { ideal: 854, max: 854 },
+          height: { ideal: 480, max: 480 },
+          frameRate: { ideal: 6, max: 8 },
+        };
     const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: {
-        displaySurface: 'monitor',
-        width: { ideal: 854, max: 854 },
-        height: { ideal: 480, max: 480 },
-        frameRate: { ideal: 6, max: 8 },
-      } as MediaTrackConstraints,
+      video: videoConstraints,
       audio: false,
     });
     const track = stream.getVideoTracks()[0];
@@ -52,8 +61,8 @@ export async function requestScreenCapture(): Promise<{
         ? rawSurface
         : 'unknown';
 
-    // STRICT ENFORCEMENT: Anything other than 'monitor' is immediately stopped and blocked!
-    if (surface !== 'monitor') {
+    // STRICT ENFORCEMENT for non-host players: anything other than 'monitor' is immediately stopped and blocked!
+    if (!allowWindowOrTab && surface !== 'monitor') {
       stopStream(stream);
       return {
         stream: null,
@@ -72,7 +81,7 @@ export async function requestScreenCapture(): Promise<{
       frameRate: { max: 8 },
     }).catch(() => {});
 
-    return { stream, displaySurface: 'monitor', blockedNotMonitor: false };
+    return { stream, displaySurface: surface, blockedNotMonitor: false };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Screen share permission denied.';
     return { stream: null, displaySurface: 'unknown', blockedNotMonitor: false, error: msg };

@@ -11,6 +11,7 @@ import {
   uid,
 } from './bracket';
 import {
+  HOST_IGNORED_INTEGRITY_TYPES,
   computeStandingsAndPrizePool,
   formatTimeOddsLabel,
   getSuspicionDeltaForEvent,
@@ -2087,11 +2088,25 @@ export function applyTournamentAction(
       }
       const key = `${action.status.matchId}:${action.status.playerId}`;
       const prev = t.proctorStatuses[key];
-      t.proctorStatuses[key] = {
-        ...action.status,
-        warningMessage: action.status.warningMessage ?? prev?.warningMessage ?? null,
-        updatedAt: nowMs,
-      };
+      const targetPlayer = playersMap.get(action.status.playerId);
+      const targetIsHost = Boolean(targetPlayer && isHostEmail(targetPlayer.email, current));
+      t.proctorStatuses[key] = targetIsHost
+        ? {
+            ...action.status,
+            tabVisible: true,
+            tabSwitchCount: 0,
+            blurCount: 0,
+            totalAwayMs: 0,
+            suspicionPoints: 0,
+            blockedReason: null,
+            warningMessage: null,
+            updatedAt: nowMs,
+          }
+        : {
+            ...action.status,
+            warningMessage: action.status.warningMessage ?? prev?.warningMessage ?? null,
+            updatedAt: nowMs,
+          };
       break;
     }
 
@@ -2106,10 +2121,17 @@ export function applyTournamentAction(
       }
       const m = t.matches[action.event.matchId];
       if (!m) break;
-      const delta = action.event.suspicionDelta ?? getSuspicionDeltaForEvent(action.event.type);
+      const p = playersMap.get(action.event.playerId);
+      const targetIsHost = Boolean(p && isHostEmail(p.email, current));
+      // Never record tab-switch, alt-tab, blur, fullscreen-exit, or non-monitor share events for the Host!
+      if (targetIsHost && HOST_IGNORED_INTEGRITY_TYPES.has(action.event.type)) {
+        break;
+      }
+      const delta = targetIsHost
+        ? 0
+        : action.event.suspicionDelta ?? getSuspicionDeltaForEvent(action.event.type);
       const ev: IntegrityEvent = { ...action.event, suspicionDelta: delta, timestamp: nowMs };
       m.integrityEvents = [...m.integrityEvents.slice(-100), ev];
-      const p = playersMap.get(ev.playerId);
       if (p && delta > 0) {
         p.suspicionScore = (p.suspicionScore || 0) + delta;
       }

@@ -39,6 +39,7 @@ import {
 import {
   computePlayerTrust,
   computeStandingsAndPrizePool,
+  isHostPlayerEmail,
   suggestTimeOdds,
 } from '../chess/scoring';
 import { normalizeEmail } from '../config/tournamentConfig';
@@ -1165,7 +1166,13 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                     const key = `${m.id}:${pid}`;
                     const st = (tournament.proctorStatuses || {})[key];
                     const remote = remoteStreams[key];
-                    const trust = computePlayerTrust(p, allMatches, tournament.proctorStatuses || {});
+                    const trust = computePlayerTrust(
+                      p,
+                      allMatches,
+                      tournament.proctorStatuses || {},
+                      tournament.hostEmails
+                    );
+                    const pIsHost = isHostPlayerEmail(p.email, tournament.hostEmails);
                     return (
                       <div
                         key={pid}
@@ -1186,7 +1193,9 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                                 {!isFree && <EntryTierBadge tier={p.entryTier} compact />}
                               </div>
                               <div className="font-mono-tabular text-[10px] text-slate-400">
-                                Screen: {st?.screenActive ? st.displaySurface : 'OFF'} • Cam: {st?.cameraActive ? 'ON' : 'OFF'} • Tabs: {st?.tabSwitchCount || 0}
+                                {pIsHost
+                                  ? `Host • Screen: ${st?.screenActive ? st.displaySurface : 'OFF'} • Cam: ${st?.cameraActive ? 'ON' : 'OFF'}`
+                                  : `Screen: ${st?.screenActive ? st.displaySurface : 'OFF'} • Cam: ${st?.cameraActive ? 'ON' : 'OFF'} • Tabs: ${st?.tabSwitchCount || 0}`}
                               </div>
                             </div>
                           </div>
@@ -1218,7 +1227,13 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                           ) : (
                             <div className="flex h-full flex-col items-center justify-center gap-1 text-[11px] text-slate-500">
                               <MonitorUp className="h-5 w-5 opacity-50" />
-                              <span>{st?.screenActive ? 'Connecting WebRTC...' : 'Awaiting Entire Screen share'}</span>
+                              <span>
+                                {st?.screenActive
+                                  ? 'Connecting WebRTC...'
+                                  : pIsHost
+                                  ? 'Awaiting Window / Tab / Screen share (Host)'
+                                  : 'Awaiting Entire Screen share'}
+                              </span>
                             </div>
                           )}
                           {remote?.camera && (

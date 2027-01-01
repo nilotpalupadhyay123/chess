@@ -19,7 +19,7 @@ import {
   applyTournamentAction,
 } from '../chess/actions';
 import { uid } from '../chess/bracket';
-import { getSuspicionDeltaForEvent } from '../chess/scoring';
+import { HOST_IGNORED_INTEGRITY_TYPES, getSuspicionDeltaForEvent } from '../chess/scoring';
 import {
   getModePreference,
   getSavedFirebaseConfig,
@@ -503,12 +503,26 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
             }
           }
           const key = `${action.status.matchId}:${action.status.playerId}`;
-          const payload: Record<string, unknown> = {
-            ...action.status,
-            updatedAt: nowMs,
-          };
+          const targetPlayer = cachedT?.players?.find((p) => p.id === action.status.playerId);
+          const targetIsHost = Boolean(cachedT && targetPlayer && isHostEmail(targetPlayer.email, cachedT));
+          const payload: Record<string, unknown> = targetIsHost
+            ? {
+                ...action.status,
+                tabVisible: true,
+                tabSwitchCount: 0,
+                blurCount: 0,
+                totalAwayMs: 0,
+                suspicionPoints: 0,
+                blockedReason: null,
+                warningMessage: null,
+                updatedAt: nowMs,
+              }
+            : {
+                ...action.status,
+                updatedAt: nowMs,
+              };
           // Preserve Host warningMessage on player heartbeats by omitting undefined/null unless explicitly issued
-          if (action.status.warningMessage === undefined) {
+          if (!targetIsHost && action.status.warningMessage === undefined) {
             delete payload.warningMessage;
           }
           await withTimeout(
@@ -532,9 +546,17 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
               return { ok: false, error: 'Not authorized to log events for this player.' };
             }
           }
+          const targetPlayer = cachedT?.players?.find((p) => p.id === action.event.playerId);
+          const targetIsHost = Boolean(cachedT && targetPlayer && isHostEmail(targetPlayer.email, cachedT));
+          // Drop Host tab-switch / alt-tab / blur / fullscreen-exit / non-monitor events completely — never write to RTDB!
+          if (targetIsHost && HOST_IGNORED_INTEGRITY_TYPES.has(action.event.type)) {
+            return { ok: true };
+          }
           const ev = stripUndefined({
             ...action.event,
-            suspicionDelta: action.event.suspicionDelta ?? getSuspicionDeltaForEvent(action.event.type),
+            suspicionDelta: targetIsHost
+              ? 0
+              : action.event.suspicionDelta ?? getSuspicionDeltaForEvent(action.event.type),
             timestamp: nowMs,
           });
           await withTimeout(

@@ -42,7 +42,11 @@ import {
 } from '../chess/bracket';
 import { detectOpening } from '../chess/openings';
 import { buildCleanMatchPgn, downloadTextFile, getMatchPgnFilename } from '../chess/pgnExport';
-import { computePlayerTrust } from '../chess/scoring';
+import {
+  HOST_IGNORED_INTEGRITY_TYPES,
+  computePlayerTrust,
+  isHostPlayerEmail,
+} from '../chess/scoring';
 import {
   isSoundMuted,
   playAlertSound,
@@ -212,7 +216,23 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const [suspicionLocal, setSuspicionLocal] = useState(0);
 
   const matchMoves = useMemo(() => match.moves || [], [match.moves]);
-  const matchIntegrityEvents = match.integrityEvents || [];
+  const hostPlayerIds = useMemo(
+    () =>
+      new Set(
+        (tournament.players || [])
+          .filter((p) => isHostPlayerEmail(p.email, tournament.hostEmails))
+          .map((p) => p.id)
+      ),
+    [tournament.players, tournament.hostEmails]
+  );
+  // Hide Host tab-switch / alt-tab / blur / fullscreen-exit / non-monitor events from everyone (including the Host)
+  const matchIntegrityEvents = useMemo(
+    () =>
+      (match.integrityEvents || []).filter(
+        (ev) => !(hostPlayerIds.has(ev.playerId) && HOST_IGNORED_INTEGRITY_TYPES.has(ev.type))
+      ),
+    [match.integrityEvents, hostPlayerIds]
+  );
   const proctorStatusesMap = tournament.proctorStatuses || {};
 
   const premovesRef = useRef<QueuedPremove[]>(premoves);
@@ -254,14 +274,15 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const needsScreen =
     isActiveParticipant && (match.proctorPolicy === 'strict' || match.proctorPolicy === 'screen-only');
   const needsCamera = isActiveParticipant && match.proctorPolicy === 'strict';
+  const hasLiveScreenTrack = Boolean(
+    screenStream && screenStream.getVideoTracks().some((t) => t.readyState === 'live')
+  );
   const screenOk =
-    !needsScreen ||
-    (displaySurface === 'monitor' &&
-      Boolean(screenStream && screenStream.getVideoTracks().some((t) => t.readyState === 'live')));
+    !needsScreen || (hasLiveScreenTrack && (isHost || displaySurface === 'monitor'));
   const cameraOk =
     !needsCamera ||
     Boolean(cameraStream && cameraStream.getVideoTracks().some((t) => t.readyState === 'live'));
-  const proctorReady = screenOk && cameraOk && !blockedNotMonitor;
+  const proctorReady = screenOk && cameraOk && (isHost || !blockedNotMonitor);
 
   const myProctorStatus: ProctorStatus | undefined = myId
     ? (tournament.proctorStatuses || {})[`${match.id}:${myId}`]
@@ -287,16 +308,16 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const whiteTrust = useMemo(
     () =>
       whitePlayer
-        ? computePlayerTrust(whitePlayer, allMatches, tournament.proctorStatuses || {})
+        ? computePlayerTrust(whitePlayer, allMatches, tournament.proctorStatuses || {}, tournament.hostEmails)
         : null,
-    [whitePlayer, allMatches, tournament.proctorStatuses]
+    [whitePlayer, allMatches, tournament.proctorStatuses, tournament.hostEmails]
   );
   const blackTrust = useMemo(
     () =>
       blackPlayer
-        ? computePlayerTrust(blackPlayer, allMatches, tournament.proctorStatuses || {})
+        ? computePlayerTrust(blackPlayer, allMatches, tournament.proctorStatuses || {}, tournament.hostEmails)
         : null,
-    [blackPlayer, allMatches, tournament.proctorStatuses]
+    [blackPlayer, allMatches, tournament.proctorStatuses, tournament.hostEmails]
   );
 
   useEffect(() => {
@@ -419,14 +440,14 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     prevPlyRef.current = matchMoves.length;
   }, [matchMoves.length, match.status, matchMoves]);
 
-  // Host warning alert sound
+  // Host warning alert sound (never triggers for Host account)
   const prevWarningRef = useRef<string | null | undefined>(null);
   useEffect(() => {
-    if (myProctorStatus?.warningMessage && myProctorStatus.warningMessage !== prevWarningRef.current) {
+    if (!isHost && myProctorStatus?.warningMessage && myProctorStatus.warningMessage !== prevWarningRef.current) {
       playAlertSound();
     }
     prevWarningRef.current = myProctorStatus?.warningMessage;
-  }, [myProctorStatus?.warningMessage]);
+  }, [isHost, myProctorStatus?.warningMessage]);
 
   // Execute queued premoves (guarded per FEN so async RTDB writes never race/drop pm2)
   useEffect(() => {
@@ -628,24 +649,44 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
 
   const pushProctorStatus = (overrides?: Partial<ProctorStatus>) => {
     if (!isActiveParticipant || !myId) return;
-    const status: ProctorStatus = {
-      playerId: myId,
-      matchId: match.id,
-      screenActive: Boolean(screenStreamRef.current?.getVideoTracks().some((t) => t.readyState === 'live')),
-      displaySurface: displaySurfaceRef.current,
-      cameraActive: Boolean(cameraStreamRef.current?.getVideoTracks().some((t) => t.readyState === 'live')),
-      tabVisible: !document.hidden,
-      fullscreen: Boolean(document.fullscreenElement),
-      tabSwitchCount: tabSwitchCountRef.current,
-      blurCount: blurCountRef.current,
-      totalAwayMs: totalAwayMsRef.current,
-      suspicionPoints: suspicionRef.current,
-      ready: myReadyRef.current,
-      updatedAt: Date.now(),
-      online: true,
-      blockedReason: blockedNotMonitorRef.current ? 'Entire screen required — single tab/window blocked.' : null,
-      ...overrides,
-    };
+    const status: ProctorStatus = isHost
+      ? {
+          playerId: myId,
+          matchId: match.id,
+          screenActive: Boolean(screenStreamRef.current?.getVideoTracks().some((t) => t.readyState === 'live')),
+          displaySurface: displaySurfaceRef.current,
+          cameraActive: Boolean(cameraStreamRef.current?.getVideoTracks().some((t) => t.readyState === 'live')),
+          tabVisible: true,
+          fullscreen: Boolean(document.fullscreenElement),
+          tabSwitchCount: 0,
+          blurCount: 0,
+          totalAwayMs: 0,
+          suspicionPoints: 0,
+          ready: myReadyRef.current,
+          updatedAt: Date.now(),
+          online: true,
+          blockedReason: null,
+          warningMessage: null,
+          ...overrides,
+        }
+      : {
+          playerId: myId,
+          matchId: match.id,
+          screenActive: Boolean(screenStreamRef.current?.getVideoTracks().some((t) => t.readyState === 'live')),
+          displaySurface: displaySurfaceRef.current,
+          cameraActive: Boolean(cameraStreamRef.current?.getVideoTracks().some((t) => t.readyState === 'live')),
+          tabVisible: !document.hidden,
+          fullscreen: Boolean(document.fullscreenElement),
+          tabSwitchCount: tabSwitchCountRef.current,
+          blurCount: blurCountRef.current,
+          totalAwayMs: totalAwayMsRef.current,
+          suspicionPoints: suspicionRef.current,
+          ready: myReadyRef.current,
+          updatedAt: Date.now(),
+          online: true,
+          blockedReason: blockedNotMonitorRef.current ? 'Entire screen required — single tab/window blocked.' : null,
+          ...overrides,
+        };
     dispatch({ type: 'UPDATE_PROCTOR_STATUS', status });
   };
 
@@ -657,9 +698,9 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isActiveParticipant, myId, match.id, match.status, screenStream, cameraStream, displaySurface, blockedNotMonitor]);
 
-  // Browser telemetry (tab switches, blur, fullscreen exit)
+  // Browser telemetry (tab switches, blur, fullscreen exit) — completely disabled for the Host!
   useEffect(() => {
-    if (!isActiveParticipant || !myId || match.status !== 'live') return;
+    if (!isActiveParticipant || !myId || match.status !== 'live' || isHost) return;
 
     const logEv = (
       type: 'tab_hidden' | 'tab_visible' | 'window_blur' | 'fullscreen_exit',
@@ -736,7 +777,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       document.removeEventListener('fullscreenchange', onFs);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isActiveParticipant, myId, match.id, match.status]);
+  }, [isActiveParticipant, myId, match.id, match.status, isHost]);
 
   // Spectator/Host-only Stockfish Eval (NEVER runs for active participants or players with another live match!)
   useEffect(() => {
@@ -762,13 +803,13 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     };
   }, [evalLocked, spectatorEvalOn, match.fen, viewPly, match.moves]);
 
-  // STRICT Entire-Screen Share handler
+  // Screen Share handler (Strict Entire-Screen for regular players; Window / Tab / Screen allowed ONLY for Host)
   const handleEnableScreen = async () => {
     setProctorError('');
     setBlockedNotMonitor(false);
-    const res = await requestScreenCapture();
+    const res = await requestScreenCapture({ allowWindowOrTab: isHost });
 
-    if (res.blockedNotMonitor) {
+    if (!isHost && res.blockedNotMonitor) {
       // Stream already stopped inside requestScreenCapture!
       stopStream(screenStream);
       setScreenStream(null);
@@ -815,13 +856,16 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     }
 
     if (!res.stream) {
-      setProctorError(res.error || 'Could not start Entire Screen share.');
+      setProctorError(
+        res.error || (isHost ? 'Could not start screen share.' : 'Could not start Entire Screen share.')
+      );
       return;
     }
 
+    const activeSurface = isHost ? res.displaySurface : 'monitor';
     stopStream(screenStream);
     setScreenStream(res.stream);
-    setDisplaySurface('monitor');
+    setDisplaySurface(activeSurface);
     setBlockedNotMonitor(false);
 
     const track = res.stream.getVideoTracks()[0];
@@ -829,6 +873,20 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       track.onended = () => {
         setScreenStream(null);
         setDisplaySurface('unknown');
+        if (isHost) {
+          // Host can switch shared windows/tabs freely without alerts, suspicion points, or logs
+          if (myId) {
+            if (needsScreen && matchStatusRef.current !== 'live') {
+              dispatch({ type: 'PLAYER_READY', matchId: match.id, playerId: myId, ready: false });
+            }
+            pushProctorStatus({
+              screenActive: false,
+              displaySurface: 'unknown',
+              ...(needsScreen && matchStatusRef.current !== 'live' ? { ready: false } : {}),
+            });
+          }
+          return;
+        }
         playAlertSound();
         if (myId) {
           setSuspicionLocal((s) => s + 30);
@@ -867,7 +925,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       };
     }
 
-    pushProctorStatus({ screenActive: true, displaySurface: 'monitor', blockedReason: null });
+    pushProctorStatus({ screenActive: true, displaySurface: activeSurface, blockedReason: null });
   };
 
   const handleEnableCamera = async () => {
@@ -883,6 +941,18 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     if (track) {
       track.onended = () => {
         setCameraStream(null);
+        if (isHost) {
+          if (myId) {
+            if (needsCamera && matchStatusRef.current !== 'live') {
+              dispatch({ type: 'PLAYER_READY', matchId: match.id, playerId: myId, ready: false });
+            }
+            pushProctorStatus({
+              cameraActive: false,
+              ...(needsCamera && matchStatusRef.current !== 'live' ? { ready: false } : {}),
+            });
+          }
+          return;
+        }
         if (myId) {
           setSuspicionLocal((s) => s + 20);
           dispatch({
@@ -1104,7 +1174,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                   {trust && <TrustBadge trust={trust} />}
                 </>
               )}
-              {pStatus?.screenActive && pStatus.displaySurface === 'monitor' && (
+              {pStatus?.screenActive && player && (hostPlayerIds.has(player.id) || pStatus.displaySurface === 'monitor') && (
                 <MonitorUp className="h-3.5 w-3.5 text-emerald-400" />
               )}
               {pStatus?.cameraActive && <Camera className="h-3.5 w-3.5 text-emerald-400" />}
@@ -1626,8 +1696,8 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
         );
       })()}
 
-      {/* Bold Red Entire-Screen Blocked Alert */}
-      {isActiveParticipant && blockedNotMonitor && (
+      {/* Bold Red Entire-Screen Blocked Alert (non-host players only) */}
+      {isActiveParticipant && !isHost && blockedNotMonitor && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-red-500 bg-red-950/70 px-4 py-3 text-xs font-extrabold text-red-100 shadow-lg">
           <div className="flex items-center gap-2.5">
             <ShieldAlert className="h-5 w-5 shrink-0 text-red-400" />
@@ -1641,8 +1711,8 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
         </div>
       )}
 
-      {/* Host Warning Banner */}
-      {isActiveParticipant && myProctorStatus?.warningMessage && (
+      {/* Host Warning Banner (never shown for Host account) */}
+      {isActiveParticipant && !isHost && myProctorStatus?.warningMessage && (
         <div className="flex items-center gap-2.5 rounded-xl border border-red-500/60 bg-red-500/15 px-4 py-2.5 text-xs font-bold text-red-200">
           <ShieldAlert className="h-4 w-4 shrink-0 text-red-400" />
           <span>HOST WARNING: {myProctorStatus.warningMessage}</span>
@@ -1650,20 +1720,22 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       )}
 
       {/* Mid-Match Proctor Dropped Banner */}
-      {isActiveParticipant && match.status !== 'finished' && match.status !== 'pending' && (!screenOk || !cameraOk) && !blockedNotMonitor && (
+      {isActiveParticipant && match.status !== 'finished' && match.status !== 'pending' && (!screenOk || !cameraOk) && (isHost || !blockedNotMonitor) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/60 bg-amber-500/15 px-4 py-2.5 text-xs font-bold text-amber-100">
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
             <span>
-              {!screenOk ? 'Entire Screen share inactive. ' : ''}
+              {!screenOk ? (isHost ? 'Screen share inactive. ' : 'Entire Screen share inactive. ') : ''}
               {!cameraOk ? 'Webcam inactive. ' : ''}
-              Enable both to maintain Fair Play compliance.
+              {isHost
+                ? 'Re-share a window, tab, or screen and webcam whenever ready.'
+                : 'Enable both to maintain Fair Play compliance.'}
             </span>
           </div>
           <div className="flex gap-2">
             {!screenOk && (
               <button type="button" onClick={handleEnableScreen} className="btn-chess-primary px-3 py-1 text-xs">
-                Share Entire Screen
+                {isHost ? 'Share Window / Tab' : 'Share Entire Screen'}
               </button>
             )}
             {!cameraOk && (
@@ -1812,22 +1884,30 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
 
                     <p className="mb-3 text-xs leading-relaxed text-slate-300">
                       {needsScreen
-                        ? 'You must share your ENTIRE SCREEN (not a tab or window) and keep your Webcam active. Bandwidth is capped (480p@6fps screen, 240p@10fps cam) so your laptop stays fast.'
+                        ? isHost
+                          ? 'Host Mode: You can share a single Window or Browser Tab (or Entire Screen) plus your Webcam. Tab-switching, Alt-Tab, and fullscreen warnings are completely disabled and never recorded for the Host.'
+                          : 'You must share your ENTIRE SCREEN (not a tab or window) and keep your Webcam active. Bandwidth is capped (480p@6fps screen, 240p@10fps cam) so your laptop stays fast.'
                         : 'Honor System enabled for this match.'}
                     </p>
 
                     <div className="space-y-2">
                       {needsScreen && (
-                        <div className={`flex items-center justify-between gap-2 rounded-xl border p-3 ${blockedNotMonitor ? 'border-red-500 bg-red-950/50' : 'border-white/10 bg-[#131720]'}`}>
+                        <div className={`flex items-center justify-between gap-2 rounded-xl border p-3 ${!isHost && blockedNotMonitor ? 'border-red-500 bg-red-950/50' : 'border-white/10 bg-[#131720]'}`}>
                           <div className="flex items-center gap-2.5">
-                            <MonitorUp className={`h-5 w-5 ${screenOk ? 'text-emerald-400' : blockedNotMonitor ? 'text-red-400' : 'text-slate-400'}`} />
+                            <MonitorUp className={`h-5 w-5 ${screenOk ? 'text-emerald-400' : !isHost && blockedNotMonitor ? 'text-red-400' : 'text-slate-400'}`} />
                             <div>
-                              <div className="text-xs font-bold text-white">Entire Screen Only</div>
+                              <div className="text-xs font-bold text-white">
+                                {isHost ? 'Window / Tab / Screen (Host)' : 'Entire Screen Only'}
+                              </div>
                               <div className="text-[10px] text-slate-400">
                                 {screenOk
-                                  ? 'Full monitor verified'
-                                  : blockedNotMonitor
+                                  ? isHost
+                                    ? `Sharing ${displaySurface === 'browser' ? 'tab' : displaySurface === 'window' ? 'single window' : 'screen'} (Host)`
+                                    : 'Full monitor verified'
+                                  : !isHost && blockedNotMonitor
                                   ? 'BLOCKED — pick "Entire Screen" tab'
+                                  : isHost
+                                  ? 'Select a single Window, Tab, or Screen'
                                   : 'Select "Entire Screen" when prompted'}
                               </div>
                             </div>
@@ -1837,7 +1917,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                             onClick={handleEnableScreen}
                             className={screenOk ? 'btn-chess-secondary px-3 py-1.5 text-xs' : 'btn-chess-primary px-3 py-1.5 text-xs'}
                           >
-                            {screenOk ? 'Re-share' : 'Share Screen'}
+                            {screenOk ? 'Re-share' : isHost ? 'Share Window / Tab' : 'Share Screen'}
                           </button>
                         </div>
                       )}
@@ -2248,6 +2328,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                   .filter((x) => x.p)
                   .map(({ p, trust }) => {
                     const st = proctorStatusesMap[`${match.id}:${p!.id}`];
+                    const pIsHost = hostPlayerIds.has(p!.id);
                     return (
                       <div key={p!.id} className="mb-2 space-y-1 border-b border-white/5 pb-2 last:mb-0 last:border-0 last:pb-0">
                         <div className="flex items-center justify-between gap-2">
@@ -2255,13 +2336,17 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                           {trust && <TrustBadge trust={trust} showScore />}
                         </div>
                         <div className="flex flex-wrap items-center gap-3 font-mono-tabular text-[10px] text-slate-400">
-                          <span className={st?.screenActive && st.displaySurface === 'monitor' ? 'text-emerald-400' : 'text-red-400'}>
+                          <span className={st?.screenActive && (pIsHost || st.displaySurface === 'monitor') ? 'text-emerald-400' : 'text-red-400'}>
                             Screen: {st?.screenActive ? st.displaySurface : 'OFF'}
                           </span>
                           <span className={st?.cameraActive ? 'text-emerald-400' : 'text-slate-500'}>
                             Cam: {st?.cameraActive ? 'ON' : 'OFF'}
                           </span>
-                          <span>Tabs: {st?.tabSwitchCount || 0}</span>
+                          {pIsHost ? (
+                            <span className="text-emerald-300/90">Host (tab tracking off)</span>
+                          ) : (
+                            <span>Tabs: {st?.tabSwitchCount || 0}</span>
+                          )}
                         </div>
                       </div>
                     );

@@ -217,10 +217,28 @@ export function getSuspicionDeltaForEvent(type: IntegrityEvent['type']): number 
   }
 }
 
+export const HOST_IGNORED_INTEGRITY_TYPES = new Set<IntegrityEvent['type']>([
+  'tab_hidden',
+  'tab_visible',
+  'window_blur',
+  'fullscreen_exit',
+  'screen_not_monitor',
+]);
+
+export function isHostPlayerEmail(
+  email: string | null | undefined,
+  hostEmails?: string[]
+): boolean {
+  const norm = (email || '').trim().toLowerCase();
+  if (!norm || !hostEmails?.length) return false;
+  return hostEmails.some((h) => (h || '').trim().toLowerCase() === norm);
+}
+
 export function computePlayerTrust(
   player: Player,
   allMatches: MatchGame[],
-  proctorStatuses: Record<string, ProctorStatus>
+  proctorStatuses: Record<string, ProctorStatus>,
+  hostEmails?: string[]
 ): TrustAssessment {
   if (player.disciplineStatus === 'banned') {
     return { level: 'red', label: 'BANNED', score: 100, issues: [player.disciplineReason || 'Disqualified'] };
@@ -230,6 +248,10 @@ export function computePlayerTrust(
   }
   if (player.disciplineStatus === 'withdrawn') {
     return { level: 'green', label: 'Withdrawn', score: player.suspicionScore || 0, issues: [player.disciplineReason || 'Withdrew from tournament'] };
+  }
+  // Tournament Host coordinates matches across tabs/windows and must never be auto-flagged for proctor/tab events
+  if (isHostPlayerEmail(player.email, hostEmails)) {
+    return { level: 'green', label: 'Verified', score: 0, issues: [] };
   }
 
   let score = player.suspicionScore || 0;
@@ -390,7 +412,12 @@ export function computeStandingsAndPrizePool(tournament: Tournament): {
     const isWithdrawn = !isDQ && isPlayerWithdrawn(p);
     const isSuspended = !isDQ && !isWithdrawn && p.disciplineStatus === 'suspended';
     const totalPoints = Number((isDQ ? 0 : st.leaguePoints).toFixed(2));
-    const trust = computePlayerTrust(p, allMatches, tournament.proctorStatuses || {});
+    const trust = computePlayerTrust(
+      p,
+      allMatches,
+      tournament.proctorStatuses || {},
+      tournament.hostEmails
+    );
     return {
       rank: 0,
       paidRank: null,
