@@ -6,6 +6,7 @@ import {
   ChevronsLeft,
   ChevronsRight,
   ClipboardPaste,
+  Clock,
   Copy,
   Cpu,
   Download,
@@ -22,10 +23,13 @@ import {
 import {
   CLASSIFICATION_META,
   EngineLine,
+  ReviewProgressEta,
   StockfishClient,
   StockfishVariant,
   cpToWinPct,
+  estimateGameReviewMs,
   formatEvalScore,
+  formatReviewDuration,
   runGameReview,
 } from '../analysis/stockfishReview';
 import { START_FEN } from '../chess/bracket';
@@ -139,7 +143,10 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     loadedMb?: string;
     totalMb?: string;
     isDownload?: boolean;
+    eta?: ReviewProgressEta;
+    updatedAt?: number;
   }>({ cur: 0, total: 1, msg: '' });
+  const [clockTick, setClockTick] = useState(0);
   const [error, setError] = useState('');
   const [plyIndex, setPlyIndex] = useState<number>(-1); // -1 = start, 0..N-1 = move index
   const [copiedPgn, setCopiedPgn] = useState(false);
@@ -439,6 +446,37 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     jumpToGamePly(indices[nextPtr]);
   };
 
+  const preRunEstimateMs = useMemo(
+    () => estimateGameReviewMs(rawGameMoves.length + 1, depth, engineVariant),
+    [rawGameMoves.length, depth, engineVariant]
+  );
+
+  // Smooth 500ms tick during analysis so Elapsed counts up & Remaining ETA counts down continuously
+  useEffect(() => {
+    if (!loading || progress.isDownload) return;
+    const id = window.setInterval(() => setClockTick((t) => t + 1), 500);
+    return () => window.clearInterval(id);
+  }, [loading, progress.isDownload]);
+
+  const liveTiming = useMemo(() => {
+    void clockTick;
+    if (!progress.eta || progress.isDownload) return null;
+    const sinceUpdate = progress.updatedAt ? Math.max(0, Date.now() - progress.updatedAt) : 0;
+    const elapsedMs = progress.eta.elapsedMs + sinceUpdate;
+    const remainingMs = Math.max(0, progress.eta.remainingMs - sinceUpdate);
+    const totalMs = Math.max(elapsedMs + remainingMs, progress.eta.estimatedTotalMs, 1);
+    const timePct = Math.max(0, Math.min(100, (elapsedMs / totalMs) * 100));
+    return {
+      elapsedMs,
+      remainingMs,
+      totalMs,
+      timePct,
+      avgMsPerPos: progress.eta.avgMsPerPos,
+      completed: progress.eta.completed,
+      total: progress.eta.total,
+    };
+  }, [progress.eta, progress.isDownload, progress.updatedAt, clockTick]);
+
   const startAnalysis = async () => {
     abortRef.current?.abort();
     const ctrl = new AbortController();
@@ -448,6 +486,22 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     setError('');
     setReport(null);
     setPlyIndex(-1);
+    const estTotal = estimateGameReviewMs(rawGameMoves.length + 1, depth, engineVariant);
+    setProgress({
+      cur: 0,
+      total: Math.max(1, rawGameMoves.length + 1),
+      msg: 'Starting Stockfish 19...',
+      isDownload: false,
+      eta: {
+        elapsedMs: 0,
+        remainingMs: estTotal,
+        estimatedTotalMs: estTotal,
+        avgMsPerPos: estTotal / Math.max(1, rawGameMoves.length + 1),
+        completed: 0,
+        total: Math.max(1, rawGameMoves.length + 1),
+      },
+      updatedAt: Date.now(),
+    });
 
     try {
       const res = await runGameReview({
@@ -457,11 +511,11 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
         depth,
         variant: engineVariant,
         signal: ctrl.signal,
-        onProgress: (cur, total, msg) =>
+        onProgress: (cur, total, msg, eta) =>
           setProgress((prev) =>
             msg.startsWith('Downloading Stockfish 19 Full NNUE')
               ? { ...prev, cur, total, msg, isDownload: true }
-              : { cur, total, msg, isDownload: false }
+              : { cur, total, msg, isDownload: false, eta: eta ?? prev.eta, updatedAt: Date.now() }
           ),
         onDownloadProgress: (dl) =>
           setProgress({
@@ -657,7 +711,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <select
             value={depth}
             onChange={(e) => setDepth(Number(e.target.value))}
@@ -671,6 +725,14 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
             <option value={18}>Ultra (Depth 18)</option>
             <option value={20}>Grandmaster (Depth 20)</option>
           </select>
+
+          <span
+            className="font-mono-tabular inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#1d1b18] px-2.5 py-1.5 text-[11px] font-semibold text-[#d6d2c9]"
+            title={`Estimated time to review ${rawGameMoves.length + 1} positions at Depth ${depth} (${engineVariant === 'full' ? 'Full NNUE — excludes first-time download' : 'Lite WASM'})`}
+          >
+            <Clock className="h-3.5 w-3.5 text-[#a9da78]" />
+            Est. ~{formatReviewDuration(preRunEstimateMs)}
+          </span>
 
           <button
             type="button"
@@ -971,6 +1033,47 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                   <>{Math.round((progress.cur / Math.max(1, progress.total)) * 100)}% complete</>
                 )}
               </div>
+
+              {liveTiming && (
+                <div className="mt-4 w-full max-w-xs rounded-xl border border-white/10 bg-[#1d1b18] p-3 text-left">
+                  <div className="flex items-center justify-between text-[11px] font-bold">
+                    <span className="flex items-center gap-1.5 text-[#d6d2c9]">
+                      <Clock className="h-3.5 w-3.5 text-[#a9da78]" />
+                      Estimated Time Meter
+                    </span>
+                    <span className="font-mono-tabular text-[#a9da78]">
+                      {liveTiming.remainingMs > 0
+                        ? `~${formatReviewDuration(liveTiming.remainingMs)} left`
+                        : 'Finishing...'}
+                    </span>
+                  </div>
+                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[#12110f]">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-[#81b64c] via-[#a9da78] to-emerald-400 transition-all duration-300"
+                      style={{ width: `${liveTiming.timePct}%` }}
+                    />
+                  </div>
+                  <div className="mt-2 grid grid-cols-3 gap-1 text-center font-mono-tabular text-[10px]">
+                    <div className="rounded bg-[#262421] px-1.5 py-1">
+                      <div className="text-[#8b877f]">Elapsed</div>
+                      <div className="font-bold text-white">{formatReviewDuration(liveTiming.elapsedMs)}</div>
+                    </div>
+                    <div className="rounded bg-[#262421] px-1.5 py-1">
+                      <div className="text-[#8b877f]">Est. Total</div>
+                      <div className="font-bold text-white">~{formatReviewDuration(liveTiming.totalMs)}</div>
+                    </div>
+                    <div className="rounded bg-[#262421] px-1.5 py-1">
+                      <div className="text-[#8b877f]">Speed</div>
+                      <div className="font-bold text-[#a9da78]">
+                        {(liveTiming.avgMsPerPos / 1000).toFixed(1)}s/pos
+                      </div>
+                    </div>
+                  </div>
+                  <div className="mt-1.5 text-center text-[10px] text-[#8b877f]">
+                    Position {liveTiming.completed} / {liveTiming.total} • Adapts live to your device speed
+                  </div>
+                </div>
+              )}
               <button
                 type="button"
                 onClick={() => {

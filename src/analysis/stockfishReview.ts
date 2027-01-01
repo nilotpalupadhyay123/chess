@@ -418,8 +418,9 @@ function detectMaterialSacrifice(opts: {
     }
   }
 
-  // True piece sacrifice = offering >= 2 points net (e.g. B/N for pawn, R for minor, Q for R/N/free)
-  if (worstDelta <= -2) {
+  // True piece sacrifice = offering >= 1 point net with a minor/major piece
+  // (e.g. B/N for 2 pawns like 8... Nxg4 or 10. Nxb5, R for minor + pawn, Q for R + minor, or larger sacrifices).
+  if (worstDelta <= -1) {
     return {
       sacrificed: true,
       netSacrificedValue: Math.abs(worstDelta),
@@ -475,6 +476,47 @@ export function getMoveTimeForDepth(depth: number): number {
   if (depth <= 15) return 2800;
   if (depth <= 18) return 6000;
   return 13_000; // Depth 19–20
+}
+
+export function formatReviewDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s';
+  const totalSec = Math.ceil(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins < 60) return `${mins}m ${secs.toString().padStart(2, '0')}s`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hrs}h ${remMins}m`;
+}
+
+/**
+ * Estimates wall-clock review time (ms) before analysis starts, given total positions
+ * (ply count + 1), depth, and engine variant.
+ */
+export function estimateGameReviewMs(
+  positionCount: number,
+  depth: number,
+  variant: StockfishVariant = 'lite'
+): number {
+  const safeCount = Math.max(0, positionCount);
+  if (safeCount === 0) return 0;
+  const maxMoveMs = getMoveTimeForDepth(depth);
+  // Real browser runs frequently hit target depth before moveTimeMs on lower depths
+  const depthFactor =
+    depth <= 8 ? 0.55 : depth <= 10 ? 0.65 : depth <= 12 ? 0.78 : depth <= 15 ? 0.9 : 0.98;
+  const variantFactor = variant === 'full' ? 1.1 : 1.0;
+  const startupMs = variant === 'full' ? 2500 : 800;
+  return Math.round(startupMs + safeCount * maxMoveMs * depthFactor * variantFactor);
+}
+
+export interface ReviewProgressEta {
+  elapsedMs: number;
+  remainingMs: number;
+  estimatedTotalMs: number;
+  avgMsPerPos: number;
+  completed: number;
+  total: number;
 }
 
 /**
@@ -889,9 +931,9 @@ function classifyMove(opts: {
 }): MoveClassification {
   if (opts.isBook) return 'book';
 
-  // Brilliant (!!): genuine piece sacrifice (>= 2 pts offered) that is #1/near-#1 best (<= 2.5% win loss),
-  // avoids becoming worse (eval >= -15cp or forced mate), and isn't a trivial throwaway when already +10 winning
-  // (unless it forces checkmate!).
+  // Brilliant (!!): genuine piece sacrifice (net >= 1 pt with a minor/major piece, e.g. piece for 2 pawns,
+  // exchange sac, or larger sac) that is #1/near-#1 best (<= 2.5% win loss), avoids becoming worse
+  // (eval >= -20cp with big gap, or >= +40cp / forced mate), and isn't a trivial throwaway when already winning.
   const isStrongEnough = opts.mateForMover || opts.evalAfterMoverCp >= 40 || (opts.evalAfterMoverCp >= -20 && opts.gapToSecondWinPct >= 10);
   const notTrivialOverkill = opts.mateForMover || opts.winPctBefore < 96 || opts.gapToSecondWinPct >= 4;
   if (
@@ -970,7 +1012,7 @@ export async function runGameReview(opts: {
   pgnOrMoves: string | Array<{ from: string; to: string; promotion?: string }>;
   depth?: number;
   variant?: StockfishVariant;
-  onProgress?: (current: number, total: number, statusText: string) => void;
+  onProgress?: (current: number, total: number, statusText: string, eta?: ReviewProgressEta) => void;
   onDownloadProgress?: (progress: EngineDownloadProgress) => void;
   signal?: AbortSignal;
 }): Promise<GameReviewReport> {
@@ -1078,15 +1120,59 @@ export async function runGameReview(opts: {
     );
     opts.signal?.removeEventListener('abort', onAbortDuringInit);
     const evals: EvalResult[] = [];
+    const analysisStartMs = performance.now();
+    const initialAvgMs = Math.max(
+      120,
+      Math.round(
+        getMoveTimeForDepth(depth) *
+          (depth <= 8 ? 0.55 : depth <= 10 ? 0.65 : depth <= 12 ? 0.78 : depth <= 15 ? 0.9 : 0.98) *
+          (variant === 'full' ? 1.1 : 1.0)
+      )
+    );
+    let totalPosElapsedMs = 0;
+
     for (let i = 0; i < fens.length; i++) {
       if (opts.signal?.aborted) throw new Error('Analysis cancelled');
+      const avgBefore = i > 0 ? totalPosElapsedMs / i : initialAvgMs;
+      const elapsedBefore = Math.max(0, performance.now() - analysisStartMs);
+      const remainingBefore = Math.max(0, (fens.length - i) * avgBefore);
       opts.onProgress?.(
-        i + 1,
+        i,
         fens.length,
-        `Stockfish 19 analyzing position ${i + 1} / ${fens.length} (Depth ${depth})...`
+        `Stockfish 19 analyzing position ${i + 1} / ${fens.length} (Depth ${depth})...`,
+        {
+          elapsedMs: elapsedBefore,
+          remainingMs: remainingBefore,
+          estimatedTotalMs: elapsedBefore + remainingBefore,
+          avgMsPerPos: avgBefore,
+          completed: i,
+          total: fens.length,
+        }
       );
+      const posStart = performance.now();
       const res = await client.evaluate(fens[i], depth, moveTimeMs);
+      totalPosElapsedMs += Math.max(0, performance.now() - posStart);
       evals.push(res);
+
+      const completed = i + 1;
+      const avgAfter = totalPosElapsedMs / completed;
+      const elapsedAfter = Math.max(0, performance.now() - analysisStartMs);
+      const remainingAfter = Math.max(0, (fens.length - completed) * avgAfter);
+      opts.onProgress?.(
+        completed,
+        fens.length,
+        completed < fens.length
+          ? `Stockfish 19 analyzed ${completed} / ${fens.length} positions (Depth ${depth})...`
+          : 'Building move classifications & accuracy report...',
+        {
+          elapsedMs: elapsedAfter,
+          remainingMs: remainingAfter,
+          estimatedTotalMs: elapsedAfter + remainingAfter,
+          avgMsPerPos: avgAfter,
+          completed,
+          total: fens.length,
+        }
+      );
     }
 
     const analyzedMoves: AnalyzedMove[] = [];
