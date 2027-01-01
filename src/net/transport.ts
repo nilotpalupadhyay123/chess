@@ -7,10 +7,19 @@ import {
   ref,
   runTransaction,
   set,
+  update,
   limitToLast,
 } from 'firebase/database';
-import { ActionActor, HOST_ONLY_ACTIONS, TournamentAction, applyTournamentAction } from '../chess/actions';
+import {
+  ActionActor,
+  HOST_ONLY_ACTIONS,
+  SINGLE_MATCH_SCOPED_ACTIONS,
+  TournamentAction,
+  applySingleMatchAction,
+  applyTournamentAction,
+} from '../chess/actions';
 import { uid } from '../chess/bracket';
+import { getSuspicionDeltaForEvent } from '../chess/scoring';
 import {
   getModePreference,
   getSavedFirebaseConfig,
@@ -18,10 +27,11 @@ import {
   isHostEmail,
   normalizeEmail,
 } from '../config/tournamentConfig';
-import { getFirebaseBundle, runSafeRtdbTransaction, stripUndefined } from '../services/firebaseApp';
+import { getFirebaseBundle, runSafeRtdbTransaction, stripUndefined, withTimeout } from '../services/firebaseApp';
 import {
   ChatMessage,
   FirebaseConfigJson,
+  MatchGame,
   ProctorSnapshotFrame,
   ReactionBurst,
   Tournament,
@@ -69,6 +79,18 @@ function toDenseArray<T>(raw: unknown): T[] {
   return (Array.isArray(raw) ? raw : Object.values(raw as Record<string, T>)).filter(Boolean) as T[];
 }
 
+function normalizeMatch(m: MatchGame): MatchGame {
+  m.moves = toDenseArray(m.moves);
+  m.integrityEvents = toDenseArray(m.integrityEvents);
+  m.previousGames = toDenseArray(m.previousGames);
+  m.stage = m.stage || 'league';
+  m.whiteBaseMs = m.whiteBaseMs ?? m.timeControl?.baseMs ?? 600_000;
+  m.whiteIncrementMs = m.whiteIncrementMs ?? m.timeControl?.incrementMs ?? 3_000;
+  m.blackBaseMs = m.blackBaseMs ?? m.timeControl?.baseMs ?? 600_000;
+  m.blackIncrementMs = m.blackIncrementMs ?? m.timeControl?.incrementMs ?? 3_000;
+  return m;
+}
+
 function normalizeTournamentArrays(val: Tournament): Tournament {
   val.players = toDenseArray(val.players);
   val.hostEmails = toDenseArray<string>(val.hostEmails)
@@ -80,14 +102,7 @@ function normalizeTournamentArrays(val: Tournament): Tournament {
       delete val.matches[k];
       continue;
     }
-    m.moves = toDenseArray(m.moves);
-    m.integrityEvents = toDenseArray(m.integrityEvents);
-    m.previousGames = toDenseArray(m.previousGames);
-    m.stage = m.stage || 'league';
-    m.whiteBaseMs = m.whiteBaseMs ?? m.timeControl?.baseMs ?? 600_000;
-    m.whiteIncrementMs = m.whiteIncrementMs ?? m.timeControl?.incrementMs ?? 3_000;
-    m.blackBaseMs = m.blackBaseMs ?? m.timeControl?.baseMs ?? 600_000;
-    m.blackIncrementMs = m.blackIncrementMs ?? m.timeControl?.incrementMs ?? 3_000;
+    normalizeMatch(m);
   }
   val.proctorStatuses = val.proctorStatuses || {};
   val.bans = val.bans || {};
@@ -299,6 +314,7 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
   }
   const db: Database = bundle.rtdb;
   let serverOffsetMs = 0;
+  const latestTournamentByCode = new Map<string, Tournament>();
 
   onValue(ref(db, '.info/serverTimeOffset'), (snap) => {
     const val = snap.val();
@@ -398,7 +414,14 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
         ref(db, `tournaments/${code}`),
         (snap) => {
           const val = snap.val() as Tournament | null;
-          cb.onTournament(val ? normalizeTournamentArrays(val) : null);
+          if (val) {
+            const norm = normalizeTournamentArrays(val);
+            latestTournamentByCode.set(code, norm);
+            cb.onTournament(norm);
+          } else {
+            latestTournamentByCode.delete(code);
+            cb.onTournament(null);
+          }
         },
         (err) => {
           cb.onError?.(err.message);
@@ -460,7 +483,160 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
 
     async dispatchAction(rawCode, action, actor) {
       const code = rawCode.toUpperCase();
+      const nowMs = Date.now() + serverOffsetMs;
+      const cachedT = latestTournamentByCode.get(code);
+
       try {
+        // 1. FAST PATH: Proctor heartbeat writes ONLY to its tiny leaf node (ZERO transaction contention!)
+        if (action.type === 'UPDATE_PROCTOR_STATUS') {
+          if (actor && cachedT) {
+            const actorEmail = normalizeEmail(actor.email);
+            const isHostActor = actor.role === 'host' || (actorEmail && isHostEmail(actorEmail, cachedT));
+            const m = cachedT.matches[action.status.matchId];
+            if (
+              !isHostActor &&
+              (!m || actor.playerId !== action.status.playerId || (m.whiteId !== actor.playerId && m.blackId !== actor.playerId))
+            ) {
+              return { ok: false, error: 'Not authorized to update this proctor status.' };
+            }
+          }
+          const key = `${action.status.matchId}:${action.status.playerId}`;
+          const payload: Record<string, unknown> = {
+            ...action.status,
+            updatedAt: nowMs,
+          };
+          // Preserve Host warningMessage on player heartbeats by omitting undefined/null unless explicitly issued
+          if (action.status.warningMessage === undefined) {
+            delete payload.warningMessage;
+          }
+          await withTimeout(
+            update(ref(db, `tournaments/${code}/proctorStatuses/${key}`), stripUndefined(payload)),
+            10_000,
+            'Proctor status update timed out.'
+          );
+          return { ok: true };
+        }
+
+        // 2. FAST PATH: Integrity events write directly to an ID-keyed child (NEVER collides with MAKE_MOVE!)
+        if (action.type === 'ADD_INTEGRITY_EVENT') {
+          if (actor && cachedT) {
+            const actorEmail = normalizeEmail(actor.email);
+            const isHostActor = actor.role === 'host' || (actorEmail && isHostEmail(actorEmail, cachedT));
+            const m = cachedT.matches[action.event.matchId];
+            if (
+              !isHostActor &&
+              (!m || actor.playerId !== action.event.playerId || (m.whiteId !== actor.playerId && m.blackId !== actor.playerId))
+            ) {
+              return { ok: false, error: 'Not authorized to log events for this player.' };
+            }
+          }
+          const ev = stripUndefined({
+            ...action.event,
+            suspicionDelta: action.event.suspicionDelta ?? getSuspicionDeltaForEvent(action.event.type),
+            timestamp: nowMs,
+          });
+          await withTimeout(
+            set(ref(db, `tournaments/${code}/matches/${ev.matchId}/integrityEvents/${ev.id}`), ev),
+            10_000,
+            'Integrity event write timed out.'
+          );
+          return { ok: true };
+        }
+
+        // 3. FAST PATH: Single-match scoped RTDB transaction (zero contention with proctor/other boards!)
+        if (
+          cachedT &&
+          SINGLE_MATCH_SCOPED_ACTIONS.has(action.type) &&
+          'matchId' in action &&
+          action.matchId &&
+          !((action.type === 'START_MATCH' || action.type === 'OPEN_MATCH') && !cachedT.started)
+        ) {
+          const matchId = action.matchId;
+          const matchRef = ref(db, `tournaments/${code}/matches/${matchId}`);
+          let txError: string | undefined;
+          let needsFullTx = false;
+          let committed = false;
+          let sawColdNull = false;
+          let pendingIntegrityEvent: Record<string, unknown> | undefined;
+
+          const tx = await withTimeout(
+            runTransaction(
+              matchRef,
+              (rawMatch: MatchGame | null) => {
+                if (rawMatch === null) {
+                  sawColdNull = true;
+                  committed = false;
+                  return undefined;
+                }
+                const preservedIntegrityEvents = rawMatch.integrityEvents;
+                const normalizedMatch = normalizeMatch({ ...rawMatch });
+                const res = applySingleMatchAction(cachedT, normalizedMatch, action, Date.now() + serverOffsetMs, actor);
+                if (res.needsFullTx) {
+                  needsFullTx = true;
+                  committed = false;
+                  return undefined;
+                }
+                if (res.error) {
+                  txError = res.error;
+                  committed = false;
+                  return undefined;
+                }
+                pendingIntegrityEvent = res.newIntegrityEvent
+                  ? stripUndefined({ ...res.newIntegrityEvent })
+                  : undefined;
+                committed = true;
+                const out = stripUndefined(res.match) as Omit<MatchGame, 'integrityEvents'> & {
+                  integrityEvents?: unknown;
+                };
+                // Keep integrityEvents untouched so concurrent event writes are never overwritten!
+                if (preservedIntegrityEvents !== undefined) {
+                  out.integrityEvents = preservedIntegrityEvents;
+                } else {
+                  delete out.integrityEvents;
+                }
+                return out;
+              },
+              { applyLocally: false }
+            ),
+            12_000,
+            'Move timed out — check your internet connection and retry.'
+          );
+
+          if (needsFullTx || sawColdNull) {
+            // Fall through cleanly to full tournament transaction below
+          } else if (!committed || !tx.committed) {
+            return { ok: false, error: txError || 'Move rejected — please retry.' };
+          } else {
+            if (pendingIntegrityEvent && typeof pendingIntegrityEvent.id === 'string') {
+              set(
+                ref(db, `tournaments/${code}/matches/${matchId}/integrityEvents/${pendingIntegrityEvent.id}`),
+                pendingIntegrityEvent
+              ).catch(() => {});
+            }
+            const rawUpdatedMatch = tx.snapshot.val() as MatchGame | null;
+            if (rawUpdatedMatch) {
+              const updatedMatch = normalizeMatch({ ...rawUpdatedMatch });
+              const nextCached: Tournament = {
+                ...cachedT,
+                matches: { ...cachedT.matches, [matchId]: updatedMatch },
+              };
+              latestTournamentByCode.set(code, nextCached);
+              if (INDEX_SYNC_ACTIONS.has(action.type)) {
+                set(ref(db, `index/${code}`), stripUndefined({
+                  code,
+                  name: nextCached.name,
+                  players: nextCached.players.length,
+                  started: nextCached.started,
+                  updatedAt: nextCached.updatedAt,
+                })).catch(() => {});
+              }
+              return { ok: true, tournament: nextCached };
+            }
+            return { ok: true };
+          }
+        }
+
+        // 4. FULL TOURNAMENT TRANSACTION (structural edits, bans/withdrawals, playoff finishes, cold cache)
         const txRes = await runSafeRtdbTransaction<Tournament>(
           ref(db, `tournaments/${code}`),
           (currentRaw) => {
@@ -469,13 +645,17 @@ function createFirebaseTransport(cfg: FirebaseConfigJson): TournamentTransport {
             if (res.error) return { error: res.error };
             return { value: res.tournament };
           },
-          'Tournament document not initialized yet.'
+          'Tournament document not initialized yet.',
+          15_000
         );
 
         if (!txRes.ok) {
           return { ok: false, error: txRes.error || 'Update rejected by database rules or validation.' };
         }
         const updated = txRes.value ? normalizeTournamentArrays(txRes.value) : undefined;
+        if (updated) {
+          latestTournamentByCode.set(code, updated);
+        }
         if (updated && INDEX_SYNC_ACTIONS.has(action.type)) {
           set(ref(db, `index/${code}`), stripUndefined({
             code,

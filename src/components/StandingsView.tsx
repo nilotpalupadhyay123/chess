@@ -542,6 +542,8 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                           className={`transition hover:bg-white/[0.03] ${
                             row.isDisqualified
                               ? 'bg-red-950/20 opacity-75'
+                              : row.isWithdrawn
+                              ? 'bg-slate-800/25 opacity-70'
                               : top4
                               ? 'bg-emerald-950/15'
                               : ''
@@ -550,6 +552,8 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                           <td className="font-mono-tabular px-4 py-3 font-black text-white">
                             {row.isDisqualified ? (
                               <span className="text-red-400">DQ</span>
+                            ) : row.isWithdrawn ? (
+                              <span className="text-slate-400">WD</span>
                             ) : effectiveCashOnly ? (
                               `#${row.paidRank ?? '-'}`
                             ) : (
@@ -567,7 +571,15 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                             <div className="flex items-center gap-2.5">
                               <PlayerAvatar player={row.player} size="sm" />
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <span className={`font-bold ${row.isDisqualified ? 'line-through text-red-300' : 'text-white'}`}>
+                                <span
+                                  className={`font-bold ${
+                                    row.isDisqualified
+                                      ? 'line-through text-red-300'
+                                      : row.isWithdrawn
+                                      ? 'text-slate-300'
+                                      : 'text-white'
+                                  }`}
+                                >
                                   {row.player.name}
                                 </span>
                                 {!isFree && <EntryTierBadge tier={row.player.entryTier} compact />}

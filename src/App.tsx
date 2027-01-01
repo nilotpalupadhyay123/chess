@@ -328,6 +328,7 @@ export function App() {
   );
 
   // Resolve verified Role & Ban status strictly from authenticated email + UID
+  // Note: Host retains FULL player capability when their email is also on the tournament roster!
   const identity: ResolvedIdentity = useMemo(() => {
     if (!authUser) {
       return { user: null, role: 'spectator', player: null, banRecord: null, isBanned: false, isSuspended: false };
@@ -336,13 +337,19 @@ export function App() {
     const banRecord = findUserBanRecord(email, authUser.uid, firestoreBans, tournament);
     const isBanned = banRecord?.status === 'banned';
     const isSuspended = !isBanned && banRecord?.status === 'suspended';
-
-    if (isHostEmail(email, effectiveConfig)) {
-      return { user: authUser, role: 'host', player: null, banRecord: null, isBanned: false, isSuspended: false };
-    }
-
     const linkedPlayer =
       effectiveTournament?.players.find((p) => normalizeEmail(p.email) === email) || null;
+
+    if (isHostEmail(email, effectiveConfig)) {
+      return {
+        user: authUser,
+        role: 'host',
+        player: linkedPlayer,
+        banRecord: null,
+        isBanned: false,
+        isSuspended: false,
+      };
+    }
 
     if (linkedPlayer) {
       return {
@@ -396,13 +403,10 @@ export function App() {
     ).catch(() => {});
   }, [transport, tournament, authUser, identity]);
 
-  // Strict Engine Lockdown check: true when active player has a match in progress!
+  // Strict Engine Lockdown check: true when any active player (including a playing Host!) has a match in progress!
   const activePlayerMatch = useMemo(
-    () =>
-      identity.role === 'player' && identity.player
-        ? getPlayerActiveMatch(tournament, identity.player.id)
-        : null,
-    [identity.role, identity.player, tournament]
+    () => (identity.player ? getPlayerActiveMatch(tournament, identity.player.id) : null),
+    [identity.player, tournament]
   );
   const engineLocked = Boolean(activePlayerMatch);
 
@@ -436,28 +440,35 @@ export function App() {
     }
   };
 
+  const tournamentRef = useRef<Tournament | null>(tournament);
+  tournamentRef.current = tournament;
+  const identityRef = useRef<ResolvedIdentity>(identity);
+  identityRef.current = identity;
+
   const dispatch = useCallback(
     async (action: TournamentAction) => {
       if (!transport) return { ok: false, error: 'Not connected.' };
-      const code = tournament?.code || effectiveConfig.code;
+      const curT = tournamentRef.current;
+      const curId = identityRef.current;
+      const code = curT?.code || effectiveConfigRef.current?.code || effectiveConfig.code;
       const actor: ActionActor = {
-        role: identity.role,
-        email: identity.user?.email,
-        uid: identity.user?.uid,
-        playerId: identity.player?.id,
+        role: curId.role,
+        email: curId.user?.email,
+        uid: curId.user?.uid,
+        playerId: curId.player?.id,
       };
       const prePlayer =
         action.type === 'REMOVE_PLAYER' || action.type === 'REINSTATE_PLAYER' || action.type === 'UPDATE_PLAYER'
-          ? tournament?.players.find((x) => x.id === action.playerId)
+          ? curT?.players.find((x) => x.id === action.playerId)
           : undefined;
       const removedEmail = action.type === 'REMOVE_PLAYER' ? prePlayer?.email : undefined;
       const prevBanUid =
         action.type === 'REINSTATE_PLAYER' && prePlayer
-          ? tournament?.bans?.[emailToDocKey(prePlayer.email || prePlayer.id)]?.uid
+          ? curT?.bans?.[emailToDocKey(prePlayer.email || prePlayer.id)]?.uid
           : undefined;
       const prevAwardId =
         action.type === 'REMOVE_BRILLIANT_AWARD' || action.type === 'AWARD_BRILLIANT_MOVE'
-          ? tournament?.matches[action.matchId]?.brilliantAward?.id
+          ? curT?.matches[action.matchId]?.brilliantAward?.id
           : undefined;
       const prevAwardsByMatch: Array<{ matchId: string; id: string; playerId: string }> =
         action.type === 'BAN_PLAYER' ||
@@ -465,7 +476,7 @@ export function App() {
         action.type === 'RESET_MATCH' ||
         action.type === 'BUILD_LEAGUE_SCHEDULE' ||
         action.type === 'RESET_ALL_MATCHES'
-          ? Object.values(tournament?.matches || {})
+          ? Object.values(curT?.matches || {})
               .filter((m) => Boolean(m.brilliantAward))
               .map((m) => ({
                 matchId: m.id,
@@ -475,8 +486,8 @@ export function App() {
           : [];
       const res = await transport.dispatchAction(code, action, actor);
 
-      // Mirror committed discipline/ban, roster, & brilliancy records to Firestore!
-      const committedTournament = res.tournament || tournament;
+      // Mirror committed discipline/ban, withdrawal, roster, & brilliancy records to Firestore!
+      const committedTournament = res.tournament || curT;
       if (res.ok && committedTournament) {
         if (action.type === 'BAN_PLAYER' || action.type === 'SUSPEND_PLAYER' || action.type === 'ISSUE_WARNING') {
           const p = committedTournament.players.find((x) => x.id === action.playerId);
@@ -501,9 +512,12 @@ export function App() {
             }
           }
           syncRosterToFirestore(committedTournament.players).catch(() => {});
+        } else if (action.type === 'WITHDRAW_PLAYER') {
+          // Withdrawal intentionally does NOT write to Firestore bans/bannedUids!
+          syncRosterToFirestore(committedTournament.players).catch(() => {});
         } else if (action.type === 'REINSTATE_PLAYER') {
           const p = committedTournament.players.find((x) => x.id === action.playerId) || prePlayer;
-          if (p) {
+          if (p && prePlayer?.disciplineStatus !== 'withdrawn') {
             const rmBan = await removeBanFromFirestore(p.email, prevBanUid || p.uid);
             if (!rmBan.ok) {
               console.warn('Firestore ban delete failed:', rmBan.error);
@@ -582,7 +596,7 @@ export function App() {
       }
       return res;
     },
-    [transport, tournament, effectiveConfig.code, identity]
+    [transport, effectiveConfig.code]
   );
 
   tournamentCodeRef.current = tournament?.code || effectiveConfig.code;

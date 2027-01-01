@@ -15,6 +15,8 @@ import {
   formatTimeOddsLabel,
   getSuspicionDeltaForEvent,
   isPlayerBannedOrDQ,
+  isPlayerUnavailable,
+  isPlayerWithdrawn,
   suggestTimeOdds,
 } from './scoring';
 import { emailToDocKey, isHostEmail, normalizeEmail } from '../config/tournamentConfig';
@@ -115,8 +117,9 @@ export type TournamentAction =
   | { type: 'ADD_INTEGRITY_EVENT'; event: IntegrityEvent }
   | { type: 'ISSUE_WARNING'; matchId?: string; playerId: string; message: string }
   | { type: 'SUSPEND_PLAYER'; playerId: string; reason: string }
+  | { type: 'WITHDRAW_PLAYER'; playerId: string; reason?: string; forfeitFinished?: boolean }
   | { type: 'BAN_PLAYER'; playerId: string; reason: string }
-  | { type: 'REINSTATE_PLAYER'; playerId: string; reason?: string }
+  | { type: 'REINSTATE_PLAYER'; playerId: string; reason?: string; revertForfeits?: boolean }
   | { type: 'AWARD_BRILLIANT_MOVE'; matchId: string; playerId: string; ply: number; san: string; note: string; nominateForCash: boolean }
   | { type: 'REMOVE_BRILLIANT_AWARD'; matchId: string }
   | { type: 'SET_BRILLIANCY_WINNER'; awardId: string | null; playerId: string | null; paid?: boolean };
@@ -149,6 +152,7 @@ export const HOST_ONLY_ACTIONS = new Set<TournamentAction['type']>([
   'RESET_MATCH',
   'ISSUE_WARNING',
   'SUSPEND_PLAYER',
+  'WITHDRAW_PLAYER',
   'BAN_PLAYER',
   'REINSTATE_PLAYER',
   'AWARD_BRILLIANT_MOVE',
@@ -318,27 +322,26 @@ function resetGameBoard(
   match.status = match.whiteId && match.blackId ? 'waiting' : 'pending';
 }
 
-function checkSuspiciousTiming(
+function detectSuspiciousTimingEvent(
   match: MatchGame,
   playerId: string,
   color: Color,
-  player: Player | undefined,
   nowMs = Date.now()
-) {
+): IntegrityEvent | null {
   const playerMoves = match.moves.filter((m) => m.color === color && m.ply > 8 && m.thinkMs > 500);
-  if (playerMoves.length < 8) return;
+  if (playerMoves.length < 8) return null;
   const recent = playerMoves.slice(-8).map((m) => m.thinkMs);
   const mean = recent.reduce((a, b) => a + b, 0) / recent.length;
-  if (mean < 2000) return;
+  if (mean < 2000) return null;
   const variance = recent.reduce((s, v) => s + (v - mean) ** 2, 0) / recent.length;
   const stdDev = Math.sqrt(variance);
   const cv = stdDev / mean;
   if (cv < 0.14) {
-    const alreadyFlagged = match.integrityEvents.some(
+    const alreadyFlagged = (match.integrityEvents || []).some(
       (e) => e.playerId === playerId && e.type === 'suspicious_timing' && match.moves.length - e.ply < 12
     );
     if (!alreadyFlagged) {
-      match.integrityEvents.push({
+      return {
         id: uid('ev'),
         matchId: match.id,
         playerId,
@@ -348,9 +351,448 @@ function checkSuspiciousTiming(
         suspicionDelta: 15,
         timestamp: nowMs,
         ply: match.moves.length,
-      });
-      if (player) player.suspicionScore = (player.suspicionScore || 0) + 15;
+      };
     }
+  }
+  return null;
+}
+
+function checkSuspiciousTiming(
+  match: MatchGame,
+  playerId: string,
+  color: Color,
+  player: Player | undefined,
+  nowMs = Date.now()
+) {
+  const ev = detectSuspiciousTimingEvent(match, playerId, color, nowMs);
+  if (ev) {
+    match.integrityEvents.push(ev);
+    if (player) player.suspicionScore = (player.suspicionScore || 0) + (ev.suspicionDelta || 0);
+  }
+}
+
+export type SingleMatchActionType =
+  | 'OPEN_MATCH'
+  | 'PLAYER_READY'
+  | 'START_MATCH'
+  | 'PAUSE_MATCH'
+  | 'RESUME_MATCH'
+  | 'MAKE_MOVE'
+  | 'OFFER_DRAW'
+  | 'RESPOND_DRAW'
+  | 'REQUEST_TAKEBACK'
+  | 'RESPOND_TAKEBACK'
+  | 'RESIGN'
+  | 'CLAIM_TIMEOUT';
+
+export const SINGLE_MATCH_SCOPED_ACTIONS = new Set<TournamentAction['type']>([
+  'OPEN_MATCH',
+  'PLAYER_READY',
+  'START_MATCH',
+  'PAUSE_MATCH',
+  'RESUME_MATCH',
+  'MAKE_MOVE',
+  'OFFER_DRAW',
+  'RESPOND_DRAW',
+  'REQUEST_TAKEBACK',
+  'RESPOND_TAKEBACK',
+  'RESIGN',
+  'CLAIM_TIMEOUT',
+]);
+
+/**
+ * Fast, pure single-match reducer used for scoped Firebase RTDB transactions on
+ * `tournaments/{code}/matches/{matchId}` so moves never contend with proctor heartbeats
+ * or parallel boards. Returns `needsFullTx: true` when a playoff match finishes so the
+ * full bracket advances atomically.
+ */
+export function applySingleMatchAction(
+  ctx: Pick<Tournament, 'name' | 'players' | 'bans' | 'hostEmails' | 'allowTakebacks'>,
+  currentMatch: MatchGame,
+  action: TournamentAction,
+  nowMs = Date.now(),
+  actor?: ActionActor
+): {
+  match: MatchGame;
+  error?: string;
+  needsFullTx?: boolean;
+  newIntegrityEvent?: IntegrityEvent;
+} {
+  if (!SINGLE_MATCH_SCOPED_ACTIONS.has(action.type)) {
+    return { match: currentMatch, error: 'Not a single-match action.', needsFullTx: true };
+  }
+
+  const fakeTournament = {
+    name: ctx.name,
+    players: ctx.players || [],
+    bans: ctx.bans || {},
+    hostEmails: ctx.hostEmails || [],
+  } as Tournament;
+
+  if (actor) {
+    const actorEmail = normalizeEmail(actor.email);
+    const isAuthorizedHost =
+      actor.role === 'host' || (actorEmail && isHostEmail(actorEmail, fakeTournament));
+
+    if (HOST_ONLY_ACTIONS.has(action.type) && !isAuthorizedHost) {
+      return { match: currentMatch, error: 'Host authorization required for this action.' };
+    }
+
+    if (actor.playerId) {
+      const actingPlayer = fakeTournament.players.find((p) => p.id === actor.playerId);
+      if (isPlayerBannedOrDQ(actingPlayer, fakeTournament)) {
+        return { match: currentMatch, error: 'Account permanently banned for Fair Play violation.' };
+      }
+      if (
+        isPlayerWithdrawn(actingPlayer) &&
+        (action.type === 'PLAYER_READY' || action.type === 'MAKE_MOVE')
+      ) {
+        return { match: currentMatch, error: 'You have withdrawn from this tournament.' };
+      }
+      if (
+        actingPlayer?.disciplineStatus === 'suspended' &&
+        (action.type === 'PLAYER_READY' || action.type === 'MAKE_MOVE')
+      ) {
+        return { match: currentMatch, error: 'Your account is currently suspended by the Host.' };
+      }
+    }
+
+    if (
+      action.type === 'MAKE_MOVE' ||
+      action.type === 'PLAYER_READY' ||
+      action.type === 'RESIGN' ||
+      action.type === 'OFFER_DRAW' ||
+      action.type === 'RESPOND_DRAW' ||
+      action.type === 'REQUEST_TAKEBACK' ||
+      action.type === 'RESPOND_TAKEBACK'
+    ) {
+      if (!isAuthorizedHost && action.playerId !== actor.playerId) {
+        return { match: currentMatch, error: 'You can only act in matches assigned to your own email.' };
+      }
+    }
+  }
+
+  const m = JSON.parse(JSON.stringify(currentMatch)) as MatchGame;
+  m.moves = Array.isArray(m.moves) ? m.moves : [];
+  m.integrityEvents = Array.isArray(m.integrityEvents) ? m.integrityEvents : [];
+  const playersMap = new Map(fakeTournament.players.map((p) => [p.id, p]));
+  const matchesBox: Record<string, MatchGame> = { [m.id]: m };
+  let newIntegrityEvent: IntegrityEvent | undefined;
+
+  switch (action.type) {
+    case 'OPEN_MATCH': {
+      if (!m.whiteId || !m.blackId) return { match: currentMatch, error: 'Both players must be assigned first.' };
+      if (isPlayerBannedOrDQ(playersMap.get(m.whiteId), fakeTournament) || isPlayerBannedOrDQ(playersMap.get(m.blackId), fakeTournament)) {
+        return { match: currentMatch, error: 'Cannot open a match with a disqualified player.' };
+      }
+      if (isPlayerWithdrawn(playersMap.get(m.whiteId)) || isPlayerWithdrawn(playersMap.get(m.blackId))) {
+        return { match: currentMatch, error: 'Cannot open a match with a withdrawn player.' };
+      }
+      if (m.status === 'pending') {
+        m.status = 'waiting';
+        m.whiteReady = false;
+        m.blackReady = false;
+      }
+      return { match: m };
+    }
+
+    case 'PLAYER_READY': {
+      if (m.status === 'finished') return { match: currentMatch };
+      if (m.whiteId !== action.playerId && m.blackId !== action.playerId) {
+        return { match: currentMatch, error: 'You are not assigned to this match.' };
+      }
+      if (!m.whiteId || !m.blackId) {
+        return { match: currentMatch, error: 'Both players must be assigned first.' };
+      }
+      const p = playersMap.get(action.playerId);
+      if (isPlayerBannedOrDQ(p, fakeTournament)) return { match: currentMatch, error: 'Banned player cannot check in.' };
+      if (isPlayerWithdrawn(p)) return { match: currentMatch, error: 'Withdrawn player cannot check in.' };
+      if (p?.disciplineStatus === 'suspended') return { match: currentMatch, error: 'Suspended player cannot check in.' };
+      const oppId = m.whiteId === action.playerId ? m.blackId : m.whiteId;
+      const opp = playersMap.get(oppId);
+      if (isPlayerBannedOrDQ(opp, fakeTournament)) return { match: currentMatch, error: 'Opponent is disqualified.' };
+      if (isPlayerWithdrawn(opp)) return { match: currentMatch, error: 'Opponent has withdrawn.' };
+      if (m.whiteId === action.playerId) m.whiteReady = action.ready;
+      if (m.blackId === action.playerId) m.blackReady = action.ready;
+      if (m.status === 'pending') m.status = 'waiting';
+      return { match: m };
+    }
+
+    case 'START_MATCH': {
+      if (!m.whiteId || !m.blackId) return { match: currentMatch, error: 'Both players must be assigned.' };
+      if (m.status === 'finished') {
+        return { match: currentMatch, error: 'Match is already finished. Use Reset or Rematch instead.' };
+      }
+      if (isPlayerBannedOrDQ(playersMap.get(m.whiteId), fakeTournament) || isPlayerBannedOrDQ(playersMap.get(m.blackId), fakeTournament)) {
+        return { match: currentMatch, error: 'Cannot start a match involving a disqualified player.' };
+      }
+      if (isPlayerWithdrawn(playersMap.get(m.whiteId)) || isPlayerWithdrawn(playersMap.get(m.blackId))) {
+        return { match: currentMatch, error: 'Cannot start a match involving a withdrawn player.' };
+      }
+      m.status = 'live';
+      m.startedAt = m.startedAt || nowMs;
+      m.lastMoveAt = nowMs;
+      m.pausedRemainingMs = null;
+      return { match: m };
+    }
+
+    case 'PAUSE_MATCH': {
+      if (m.status !== 'live') return { match: currentMatch };
+      if (actor) {
+        const actorEmail = normalizeEmail(actor.email);
+        const isHostActor = actor.role === 'host' || (actorEmail && isHostEmail(actorEmail, fakeTournament));
+        if (!isHostActor && m.whiteId !== actor.playerId && m.blackId !== actor.playerId) {
+          return { match: currentMatch, error: 'Not authorized to pause this match.' };
+        }
+      }
+      if (m.lastMoveAt) {
+        const elapsed = Math.max(0, nowMs - m.lastMoveAt);
+        if (m.turn === 'w') m.whiteClockMs = Math.max(0, m.whiteClockMs - elapsed);
+        else m.blackClockMs = Math.max(0, m.blackClockMs - elapsed);
+      }
+      m.pausedRemainingMs = { w: m.whiteClockMs, b: m.blackClockMs };
+      m.lastMoveAt = null;
+      m.status = 'paused';
+      if (action.reason && actor?.playerId) {
+        newIntegrityEvent = {
+          id: uid('ev'),
+          matchId: m.id,
+          playerId: actor.playerId,
+          type: 'screen_not_monitor',
+          severity: 'critical',
+          message: action.reason,
+          suspicionDelta: 0,
+          timestamp: nowMs,
+          ply: m.moves.length,
+        };
+      }
+      return { match: m, newIntegrityEvent };
+    }
+
+    case 'RESUME_MATCH': {
+      if (m.status !== 'paused') return { match: currentMatch };
+      m.status = 'live';
+      m.lastMoveAt = nowMs;
+      m.pausedRemainingMs = null;
+      return { match: m };
+    }
+
+    case 'MAKE_MOVE': {
+      if (m.status !== 'live') return { match: currentMatch, error: 'Match is not live.' };
+      const expectedPlayer = m.turn === 'w' ? m.whiteId : m.blackId;
+      if (action.playerId !== expectedPlayer) {
+        return { match: currentMatch, error: 'Not your turn.' };
+      }
+      const chess = new Chess(m.fen);
+      const elapsed = m.lastMoveAt ? Math.max(0, nowMs - m.lastMoveAt) : 0;
+
+      if (m.turn === 'w' && m.whiteClockMs - elapsed <= 0) {
+        if (m.stage === 'playoffs') return { match: currentMatch, needsFullTx: true };
+        m.whiteClockMs = 0;
+        advanceMatchWinner(matchesBox, m.id, m.blackId, 'b', 'timeout', '0-1', playersMap, nowMs);
+        if (m.moves.length > 0) updateMatchPgnResult(m, ctx.name, playersMap);
+        return { match: m };
+      }
+      if (m.turn === 'b' && m.blackClockMs - elapsed <= 0) {
+        if (m.stage === 'playoffs') return { match: currentMatch, needsFullTx: true };
+        m.blackClockMs = 0;
+        advanceMatchWinner(matchesBox, m.id, m.whiteId, 'w', 'timeout', '1-0', playersMap, nowMs);
+        if (m.moves.length > 0) updateMatchPgnResult(m, ctx.name, playersMap);
+        return { match: m };
+      }
+
+      let moved;
+      try {
+        moved = chess.move({
+          from: action.from,
+          to: action.to,
+          promotion: (action.promotion as 'q' | 'r' | 'b' | 'n' | undefined) || undefined,
+        });
+      } catch {
+        return { match: currentMatch, error: 'Illegal move.' };
+      }
+      if (!moved) return { match: currentMatch, error: 'Illegal move.' };
+
+      const moverColor: Color = moved.color;
+      const whiteInc = m.whiteIncrementMs ?? m.timeControl.incrementMs ?? 0;
+      const blackInc = m.blackIncrementMs ?? m.timeControl.incrementMs ?? 0;
+      if (moverColor === 'w') {
+        m.whiteClockMs = Math.max(0, m.whiteClockMs - elapsed) + whiteInc;
+      } else {
+        m.blackClockMs = Math.max(0, m.blackClockMs - elapsed) + blackInc;
+      }
+
+      m.fen = chess.fen();
+      m.turn = chess.turn();
+      m.lastMoveAt = nowMs;
+      m.drawOfferFrom = null;
+      m.takebackOfferFrom = null;
+      m.moves.push({
+        ply: m.moves.length + 1,
+        san: moved.san,
+        uci: `${moved.from}${moved.to}${moved.promotion || ''}`,
+        from: moved.from,
+        to: moved.to,
+        ...(moved.promotion ? { promotion: moved.promotion } : {}),
+        color: moverColor,
+        fen: m.fen,
+        timestamp: nowMs,
+        thinkMs: elapsed,
+        whiteClockMs: m.whiteClockMs,
+        blackClockMs: m.blackClockMs,
+      });
+
+      const pgnChess = new Chess();
+      for (const mv of m.moves) {
+        pgnChess.move({ from: mv.from, to: mv.to, promotion: mv.promotion as 'q' | 'r' | 'b' | 'n' | undefined });
+      }
+      const wName = playersMap.get(m.whiteId || '')?.name || 'White';
+      const bName = playersMap.get(m.blackId || '')?.name || 'Black';
+      pgnChess.setHeader('Event', ctx.name);
+      pgnChess.setHeader('Round', m.roundName);
+      pgnChess.setHeader('White', wName);
+      pgnChess.setHeader('Black', bName);
+      pgnChess.setHeader('TimeControl', m.oddsLabel || m.timeControl.label);
+
+      const isOver = pgnChess.isGameOver();
+      if (isOver && m.stage === 'playoffs') {
+        // Defer finishing playoff move to full tournament tx so series advancement stays atomic
+        return { match: currentMatch, needsFullTx: true };
+      }
+
+      newIntegrityEvent = detectSuspiciousTimingEvent(m, action.playerId, moverColor, nowMs) || undefined;
+      if (isOver) {
+        finalizeMatchFromChess(matchesBox, m, pgnChess, playersMap, nowMs);
+      }
+      const afterStatus: string = m.status;
+      pgnChess.setHeader(
+        'Result',
+        afterStatus === 'finished'
+          ? m.winnerColor === 'w'
+            ? '1-0'
+            : m.winnerColor === 'b'
+            ? '0-1'
+            : '1/2-1/2'
+          : '*'
+      );
+      m.pgn = pgnChess.pgn();
+      return { match: m, newIntegrityEvent };
+    }
+
+    case 'OFFER_DRAW': {
+      if (m.status !== 'live') return { match: currentMatch };
+      if (m.whiteId === action.playerId) m.drawOfferFrom = 'w';
+      else if (m.blackId === action.playerId) m.drawOfferFrom = 'b';
+      return { match: m };
+    }
+
+    case 'RESPOND_DRAW': {
+      if (m.status !== 'live' || !m.drawOfferFrom) return { match: currentMatch };
+      const responderColor: Color | null =
+        m.whiteId === action.playerId ? 'w' : m.blackId === action.playerId ? 'b' : null;
+      if (!responderColor || responderColor === m.drawOfferFrom) return { match: currentMatch };
+      if (action.accept) {
+        if (m.stage === 'playoffs') return { match: currentMatch, needsFullTx: true };
+        if (m.isArmageddon && m.blackId) {
+          advanceMatchWinner(matchesBox, m.id, m.blackId, 'b', 'armageddon_draw', '0-1 (Draw Odds)', playersMap, nowMs);
+        } else {
+          m.status = 'finished';
+          m.winnerId = null;
+          m.winnerColor = null;
+          m.endReason = 'draw_agreement';
+          m.resultText = '½-½';
+          m.endedAt = nowMs;
+          m.lastMoveAt = null;
+          m.drawOfferFrom = null;
+          m.takebackOfferFrom = null;
+        }
+      } else {
+        m.drawOfferFrom = null;
+      }
+      return { match: m };
+    }
+
+    case 'REQUEST_TAKEBACK': {
+      if (!ctx.allowTakebacks) return { match: currentMatch, error: 'Takebacks are disabled by the host.' };
+      if (m.status !== 'live' || m.moves.length === 0) return { match: currentMatch };
+      const color: Color | null =
+        m.whiteId === action.playerId ? 'w' : m.blackId === action.playerId ? 'b' : null;
+      if (!color || !m.moves.some((mv) => mv.color === color)) return { match: currentMatch };
+      m.takebackOfferFrom = color;
+      return { match: m };
+    }
+
+    case 'RESPOND_TAKEBACK': {
+      if (m.status !== 'live' || !m.takebackOfferFrom) return { match: currentMatch };
+      const responderColor: Color | null =
+        m.whiteId === action.playerId ? 'w' : m.blackId === action.playerId ? 'b' : null;
+      if (!responderColor || responderColor === m.takebackOfferFrom) return { match: currentMatch };
+      const requester = m.takebackOfferFrom;
+      m.takebackOfferFrom = null;
+      if (!action.accept) return { match: m };
+      const lastMove = m.moves[m.moves.length - 1];
+      if (!lastMove) return { match: m };
+      const popCount = lastMove.color === requester ? 1 : m.moves.length >= 2 ? 2 : 1;
+      m.moves = m.moves.slice(0, Math.max(0, m.moves.length - popCount));
+      const replay = new Chess();
+      for (const mv of m.moves) {
+        replay.move({ from: mv.from, to: mv.to, promotion: mv.promotion as 'q' | 'r' | 'b' | 'n' | undefined });
+      }
+      m.fen = replay.fen();
+      m.turn = replay.turn();
+      replay.setHeader('Event', ctx.name);
+      replay.setHeader('Round', m.roundName);
+      replay.setHeader('White', playersMap.get(m.whiteId || '')?.name || 'White');
+      replay.setHeader('Black', playersMap.get(m.blackId || '')?.name || 'Black');
+      replay.setHeader('TimeControl', m.oddsLabel || m.timeControl.label);
+      replay.setHeader('Result', '*');
+      m.pgn = m.moves.length ? replay.pgn() : '';
+      m.drawOfferFrom = null;
+      if (m.moves.length === 0) {
+        m.whiteClockMs = m.whiteBaseMs;
+        m.blackClockMs = m.blackBaseMs;
+        m.lastMoveAt = nowMs;
+      } else {
+        const prev = m.moves[m.moves.length - 1];
+        m.whiteClockMs = prev.whiteClockMs;
+        m.blackClockMs = prev.blackClockMs;
+        m.lastMoveAt = nowMs;
+      }
+      return { match: m };
+    }
+
+    case 'RESIGN': {
+      if (m.status !== 'live' && m.status !== 'paused') return { match: currentMatch };
+      if (m.stage === 'playoffs') return { match: currentMatch, needsFullTx: true };
+      if (m.whiteId === action.playerId) {
+        advanceMatchWinner(matchesBox, m.id, m.blackId, 'b', 'resignation', '0-1', playersMap, nowMs);
+        if (m.moves.length > 0) updateMatchPgnResult(m, ctx.name, playersMap);
+      } else if (m.blackId === action.playerId) {
+        advanceMatchWinner(matchesBox, m.id, m.whiteId, 'w', 'resignation', '1-0', playersMap, nowMs);
+        if (m.moves.length > 0) updateMatchPgnResult(m, ctx.name, playersMap);
+      }
+      return { match: m };
+    }
+
+    case 'CLAIM_TIMEOUT': {
+      if (m.status !== 'live' || !m.lastMoveAt) return { match: currentMatch };
+      const elapsed = Math.max(0, nowMs - m.lastMoveAt);
+      if (m.turn === 'w' && m.whiteClockMs - elapsed <= 0) {
+        if (m.stage === 'playoffs') return { match: currentMatch, needsFullTx: true };
+        m.whiteClockMs = 0;
+        advanceMatchWinner(matchesBox, m.id, m.blackId, 'b', 'timeout', '0-1', playersMap, nowMs);
+        if (m.moves.length > 0) updateMatchPgnResult(m, ctx.name, playersMap);
+      } else if (m.turn === 'b' && m.blackClockMs - elapsed <= 0) {
+        if (m.stage === 'playoffs') return { match: currentMatch, needsFullTx: true };
+        m.blackClockMs = 0;
+        advanceMatchWinner(matchesBox, m.id, m.whiteId, 'w', 'timeout', '1-0', playersMap, nowMs);
+        if (m.moves.length > 0) updateMatchPgnResult(m, ctx.name, playersMap);
+      }
+      return { match: m };
+    }
+
+    default:
+      return { match: currentMatch, needsFullTx: true };
   }
 }
 
@@ -381,6 +823,12 @@ export function applyTournamentAction(
         (action.type === 'PLAYER_READY' || action.type === 'MAKE_MOVE')
       ) {
         return { tournament: current, error: 'Your account is currently suspended by the Host.' };
+      }
+      if (
+        isPlayerWithdrawn(actingPlayer) &&
+        (action.type === 'PLAYER_READY' || action.type === 'MAKE_MOVE')
+      ) {
+        return { tournament: current, error: 'You have withdrawn from this tournament.' };
       }
     }
 
@@ -486,8 +934,8 @@ export function applyTournamentAction(
         leagueMatches.every((m) => m.status === 'pending' && m.moves.length === 0)
       ) {
         // All league matches are still pending with no moves — rebuild cleanly with zero byes
-        const activePlayers = t.players.filter((pl) => !isPlayerBannedOrDQ(pl, t));
-        const bannedPlayers = t.players.filter((pl) => isPlayerBannedOrDQ(pl, t));
+        const activePlayers = t.players.filter((pl) => !isPlayerUnavailable(pl, t));
+        const inactivePlayers = t.players.filter((pl) => isPlayerUnavailable(pl, t));
         const sched = generateBergerRoundRobin({
           tournamentId: t.id,
           players: activePlayers,
@@ -498,13 +946,13 @@ export function applyTournamentAction(
         });
         t.players = [
           ...sched.players,
-          ...bannedPlayers.map((pl, idx) => ({ ...pl, seed: sched.players.length + idx + 1 })),
+          ...inactivePlayers.map((pl, idx) => ({ ...pl, seed: sched.players.length + idx + 1 })),
         ];
         t.matches = sched.matches;
         t.totalRounds = sched.totalRounds;
-      } else if (!hasPlayoffs && leagueMatches.length > 0 && !isPlayerBannedOrDQ(p, t)) {
-        // Mid-league late join: append pending fixtures against every existing non-DQ opponent
-        const opponents = t.players.filter((other) => other.id !== p.id && !isPlayerBannedOrDQ(other, t));
+      } else if (!hasPlayoffs && leagueMatches.length > 0 && !isPlayerUnavailable(p, t)) {
+        // Mid-league late join: append pending fixtures against every existing active opponent
+        const opponents = t.players.filter((other) => other.id !== p.id && !isPlayerUnavailable(other, t));
         const maxLeagueRound = leagueMatches.reduce((max, m) => Math.max(max, m.round), 0);
         const tc = t.defaultTimeControl || DEFAULT_TOURNAMENT_TIME_CONTROL;
         const oddsLabel = formatTimeOddsLabel(tc.baseMs, tc.incrementMs, tc.baseMs, tc.incrementMs);
@@ -747,7 +1195,7 @@ export function applyTournamentAction(
     }
 
     case 'BUILD_LEAGUE_SCHEDULE': {
-      const activePlayers = t.players.filter((p) => !isPlayerBannedOrDQ(p, t));
+      const activePlayers = t.players.filter((p) => !isPlayerUnavailable(p, t));
       if (activePlayers.length < 2) {
         return { tournament: current, error: 'Need at least 2 active players to build a Round-Robin schedule.' };
       }
@@ -762,9 +1210,9 @@ export function applyTournamentAction(
         autoOdds: Boolean(action.autoOdds),
         shuffle: Boolean(action.shuffle),
       });
-      // Keep banned players in roster for records
-      const bannedPlayers = t.players.filter((p) => isPlayerBannedOrDQ(p, t));
-      t.players = [...sched.players, ...bannedPlayers.map((p, idx) => ({ ...p, seed: sched.players.length + idx + 1 }))];
+      // Keep banned/withdrawn players in roster for records
+      const inactivePlayers = t.players.filter((p) => isPlayerUnavailable(p, t));
+      t.players = [...sched.players, ...inactivePlayers.map((p, idx) => ({ ...p, seed: sched.players.length + idx + 1 }))];
       t.matches = sched.matches;
       t.totalRounds = sched.totalRounds;
       t.roundRobinLegs = action.legs;
@@ -957,8 +1405,8 @@ export function applyTournamentAction(
           (action.leg === undefined || (m.leg || 1) === action.leg) &&
           (m.status === 'pending' || m.status === 'waiting') &&
           Boolean(m.whiteId && m.blackId) &&
-          !isPlayerBannedOrDQ(playersMap.get(m.whiteId!), t) &&
-          !isPlayerBannedOrDQ(playersMap.get(m.blackId!), t)
+          !isPlayerUnavailable(playersMap.get(m.whiteId!), t) &&
+          !isPlayerUnavailable(playersMap.get(m.blackId!), t)
       );
       if (eligible.length === 0) {
         return { tournament: current, error: 'No ready pending/waiting matches in this round.' };
@@ -1114,6 +1562,9 @@ export function applyTournamentAction(
       if (isPlayerBannedOrDQ(playersMap.get(m.whiteId), t) || isPlayerBannedOrDQ(playersMap.get(m.blackId), t)) {
         return { tournament: current, error: 'Cannot open a match with a disqualified player.' };
       }
+      if (isPlayerWithdrawn(playersMap.get(m.whiteId)) || isPlayerWithdrawn(playersMap.get(m.blackId))) {
+        return { tournament: current, error: 'Cannot open a match with a withdrawn player.' };
+      }
       if (m.status === 'pending') {
         m.status = 'waiting';
         m.whiteReady = false;
@@ -1134,10 +1585,14 @@ export function applyTournamentAction(
       }
       const p = playersMap.get(action.playerId);
       if (isPlayerBannedOrDQ(p, t)) return { tournament: current, error: 'Banned player cannot check in.' };
+      if (isPlayerWithdrawn(p)) return { tournament: current, error: 'Withdrawn player cannot check in.' };
       if (p?.disciplineStatus === 'suspended') return { tournament: current, error: 'Suspended player cannot check in.' };
       const oppId = m.whiteId === action.playerId ? m.blackId : m.whiteId;
       if (isPlayerBannedOrDQ(playersMap.get(oppId), t)) {
         return { tournament: current, error: 'Opponent is disqualified.' };
+      }
+      if (isPlayerWithdrawn(playersMap.get(oppId))) {
+        return { tournament: current, error: 'Opponent has withdrawn.' };
       }
 
       if (m.whiteId === action.playerId) m.whiteReady = action.ready;
@@ -1155,6 +1610,9 @@ export function applyTournamentAction(
       }
       if (isPlayerBannedOrDQ(playersMap.get(m.whiteId), t) || isPlayerBannedOrDQ(playersMap.get(m.blackId), t)) {
         return { tournament: current, error: 'Cannot start a match involving a disqualified player.' };
+      }
+      if (isPlayerWithdrawn(playersMap.get(m.whiteId)) || isPlayerWithdrawn(playersMap.get(m.blackId))) {
+        return { tournament: current, error: 'Cannot start a match involving a withdrawn player.' };
       }
       m.status = 'live';
       m.startedAt = m.startedAt || nowMs;
@@ -1751,6 +2209,78 @@ export function applyTournamentAction(
       break;
     }
 
+    case 'WITHDRAW_PLAYER': {
+      const p = playersMap.get(action.playerId);
+      if (!p) return { tournament: current, error: 'Player not found.' };
+      if (p.disciplineStatus === 'banned') {
+        return { tournament: current, error: 'Player is already permanently banned.' };
+      }
+      const reason = (action.reason || '').trim() || 'Withdrew from tournament (personal reason).';
+      p.disciplineStatus = 'withdrawn';
+      p.disciplineReason = reason;
+      p.disciplineAt = nowMs;
+      p.eliminated = true;
+
+      // Intentionally do NOT add to t.bans and do NOT strip Brilliant Move awards —
+      // this is a respectful withdrawal, not a cheating ban!
+      for (const m of Object.values(t.matches)) {
+        const inMatch = m.whiteId === p.id || m.blackId === p.id;
+        if (!inMatch) continue;
+        const shouldForfeit = m.status !== 'finished' || Boolean(action.forfeitFinished);
+        if (!shouldForfeit) continue;
+
+        const oppId = m.whiteId === p.id ? m.blackId : m.whiteId;
+        if (!oppId) {
+          // Unpopulated playoff slot: clear cleanly instead of soft-locking
+          if (m.whiteId === p.id) m.whiteId = null;
+          if (m.blackId === p.id) m.blackId = null;
+          m.status = 'pending';
+          continue;
+        }
+        const opp = playersMap.get(oppId);
+        // If opponent is also banned/withdrawn, do not award them a win
+        if (isPlayerUnavailable(opp, t)) {
+          m.status = 'finished';
+          m.winnerId = null;
+          m.winnerColor = null;
+          m.endReason = 'forfeit';
+          m.resultText = 'Forfeit';
+          m.endedAt = nowMs;
+          m.lastMoveAt = null;
+          m.drawOfferFrom = null;
+          m.takebackOfferFrom = null;
+          continue;
+        }
+        const oppColor: Color = oppId === m.whiteId ? 'w' : 'b';
+        m.integrityEvents = [
+          ...(m.integrityEvents || []).slice(-100),
+          {
+            id: uid('ev'),
+            matchId: m.id,
+            playerId: p.id,
+            type: 'player_withdrawn',
+            severity: 'info',
+            message: `Withdrew / Forfeited: ${reason}`,
+            suspicionDelta: 0,
+            timestamp: nowMs,
+            ply: m.moves.length,
+          },
+        ];
+        advanceMatchWinner(
+          t.matches,
+          m.id,
+          oppId,
+          oppColor,
+          'forfeit',
+          oppColor === 'w' ? '1-0 (Forfeit)' : '0-1 (Forfeit)',
+          playersMap,
+          nowMs
+        );
+        if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
+      }
+      break;
+    }
+
     case 'BAN_PLAYER': {
       const p = playersMap.get(action.playerId);
       if (!p) return { tournament: current, error: 'Player not found.' };
@@ -1830,12 +2360,27 @@ export function applyTournamentAction(
     case 'REINSTATE_PLAYER': {
       const p = playersMap.get(action.playerId);
       if (!p) return { tournament: current, error: 'Player not found.' };
+      const wasWithdrawn = p.disciplineStatus === 'withdrawn';
       p.disciplineStatus = 'active';
       p.disciplineReason = '';
       p.eliminated = false;
       p.suspicionScore = 0;
       const banKey = emailToDocKey(p.email || p.id);
       delete t.bans[banKey];
+
+      if (action.revertForfeits) {
+        for (const m of Object.values(t.matches)) {
+          const inMatch = m.whiteId === p.id || m.blackId === p.id;
+          if (!inMatch) continue;
+          if (m.status === 'finished' && m.endReason === 'forfeit' && (m.moves || []).length === 0) {
+            const oppId = m.whiteId === p.id ? m.blackId : m.whiteId;
+            if (!oppId || isPlayerUnavailable(playersMap.get(oppId), t)) continue;
+            resetGameBoard(m, false, m.isArmageddon, t.defaultTimeControl);
+            m.status = 'pending';
+          }
+        }
+      }
+
       const activeMatch = Object.values(t.matches).find(
         (m) => (m.whiteId === p.id || m.blackId === p.id) && m.status !== 'finished'
       );
@@ -1846,7 +2391,9 @@ export function applyTournamentAction(
           playerId: p.id,
           type: 'player_reinstated',
           severity: 'info',
-          message: action.reason?.trim() || 'Player reinstated by Host.',
+          message:
+            action.reason?.trim() ||
+            (wasWithdrawn ? 'Player rejoined tournament (reinstated by Host).' : 'Player reinstated by Host.'),
           timestamp: nowMs,
           ply: activeMatch.moves.length,
         });

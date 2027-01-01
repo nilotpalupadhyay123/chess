@@ -14,6 +14,8 @@ import {
 import {
   formatTimeOddsLabel,
   isPlayerBannedOrDQ,
+  isPlayerUnavailable,
+  isPlayerWithdrawn,
   suggestTimeOdds,
 } from './scoring';
 import { emailToDocKey, normalizeEmail } from '../config/tournamentConfig';
@@ -841,17 +843,17 @@ export function recomputeTournamentStandings(t: Tournament): Tournament {
 
   const resolveSafeAdvancement = (series: PlayoffSeriesSummary | null) => {
     if (!series?.clinched || !series.winnerId) return null;
-    const winBanned = isPlayerBannedOrDQ(pMap.get(series.winnerId), t);
-    const loseBanned = series.loserId ? isPlayerBannedOrDQ(pMap.get(series.loserId), t) : true;
-    if (!winBanned) {
+    const winUnavailable = isPlayerUnavailable(pMap.get(series.winnerId), t);
+    const loseUnavailable = series.loserId ? isPlayerUnavailable(pMap.get(series.loserId), t) : true;
+    if (!winUnavailable) {
       return {
         finalistId: series.winnerId,
-        thirdId: series.loserId && !loseBanned ? series.loserId : null,
+        thirdId: series.loserId && !loseUnavailable ? series.loserId : null,
       };
     }
-    // Disqualified SF winner cannot advance into the Grand Final; promote non-banned SF opponent instead
+    // Disqualified or withdrawn SF winner cannot advance into the Grand Final; promote active SF opponent instead
     return {
-      finalistId: series.loserId && !loseBanned ? series.loserId : null,
+      finalistId: series.loserId && !loseUnavailable ? series.loserId : null,
       thirdId: null,
     };
   };
@@ -867,35 +869,39 @@ export function recomputeTournamentStandings(t: Tournament): Tournament {
     assignSeriesSlot(thirdSeriesBefore, 'B', sf2Adv.thirdId);
   }
 
-  // Prevent 3rd-place soft-lock when one or both losers are already banned/DQ
+  // Prevent 3rd-place soft-lock when one or both losers are already banned/DQ or withdrawn
   if (thirdSeriesBefore) {
     for (const gm of thirdSeriesBefore.matches) {
       if (gm.status !== 'pending' && gm.status !== 'waiting') continue;
       if (!gm.whiteId || !gm.blackId) continue;
-      const wBan = isPlayerBannedOrDQ(pMap.get(gm.whiteId), t);
-      const bBan = isPlayerBannedOrDQ(pMap.get(gm.blackId), t);
-      if (wBan && !bBan) {
+      const wp = pMap.get(gm.whiteId);
+      const bp = pMap.get(gm.blackId);
+      const wOut = isPlayerUnavailable(wp, t);
+      const bOut = isPlayerUnavailable(bp, t);
+      const wIsWithdrawnOnly = isPlayerWithdrawn(wp) && !isPlayerBannedOrDQ(wp, t);
+      const bIsWithdrawnOnly = isPlayerWithdrawn(bp) && !isPlayerBannedOrDQ(bp, t);
+      if (wOut && !bOut) {
         gm.status = 'finished';
         gm.winnerId = gm.blackId;
         gm.winnerColor = 'b';
-        gm.endReason = 'disqualification';
-        gm.resultText = '0-1 (DQ)';
+        gm.endReason = wIsWithdrawnOnly ? 'forfeit' : 'disqualification';
+        gm.resultText = wIsWithdrawnOnly ? '0-1 (Forfeit)' : '0-1 (DQ)';
         gm.endedAt = gm.endedAt || Date.now();
         gm.lastMoveAt = null;
-      } else if (bBan && !wBan) {
+      } else if (bOut && !wOut) {
         gm.status = 'finished';
         gm.winnerId = gm.whiteId;
         gm.winnerColor = 'w';
-        gm.endReason = 'disqualification';
-        gm.resultText = '1-0 (DQ)';
+        gm.endReason = bIsWithdrawnOnly ? 'forfeit' : 'disqualification';
+        gm.resultText = bIsWithdrawnOnly ? '1-0 (Forfeit)' : '1-0 (DQ)';
         gm.endedAt = gm.endedAt || Date.now();
         gm.lastMoveAt = null;
-      } else if (wBan && bBan) {
+      } else if (wOut && bOut) {
         gm.status = 'finished';
         gm.winnerId = null;
         gm.winnerColor = null;
-        gm.endReason = 'disqualification';
-        gm.resultText = 'DQ';
+        gm.endReason = wIsWithdrawnOnly && bIsWithdrawnOnly ? 'forfeit' : 'disqualification';
+        gm.resultText = wIsWithdrawnOnly && bIsWithdrawnOnly ? 'Forfeit' : 'DQ';
         gm.endedAt = gm.endedAt || Date.now();
         gm.lastMoveAt = null;
       }
@@ -978,7 +984,10 @@ export function recomputeTournamentStandings(t: Tournament): Tournament {
 
   const nextPlayers = (t.players || []).map((p) => ({
     ...p,
-    eliminated: p.disciplineStatus === 'banned' || playoffLosers.has(p.id),
+    eliminated:
+      p.disciplineStatus === 'banned' ||
+      p.disciplineStatus === 'withdrawn' ||
+      playoffLosers.has(p.id),
   }));
 
   const out: Tournament = {

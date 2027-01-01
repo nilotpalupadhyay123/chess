@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Chess, Square } from 'chess.js';
 import { ChessPiece } from '../chess/pieces';
 import { ClassificationIcon } from './ClassificationIcon';
@@ -34,6 +34,17 @@ interface ChessBoardProps {
   badge?: { square: string; classification: MoveClassification } | null;
   showCoordinates?: boolean;
   className?: string;
+}
+
+interface ActiveDrag {
+  from: string;
+  piece: string;
+  pointerId: number;
+  sqSize: number;
+  startX: number;
+  startY: number;
+  x: number;
+  y: number;
 }
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
@@ -127,7 +138,7 @@ function getPseudoLegalTargetsForPremove(from: string, piece: string): string[] 
   return targets;
 }
 
-export const ChessBoard: React.FC<ChessBoardProps> = ({
+const ChessBoardInner: React.FC<ChessBoardProps> = ({
   fen,
   orientation,
   themeId = 'green',
@@ -147,15 +158,21 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   className = '',
 }) => {
   const boardRef = useRef<HTMLDivElement>(null);
+  const floatingPieceRef = useRef<HTMLDivElement>(null);
   const theme = BOARD_THEMES[themeId] || BOARD_THEMES.green;
 
   const [selected, setSelected] = useState<string | null>(null);
-  const [dragState, setDragState] = useState<{
+  // Visual drag trigger ONLY — actual drag coordinates & lifecycle live in dragRef synchronously
+  // so rapid mouse/trackpad drag-and-drop never drops a move due to React state batching!
+  const [dragVisual, setDragVisual] = useState<{
     from: string;
     piece: string;
+    sqSize: number;
     x: number;
     y: number;
   } | null>(null);
+  const dragRef = useRef<ActiveDrag | null>(null);
+
   const [promotionPending, setPromotionPending] = useState<{
     from: string;
     to: string;
@@ -167,50 +184,8 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   const [userArrows, setUserArrows] = useState<BoardArrow[]>([]);
   const [userHighlights, setUserHighlights] = useState<Record<string, string>>({});
   const [previewArrow, setPreviewArrow] = useState<BoardArrow | null>(null);
-  const arrowDragRef = useRef<{ from: string; color: string; isRight: boolean } | null>(null);
+  const arrowDragRef = useRef<{ from: string; color: string; isRight: boolean; pointerId: number } | null>(null);
   const drawTapOriginRef = useRef<string | null>(null);
-
-  React.useEffect(() => {
-    if (!interactive) {
-      setPromotionPending(null);
-      setDragState(null);
-      setSelected(null);
-      return;
-    }
-    const board = parseFenBoard(fen);
-    const activePieces = playerColor ? applyPremovesToMap(board, premoves) : board;
-    setSelected((prev) => {
-      if (!prev) return null;
-      const p = activePieces.get(prev);
-      if (!p) return null;
-      if (playerColor && p[0] !== playerColor) return null;
-      return prev;
-    });
-    setDragState((prev) => {
-      if (!prev) return null;
-      const p = activePieces.get(prev.from);
-      if (!p || p !== prev.piece) return null;
-      return prev;
-    });
-    setPromotionPending((prev) => {
-      if (!prev) return null;
-      if (prev.isPremove) {
-        const p = activePieces.get(prev.from);
-        return p && p[0] === prev.color ? prev : null;
-      }
-      return null;
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fen, interactive, playerColor]);
-
-  React.useEffect(() => {
-    if (clearArrowsSignal > 0) {
-      setUserArrows([]);
-      setUserHighlights({});
-      setPreviewArrow(null);
-      drawTapOriginRef.current = null;
-    }
-  }, [clearArrowsSignal]);
 
   const chess = useMemo(() => {
     try {
@@ -222,7 +197,6 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
 
   const realPieces = useMemo(() => parseFenBoard(fen), [fen]);
   const displayPieces = useMemo(() => applyPremovesToMap(realPieces, premoves), [realPieces, premoves]);
-
   const isMyTurn = playerColor ? chess.turn() === playerColor : true;
 
   const checkedKingSquare = useMemo(() => {
@@ -260,6 +234,80 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     return s;
   }, [premoves]);
 
+  // Synchronous ref mirror for global window pointer handlers (eliminates stale closures completely!)
+  const latestRef = useRef({
+    fen,
+    orientation,
+    interactive,
+    playerColor,
+    allowPremoves,
+    premoves,
+    onPremovesChange,
+    onMove,
+    chess,
+    realPieces,
+    displayPieces,
+    isMyTurn,
+  });
+  latestRef.current = {
+    fen,
+    orientation,
+    interactive,
+    playerColor,
+    allowPremoves,
+    premoves,
+    onPremovesChange,
+    onMove,
+    chess,
+    realPieces,
+    displayPieces,
+    isMyTurn,
+  };
+
+  useEffect(() => {
+    if (!interactive) {
+      setPromotionPending(null);
+      dragRef.current = null;
+      setDragVisual(null);
+      setSelected(null);
+      return;
+    }
+    const board = parseFenBoard(fen);
+    const activePieces = playerColor ? applyPremovesToMap(board, premoves) : board;
+    setSelected((prev) => {
+      if (!prev) return null;
+      const p = activePieces.get(prev);
+      if (!p) return null;
+      if (playerColor && p[0] !== playerColor) return null;
+      return prev;
+    });
+    if (dragRef.current) {
+      const p = activePieces.get(dragRef.current.from);
+      if (!p || p !== dragRef.current.piece) {
+        dragRef.current = null;
+        setDragVisual(null);
+      }
+    }
+    setPromotionPending((prev) => {
+      if (!prev) return null;
+      if (prev.isPremove) {
+        const p = activePieces.get(prev.from);
+        return p && p[0] === prev.color ? prev : null;
+      }
+      return null;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fen, interactive, playerColor]);
+
+  useEffect(() => {
+    if (clearArrowsSignal > 0) {
+      setUserArrows([]);
+      setUserHighlights({});
+      setPreviewArrow(null);
+      drawTapOriginRef.current = null;
+    }
+  }, [clearArrowsSignal]);
+
   const getSquareFromPoint = (clientX: number, clientY: number): string | null => {
     const el = boardRef.current;
     if (!el) return null;
@@ -267,11 +315,13 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     if (rect.width <= 0 || rect.height <= 0) return null;
     const relX = (clientX - rect.left) / rect.width;
     const relY = (clientY - rect.top) / rect.height;
-    if (relX < 0 || relX >= 1 || relY < 0 || relY >= 1) return null;
-    const col = Math.floor(relX * 8);
-    const row = Math.floor(relY * 8);
-    const file = orientation === 'w' ? FILES[col] : FILES[7 - col];
-    const rank = orientation === 'w' ? RANKS[row] : RANKS[7 - row];
+    // Allow small border tolerance so drops right on the edge of the a/h file or 1/8 rank register cleanly
+    if (relX < -0.04 || relX > 1.04 || relY < -0.04 || relY > 1.04) return null;
+    const col = Math.min(7, Math.max(0, Math.floor(relX * 8)));
+    const row = Math.min(7, Math.max(0, Math.floor(relY * 8)));
+    const ori = latestRef.current.orientation;
+    const file = ori === 'w' ? FILES[col] : FILES[7 - col];
+    const rank = ori === 'w' ? RANKS[row] : RANKS[7 - row];
     return `${file}${rank}`;
   };
 
@@ -281,48 +331,54 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   };
 
   const attemptMoveOrPremove = (from: string, to: string, explicitPromo?: string) => {
-    if (!interactive || from === to) {
+    const ctx = latestRef.current;
+    if (!ctx.interactive || from === to) {
       setSelected(null);
       return;
     }
 
     // If waiting for opponent's turn -> queue premove!
-    if (playerColor && !isMyTurn) {
-      if (!allowPremoves || !onPremovesChange) return;
-      const piece = displayPieces.get(from);
-      if (!piece || piece[0] !== playerColor) return;
+    if (ctx.playerColor && !ctx.isMyTurn) {
+      if (!ctx.allowPremoves || !ctx.onPremovesChange) return;
+      const piece = ctx.displayPieces.get(from);
+      if (!piece || piece[0] !== ctx.playerColor) return;
       const targets = getPseudoLegalTargetsForPremove(from, piece);
       if (!targets.includes(to)) {
         setSelected(null);
         return;
       }
       if (!explicitPromo && isPromotionMove(from, to, piece)) {
-        setPromotionPending({ from, to, isPremove: true, color: playerColor });
+        setPromotionPending({ from, to, isPremove: true, color: ctx.playerColor });
         setSelected(null);
         return;
       }
-      onPremovesChange([...premoves, { from, to, promotion: explicitPromo }]);
+      ctx.onPremovesChange([...ctx.premoves, { from, to, promotion: explicitPromo }]);
       setSelected(null);
       return;
     }
 
     // Normal legal move
-    const piece = realPieces.get(from);
+    const piece = ctx.realPieces.get(from);
     if (!piece) {
       setSelected(null);
       return;
     }
-    if (playerColor && piece[0] !== playerColor) {
+    if (ctx.playerColor && piece[0] !== ctx.playerColor) {
       setSelected(null);
       return;
     }
 
-    const moves = chess.moves({ square: from as Square, verbose: true });
-    const match = moves.find((m) => m.to === to);
+    let moves: ReturnType<Chess['moves']> = [];
+    try {
+      moves = ctx.chess.moves({ square: from as Square, verbose: true });
+    } catch {
+      moves = [];
+    }
+    const match = (moves as Array<{ to: string; promotion?: string }>).find((m) => m.to === to);
     if (!match) {
       // Allow switching selection to another own piece
-      const targetPiece = realPieces.get(to);
-      if (targetPiece && (!playerColor || targetPiece[0] === playerColor) && targetPiece[0] === chess.turn()) {
+      const targetPiece = ctx.realPieces.get(to);
+      if (targetPiece && (!ctx.playerColor || targetPiece[0] === ctx.playerColor) && targetPiece[0] === ctx.chess.turn()) {
         setSelected(to);
       } else {
         setSelected(null);
@@ -336,7 +392,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       return;
     }
 
-    onMove?.(from, to, explicitPromo || (match.promotion ? 'q' : undefined));
+    ctx.onMove?.(from, to, explicitPromo || (match.promotion ? 'q' : undefined));
     setSelected(null);
     setUserArrows([]);
     setUserHighlights({});
@@ -362,7 +418,146 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     });
   };
 
+  const finishArrowDrag = (pointerId: number, clientX: number, clientY: number) => {
+    const ad = arrowDragRef.current;
+    if (!ad || ad.pointerId !== pointerId) return;
+    arrowDragRef.current = null;
+    setPreviewArrow(null);
+    try {
+      boardRef.current?.releasePointerCapture?.(pointerId);
+    } catch {
+      // ignore
+    }
+    const toSq = getSquareFromPoint(clientX, clientY);
+    const { from: fromSq, color, isRight } = ad;
+
+    if (!toSq || toSq === fromSq) {
+      const ctx = latestRef.current;
+      // Right-click tap cancels queued premoves if any exist
+      if (isRight && ctx.premoves.length > 0 && ctx.onPremovesChange) {
+        ctx.onPremovesChange([]);
+        setSelected(null);
+        return;
+      }
+      // In drawMode allow tap-tap arrow drawing (tap origin -> tap target), or highlight same square
+      if (!isRight && drawTapOriginRef.current && drawTapOriginRef.current !== fromSq) {
+        const origin = drawTapOriginRef.current;
+        toggleArrow(origin, fromSq, color);
+        setUserHighlights((prev) => {
+          if (!prev[origin]) return prev;
+          const next = { ...prev };
+          delete next[origin];
+          return next;
+        });
+        drawTapOriginRef.current = null;
+        return;
+      }
+      if (!isRight) {
+        drawTapOriginRef.current = drawTapOriginRef.current === fromSq ? null : fromSq;
+      }
+      toggleHighlight(fromSq, color.replace(/0\.88\)$/, '0.52)').replace(/0\.85\)$/, '0.52)'));
+    } else {
+      drawTapOriginRef.current = null;
+      toggleArrow(fromSq, toSq, color);
+    }
+  };
+
+  const finishPieceDrag = (pointerId: number, clientX: number, clientY: number, cancelled = false) => {
+    const active = dragRef.current;
+    if (!active || active.pointerId !== pointerId) return;
+    dragRef.current = null;
+    setDragVisual(null);
+    try {
+      boardRef.current?.releasePointerCapture?.(pointerId);
+    } catch {
+      // ignore
+    }
+    if (cancelled) return;
+    const targetSq = getSquareFromPoint(clientX, clientY);
+    if (targetSq && targetSq !== active.from) {
+      attemptMoveOrPremove(active.from, targetSq);
+    }
+  };
+
+  // Global window pointer listeners guarantee smooth 60/120fps drag & reliable drop
+  // even when moving rapidly, releasing near edges, or when pointer capture fails.
+  useEffect(() => {
+    const onWinMove = (e: PointerEvent) => {
+      const ad = arrowDragRef.current;
+      if (ad && ad.pointerId === e.pointerId) {
+        const hoverSq = getSquareFromPoint(e.clientX, e.clientY);
+        if (hoverSq && hoverSq !== ad.from) {
+          setPreviewArrow({ from: ad.from, to: hoverSq, color: ad.color });
+        } else {
+          setPreviewArrow(null);
+        }
+        return;
+      }
+
+      const active = dragRef.current;
+      if (!active || active.pointerId !== e.pointerId) return;
+      const el = boardRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      active.x = x;
+      active.y = y;
+
+      // Update floating piece DOM node directly with zero React re-render overhead!
+      if (floatingPieceRef.current) {
+        const tx = x - active.sqSize * 0.56;
+        const ty = y - active.sqSize * 0.6;
+        floatingPieceRef.current.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+      }
+    };
+
+    const onWinUp = (e: PointerEvent) => {
+      if (arrowDragRef.current?.pointerId === e.pointerId) {
+        finishArrowDrag(e.pointerId, e.clientX, e.clientY);
+        return;
+      }
+      if (dragRef.current?.pointerId === e.pointerId) {
+        finishPieceDrag(e.pointerId, e.clientX, e.clientY, false);
+      }
+    };
+
+    const onWinCancel = (e: PointerEvent) => {
+      if (arrowDragRef.current?.pointerId === e.pointerId) {
+        arrowDragRef.current = null;
+        setPreviewArrow(null);
+        return;
+      }
+      if (dragRef.current?.pointerId === e.pointerId) {
+        finishPieceDrag(e.pointerId, e.clientX, e.clientY, true);
+      }
+    };
+
+    const onWinBlur = () => {
+      arrowDragRef.current = null;
+      setPreviewArrow(null);
+      if (dragRef.current) {
+        dragRef.current = null;
+        setDragVisual(null);
+      }
+    };
+
+    window.addEventListener('pointermove', onWinMove, { passive: true });
+    window.addEventListener('pointerup', onWinUp);
+    window.addEventListener('pointercancel', onWinCancel);
+    window.addEventListener('blur', onWinBlur);
+    return () => {
+      window.removeEventListener('pointermove', onWinMove);
+      window.removeEventListener('pointerup', onWinUp);
+      window.removeEventListener('pointercancel', onWinCancel);
+      window.removeEventListener('blur', onWinBlur);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const handlePointerDown = (e: React.PointerEvent, sq: string) => {
+    if (!e.isPrimary && e.pointerType === 'touch') return;
+
     // Right-click ALWAYS draws arrows/highlights (even during review/live/spectator!)
     if (e.button === 2) {
       e.preventDefault();
@@ -374,9 +569,13 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
         : e.ctrlKey
         ? 'rgba(235, 97, 80, 0.88)'
         : drawColor;
-      arrowDragRef.current = { from: sq, color, isRight: true };
+      arrowDragRef.current = { from: sq, color, isRight: true, pointerId: e.pointerId };
       setPreviewArrow(null);
-      boardRef.current?.setPointerCapture?.(e.pointerId);
+      try {
+        boardRef.current?.setPointerCapture?.(e.pointerId);
+      } catch {
+        // window listeners handle fallback seamlessly
+      }
       return;
     }
     if (e.button !== 0) return;
@@ -385,9 +584,13 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     if (drawMode) {
       e.preventDefault();
       e.stopPropagation();
-      arrowDragRef.current = { from: sq, color: drawColor, isRight: false };
+      arrowDragRef.current = { from: sq, color: drawColor, isRight: false, pointerId: e.pointerId };
       setPreviewArrow(null);
-      boardRef.current?.setPointerCapture?.(e.pointerId);
+      try {
+        boardRef.current?.setPointerCapture?.(e.pointerId);
+      } catch {
+        // window listeners handle fallback seamlessly
+      }
       return;
     }
 
@@ -402,8 +605,9 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     const pieces = playerColor && !isMyTurn ? displayPieces : realPieces;
     const piece = pieces.get(sq);
 
-    // If a piece is already selected and clicking a target square -> move!
+    // If a piece is already selected and clicking a target square -> move immediately!
     if (selected && selected !== sq && legalTargets.has(sq)) {
+      e.preventDefault();
       attemptMoveOrPremove(selected, sq);
       return;
     }
@@ -418,107 +622,31 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       e.preventDefault();
       setSelected(sq);
       const rect = boardRef.current?.getBoundingClientRect();
-      if (rect) {
-        setDragState({
+      if (rect && rect.width > 0) {
+        const sqSize = rect.width / 8;
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        // Commit synchronously BEFORE setDragVisual so rapid 1-frame drag-and-drop always succeeds!
+        dragRef.current = {
           from: sq,
           piece,
-          x: e.clientX - rect.left,
-          y: e.clientY - rect.top,
-        });
-        boardRef.current?.setPointerCapture?.(e.pointerId);
+          pointerId: e.pointerId,
+          sqSize,
+          startX: x,
+          startY: y,
+          x,
+          y,
+        };
+        setDragVisual({ from: sq, piece, sqSize, x, y });
+        try {
+          boardRef.current?.setPointerCapture?.(e.pointerId);
+        } catch {
+          // window listeners guarantee drop even without pointer capture
+        }
       }
     } else {
       setSelected(null);
     }
-  };
-
-  const handleBoardPointerMove = (e: React.PointerEvent) => {
-    if (arrowDragRef.current) {
-      const hoverSq = getSquareFromPoint(e.clientX, e.clientY);
-      if (hoverSq && hoverSq !== arrowDragRef.current.from) {
-        setPreviewArrow({
-          from: arrowDragRef.current.from,
-          to: hoverSq,
-          color: arrowDragRef.current.color,
-        });
-      } else {
-        setPreviewArrow(null);
-      }
-      return;
-    }
-    if (!dragState || !boardRef.current) return;
-    const rect = boardRef.current.getBoundingClientRect();
-    setDragState((prev) =>
-      prev ? { ...prev, x: e.clientX - rect.left, y: e.clientY - rect.top } : null
-    );
-  };
-
-  const handleBoardPointerUp = (e: React.PointerEvent) => {
-    if (arrowDragRef.current) {
-      const { from: fromSq, color, isRight } = arrowDragRef.current;
-      arrowDragRef.current = null;
-      setPreviewArrow(null);
-      try {
-        boardRef.current?.releasePointerCapture?.(e.pointerId);
-      } catch {
-        // ignore
-      }
-      const toSq = getSquareFromPoint(e.clientX, e.clientY);
-
-      if (!toSq || toSq === fromSq) {
-        // Right-click tap cancels queued premoves if any exist
-        if (isRight && premoves.length > 0 && onPremovesChange) {
-          onPremovesChange([]);
-          setSelected(null);
-          return;
-        }
-        // In drawMode allow tap-tap arrow drawing (tap origin -> tap target), or highlight same square
-        if (!isRight && drawTapOriginRef.current && drawTapOriginRef.current !== fromSq) {
-          const origin = drawTapOriginRef.current;
-          toggleArrow(origin, fromSq, color);
-          setUserHighlights((prev) => {
-            if (!prev[origin]) return prev;
-            const next = { ...prev };
-            delete next[origin];
-            return next;
-          });
-          drawTapOriginRef.current = null;
-          return;
-        }
-        if (!isRight) {
-          drawTapOriginRef.current = drawTapOriginRef.current === fromSq ? null : fromSq;
-        }
-        toggleHighlight(fromSq, color.replace(/0\.88\)$/, '0.52)').replace(/0\.85\)$/, '0.52)'));
-      } else {
-        drawTapOriginRef.current = null;
-        toggleArrow(fromSq, toSq, color);
-      }
-      return;
-    }
-
-    if (!dragState) return;
-    try {
-      boardRef.current?.releasePointerCapture?.(e.pointerId);
-    } catch {
-      // ignore
-    }
-    const targetSq = getSquareFromPoint(e.clientX, e.clientY);
-    const fromSq = dragState.from;
-    setDragState(null);
-    if (targetSq && targetSq !== fromSq) {
-      attemptMoveOrPremove(fromSq, targetSq);
-    }
-  };
-
-  const handleBoardPointerCancel = (e: React.PointerEvent) => {
-    try {
-      boardRef.current?.releasePointerCapture?.(e.pointerId);
-    } catch {
-      // ignore
-    }
-    arrowDragRef.current = null;
-    setPreviewArrow(null);
-    setDragState(null);
   };
 
   const renderedRanks = orientation === 'w' ? RANKS : [...RANKS].reverse();
@@ -528,16 +656,14 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     ...userArrows,
     ...(previewArrow ? [previewArrow] : []),
   ];
-  const squareCountPx = boardRef.current ? boardRef.current.clientWidth / 8 : 64;
 
   return (
     <div className={`relative select-none ${className}`}>
       <div
         ref={boardRef}
         className="chess-board-no-select relative grid aspect-square w-full grid-cols-8 grid-rows-8 overflow-hidden rounded-[6px] shadow-[0_12px_36px_rgba(0,0,0,0.45)]"
-        onPointerMove={handleBoardPointerMove}
-        onPointerUp={handleBoardPointerUp}
-        onPointerCancel={handleBoardPointerCancel}
+        style={{ touchAction: 'none' }}
+        onDragStart={(e) => e.preventDefault()}
         onContextMenu={(e) => e.preventDefault()}
       >
         {renderedRanks.map((rank, rIdx) =>
@@ -554,7 +680,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             const isPremove = premoveSquares.has(sq);
             const isChecked = checkedKingSquare === sq;
             const piece = displayPieces.get(sq);
-            const isDraggedOrigin = dragState?.from === sq;
+            const isDraggedOrigin = dragVisual?.from === sq;
             const isTarget = legalTargets.has(sq);
             const customHighlight = userHighlights[sq];
 
@@ -576,8 +702,8 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                 data-square={sq}
                 className={`relative flex items-center justify-center ${
                   isChecked ? 'chess-square-check' : ''
-                } ${isLastDest && piece ? 'animate-capture-flash' : ''}`}
-                style={{ backgroundColor: bg }}
+                }`}
+                style={{ backgroundColor: bg, touchAction: 'none' }}
                 onPointerDown={(e) => handlePointerDown(e, sq)}
               >
                 {customHighlight && (
@@ -621,7 +747,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                 {/* Piece */}
                 {piece && !isDraggedOrigin && (
                   <div
-                    className={`pointer-events-none h-[84%] w-[84%] transition-transform duration-75 ${
+                    className={`pointer-events-none h-[84%] w-[84%] ${
                       isLastDest ? 'animate-piece-settle' : ''
                     }`}
                   >
@@ -629,9 +755,9 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                   </div>
                 )}
 
-                {/* Game Review move classification badge (custom SVG!) */}
+                {/* Game Review move classification badge (no CSS drop-shadow filter!) */}
                 {badge && badge.square === sq && (
-                  <div className="animate-pop-in pointer-events-none absolute right-[2px] top-[2px] z-20 drop-shadow-[0_2px_4px_rgba(0,0,0,0.55)]">
+                  <div className="animate-pop-in pointer-events-none absolute right-[2px] top-[2px] z-20 rounded-full shadow-[0_2px_4px_rgba(0,0,0,0.55)]">
                     <ClassificationIcon classification={badge.classification} size={23} />
                   </div>
                 )}
@@ -690,18 +816,18 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
           </svg>
         )}
 
-        {/* Dragged Piece floating under pointer */}
-        {dragState && (
+        {/* Dragged Piece floating under pointer (moved via translate3d directly on DOM ref for 60/120fps) */}
+        {dragVisual && (
           <div
-            className="pointer-events-none absolute z-30"
+            ref={floatingPieceRef}
+            className="pointer-events-none absolute left-0 top-0 z-30 will-change-transform"
             style={{
-              width: squareCountPx * 1.12,
-              height: squareCountPx * 1.12,
-              left: dragState.x - squareCountPx * 0.56,
-              top: dragState.y - squareCountPx * 0.62,
+              width: dragVisual.sqSize * 1.12,
+              height: dragVisual.sqSize * 1.12,
+              transform: `translate3d(${dragVisual.x - dragVisual.sqSize * 0.56}px, ${dragVisual.y - dragVisual.sqSize * 0.6}px, 0)`,
             }}
           >
-            <ChessPiece piece={dragState.piece} className="h-full w-full" />
+            <ChessPiece piece={dragVisual.piece} className="h-full w-full" />
           </div>
         )}
 
@@ -760,3 +886,5 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     </div>
   );
 };
+
+export const ChessBoard = React.memo(ChessBoardInner);

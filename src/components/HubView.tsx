@@ -1116,7 +1116,7 @@ export const HubView: React.FC<HubViewProps> = ({
                   .map((row) => (
                     <tr
                       key={row.player.id}
-                      className={`transition hover:bg-white/[0.03] ${row.isDisqualified ? 'opacity-65' : ''}`}
+                      className={`transition hover:bg-white/[0.03] ${row.isDisqualified || row.isWithdrawn ? 'opacity-65' : ''}`}
                     >
                       <td className="font-mono-tabular px-4 py-3 font-bold text-slate-400">
                         #{row.player.seed}

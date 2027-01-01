@@ -73,6 +73,13 @@ export const DisciplineBadge: React.FC<{ status?: Player['disciplineStatus'] }> 
       </span>
     );
   }
+  if (status === 'withdrawn') {
+    return (
+      <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-400/45 bg-slate-500/20 px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wider text-slate-200">
+        WITHDRAWN
+      </span>
+    );
+  }
   if (status === 'suspended') {
     return (
       <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wider text-amber-200">

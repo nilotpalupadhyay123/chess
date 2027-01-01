@@ -99,7 +99,7 @@ export const FINAL_OPENING_TIME_CONTROL: TimeControl = {
 
 export type EntryTier = 'PAID' | 'FREE';
 
-export type AccountDisciplineStatus = 'active' | 'warned' | 'suspended' | 'banned';
+export type AccountDisciplineStatus = 'active' | 'warned' | 'suspended' | 'withdrawn' | 'banned';
 
 export type TournamentFormat = 'league_playoffs';
 
@@ -188,6 +188,7 @@ export type IntegrityEventType =
   | 'suspicious_timing'
   | 'host_warning'
   | 'player_suspended'
+  | 'player_withdrawn'
   | 'player_banned'
   | 'player_reinstated';
 

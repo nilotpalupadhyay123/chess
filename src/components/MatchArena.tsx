@@ -153,8 +153,9 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   onBack,
   onReviewGame,
 }) => {
-  const isWhitePlayer = Boolean(currentPlayerId && match.whiteId === currentPlayerId && role === 'player');
-  const isBlackPlayer = Boolean(currentPlayerId && match.blackId === currentPlayerId && role === 'player');
+  // Host can also be a registered player in their own match — do NOT gate on role === 'player'!
+  const isWhitePlayer = Boolean(currentPlayerId && match.whiteId === currentPlayerId);
+  const isBlackPlayer = Boolean(currentPlayerId && match.blackId === currentPlayerId);
   const isActiveParticipant = isWhitePlayer || isBlackPlayer;
   const evalLocked = isActiveParticipant || engineLocked;
   const isHost = role === 'host';
@@ -174,6 +175,14 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const [copiedPgn, setCopiedPgn] = useState(false);
   const [finishedOverlayDismissed, setFinishedOverlayDismissed] = useState(false);
   const [moveError, setMoveError] = useState('');
+  const [optimisticMove, setOptimisticMove] = useState<{
+    baseFen: string;
+    fen: string;
+    from: string;
+    to: string;
+    san: string;
+    submittedAt: number;
+  } | null>(null);
   const [nowMs, setNowMs] = useState(getServerNow());
   const [feedsPaused, setFeedsPaused] = useState(false);
   const [expandedFeed, setExpandedFeed] = useState<{
@@ -292,22 +301,46 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     if (playerColor) setOrientation(playerColor);
   }, [playerColor]);
 
-  // Smooth clock ticker
+  // Adaptive clock ticker: 250ms while both clocks >= 20s, 100ms in scramble (< 20s) to cut re-render load!
+  const isLowClockScramble =
+    match.status === 'live' && (match.whiteClockMs < 25_000 || match.blackClockMs < 25_000);
   useEffect(() => {
-    const id = window.setInterval(() => setNowMs(getServerNow()), 100);
+    const tickMs = match.status === 'live' ? (isLowClockScramble ? 100 : 250) : 1000;
+    const id = window.setInterval(() => setNowMs(getServerNow()), tickMs);
     return () => clearInterval(id);
-  }, [getServerNow]);
+  }, [getServerNow, match.status, isLowClockScramble]);
 
-  const clocks = getLiveClocks(match, nowMs);
+  const rawClocks = getLiveClocks(match, nowMs);
+  // While waiting for server echo of an optimistic move, freeze our own clock preview and show opponent's running
+  const activeOptimistic = optimisticMove && optimisticMove.baseFen === match.fen ? optimisticMove : null;
+  const clocks = activeOptimistic
+    ? {
+        w:
+          match.turn === 'w'
+            ? Math.max(0, match.whiteClockMs - Math.max(0, activeOptimistic.submittedAt - (match.lastMoveAt || activeOptimistic.submittedAt)))
+            : Math.max(0, match.whiteClockMs - Math.max(0, nowMs - activeOptimistic.submittedAt)),
+        b:
+          match.turn === 'b'
+            ? Math.max(0, match.blackClockMs - Math.max(0, activeOptimistic.submittedAt - (match.lastMoveAt || activeOptimistic.submittedAt)))
+            : Math.max(0, match.blackClockMs - Math.max(0, nowMs - activeOptimistic.submittedAt)),
+      }
+    : rawClocks;
 
-  // Reset timeout-claim guard whenever switching matches
+  // Reset timeout-claim & optimistic move guards whenever switching matches or when server confirms move
   useEffect(() => {
     timeoutClaimedRef.current = false;
     inFlightPremoveFenRef.current = null;
+    setOptimisticMove(null);
     setResignConfirm(false);
     setFinishedOverlayDismissed(false);
     setMoveError('');
   }, [match.id]);
+
+  useEffect(() => {
+    if (optimisticMove && (match.fen !== optimisticMove.baseFen || match.status !== 'live')) {
+      setOptimisticMove(null);
+    }
+  }, [match.fen, match.status, optimisticMove]);
 
   useEffect(() => {
     if (match.status !== 'finished') setFinishedOverlayDismissed(false);
@@ -354,7 +387,8 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     }
   }, [clocks.w, clocks.b, playerColor, match.status]);
 
-  // Audio feedback
+  // Audio feedback (suppress duplicate sound if optimisticMove already played it!)
+  const optimisticSoundedFenRef = useRef<string | null>(null);
   useEffect(() => {
     if (prevStatusRef.current !== 'live' && match.status === 'live') playGameStartSound();
     if (prevStatusRef.current !== 'finished' && match.status === 'finished') {
@@ -366,14 +400,19 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     if (matchMoves.length < prevPlyRef.current) {
       setPremoves([]);
       inFlightPremoveFenRef.current = null;
+      optimisticSoundedFenRef.current = null;
     }
     if (matchMoves.length > prevPlyRef.current) {
       const last = matchMoves[matchMoves.length - 1];
-      if (last.san.includes('#') || last.san.includes('+')) playCheckSound();
-      else if (last.san.includes('=')) playPromoteSound();
-      else if (last.san === 'O-O' || last.san === 'O-O-O') playCastleSound();
-      else if (last.san.includes('x')) playCaptureSound();
-      else playMoveSound();
+      if (optimisticSoundedFenRef.current === last.fen) {
+        optimisticSoundedFenRef.current = null;
+      } else {
+        if (last.san.includes('#') || last.san.includes('+')) playCheckSound();
+        else if (last.san.includes('=')) playPromoteSound();
+        else if (last.san === 'O-O' || last.san === 'O-O-O') playCastleSound();
+        else if (last.san.includes('x')) playCaptureSound();
+        else playMoveSound();
+      }
     }
     prevPlyRef.current = matchMoves.length;
   }, [matchMoves.length, match.status, matchMoves]);
@@ -426,11 +465,13 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
         if (!res.ok && inFlightPremoveFenRef.current === submittedFen) {
           inFlightPremoveFenRef.current = null;
           setPremoves([]);
+          if (res.error) setMoveError(res.error);
         }
       }).catch(() => {
         if (inFlightPremoveFenRef.current === submittedFen) {
           inFlightPremoveFenRef.current = null;
           setPremoves([]);
+          setMoveError('Premove could not be saved — please make your move again.');
         }
       });
     } catch {
@@ -491,7 +532,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   useEffect(() => {
     if (!isHost || !hostReceiverRef.current || match.status === 'finished') return;
     for (const pid of [match.whiteId, match.blackId]) {
-      if (!pid) continue;
+      if (!pid || (myId && pid === myId)) continue; // Don't WebRTC-loop back to self when Host is playing!
       const st = tournament.proctorStatuses[`${match.id}:${pid}`];
       const existing = hostRemoteStreams[pid];
       if ((st?.screenActive || st?.cameraActive) && (!existing || existing.connectionState === 'failed')) {
@@ -499,19 +540,19 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isHost, match.id, match.status, tournament.proctorStatuses]);
+  }, [isHost, match.id, match.status, myId, tournament.proctorStatuses]);
 
-  // Host Relay snapshot broadcast (every 3.5s) -> saves player laptops from N-spectator fanout
+  // Host Relay snapshot broadcast (every 5s) -> saves player laptops from N-spectator fanout
   useEffect(() => {
     if (!isHost || match.status === 'finished') return;
     const timer = window.setInterval(async () => {
       for (const pid of [match.whiteId, match.blackId]) {
-        if (!pid) continue;
+        if (!pid || (myId && pid === myId)) continue;
         const remote = hostRemoteStreams[pid];
         if (!remote?.screen && !remote?.camera) continue;
         const [scr, cam] = await Promise.all([
-          captureCompressedSnapshot(remote.screen, 560, 315, 0.48),
-          captureCompressedSnapshot(remote.camera, 192, 144, 0.48),
+          captureCompressedSnapshot(remote.screen, 560, 315, 0.46),
+          captureCompressedSnapshot(remote.camera, 192, 144, 0.46),
         ]);
         if (scr || cam) {
           onPublishSnapshot({
@@ -523,11 +564,11 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
           });
         }
       }
-    }, 3500);
+    }, 5000);
     return () => clearInterval(timer);
-  }, [isHost, match.id, match.status, match.whiteId, match.blackId, hostRemoteStreams, onPublishSnapshot]);
+  }, [isHost, myId, match.id, match.status, match.whiteId, match.blackId, hostRemoteStreams, onPublishSnapshot]);
 
-  // Player Fallback snapshot broadcast (every 4s ONLY if Host Relay isn't fresh)
+  // Player Fallback snapshot broadcast (every 6s ONLY if Host Relay isn't fresh)
   const snapshotsRef = useRef(snapshots);
   snapshotsRef.current = snapshots;
   useEffect(() => {
@@ -543,7 +584,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       if (
         existing &&
         existing.source === 'host_relay' &&
-        getServerNow() - existing.updatedAt < 7500
+        getServerNow() - existing.updatedAt < 10_000
       ) {
         return; // Host relay is active — skip extra upload!
       }
@@ -555,8 +596,8 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       );
       if (!scrTrackLive && !camTrackLive) return;
       const [scr, cam] = await Promise.all([
-        scrTrackLive ? captureCompressedSnapshot(screenStreamRef.current, 560, 315, 0.45) : Promise.resolve(null),
-        camTrackLive ? captureCompressedSnapshot(cameraStreamRef.current, 192, 144, 0.45) : Promise.resolve(null),
+        scrTrackLive ? captureCompressedSnapshot(screenStreamRef.current, 560, 315, 0.42) : Promise.resolve(null),
+        camTrackLive ? captureCompressedSnapshot(cameraStreamRef.current, 192, 144, 0.42) : Promise.resolve(null),
       ]);
       const nextScreen = scrTrackLive ? (scr ?? existing?.screenDataUrl ?? null) : null;
       const nextCam = camTrackLive ? (cam ?? existing?.cameraDataUrl ?? null) : null;
@@ -571,7 +612,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       }
     };
     emit();
-    const timer = window.setInterval(emit, 4000);
+    const timer = window.setInterval(emit, 6000);
     return () => clearInterval(timer);
   }, [isActiveParticipant, myId, match.id, match.status, screenStream, cameraStream, getServerNow, onPublishSnapshot]);
 
@@ -600,7 +641,6 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       ready: myReadyRef.current,
       updatedAt: Date.now(),
       online: true,
-      warningMessage: myWarningRef.current,
       blockedReason: blockedNotMonitorRef.current ? 'Entire screen required — single tab/window blocked.' : null,
       ...overrides,
     };
@@ -610,7 +650,7 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   useEffect(() => {
     if (!isActiveParticipant || !myId || match.status === 'finished') return;
     pushProctorStatus();
-    const timer = window.setInterval(() => pushProctorStatus(), 5000);
+    const timer = window.setInterval(() => pushProctorStatus(), 12_000);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isActiveParticipant, myId, match.id, match.status, screenStream, cameraStream, displaySurface, blockedNotMonitor]);
@@ -870,20 +910,73 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     pushProctorStatus({ cameraActive: true });
   };
 
-  const handlePlayerMove = async (from: string, to: string, promotion?: string) => {
-    if (!isActiveParticipant || !currentPlayerId || match.status !== 'live') return false;
-    setMoveError('');
-    const res = await dispatch({
-      type: 'MAKE_MOVE',
-      matchId: match.id,
-      playerId: currentPlayerId,
-      from,
-      to,
-      promotion,
-    });
-    if (!res.ok && res.error) setMoveError(res.error);
-    return res.ok;
-  };
+  const matchRef = useRef(match);
+  matchRef.current = match;
+
+  const handlePlayerMove = React.useCallback(
+    async (from: string, to: string, promotion?: string) => {
+      const m = matchRef.current;
+      if (!isActiveParticipant || !currentPlayerId || m.status !== 'live') return false;
+      setMoveError('');
+
+      // Apply move optimistically (0ms visual response!) while scoped RTDB transaction confirms
+      let optimisticNext: { baseFen: string; fen: string; from: string; to: string; san: string; submittedAt: number } | null = null;
+      try {
+        const preview = new Chess(m.fen);
+        const mv = preview.move({
+          from,
+          to,
+          promotion: (promotion as 'q' | 'r' | 'b' | 'n' | undefined) || undefined,
+        });
+        if (mv) {
+          const nextFen = preview.fen();
+          optimisticNext = {
+            baseFen: m.fen,
+            fen: nextFen,
+            from: mv.from,
+            to: mv.to,
+            san: mv.san,
+            submittedAt: getServerNow(),
+          };
+          optimisticSoundedFenRef.current = nextFen;
+          if (mv.san.includes('#') || mv.san.includes('+')) playCheckSound();
+          else if (mv.san.includes('=')) playPromoteSound();
+          else if (mv.san === 'O-O' || mv.san === 'O-O-O') playCastleSound();
+          else if (mv.san.includes('x')) playCaptureSound();
+          else playMoveSound();
+          setOptimisticMove(optimisticNext);
+        }
+      } catch {
+        // Let authoritative action validate cleanly
+      }
+
+      const res = await dispatch({
+        type: 'MAKE_MOVE',
+        matchId: m.id,
+        playerId: currentPlayerId,
+        from,
+        to,
+        promotion,
+      });
+      if (!res.ok) {
+        if (optimisticNext) {
+          optimisticSoundedFenRef.current = null;
+          setOptimisticMove((prev) => (prev?.fen === optimisticNext!.fen ? null : prev));
+        }
+        setMoveError(res.error || 'Move could not be saved — please try again.');
+      }
+      return res.ok;
+    },
+    [isActiveParticipant, currentPlayerId, dispatch, getServerNow]
+  );
+
+  const handlePremovesChange = React.useCallback(
+    (next: QueuedPremove[]) => {
+      if (next.length > premovesRef.current.length) playPremoveSound();
+      setPremoves(next);
+    },
+    []
+  );
 
   const handleReadyClick = async () => {
     if (!myId || !proctorReady) return;
@@ -891,13 +984,29 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     pushProctorStatus({ ready: true });
   };
 
-  // Board display
+  // Board display (instant optimistic preview while awaiting scoped RTDB confirmation!)
   const shownFen =
-    viewPly === null ? match.fen : viewPly === -1 ? START_FEN : matchMoves[viewPly]?.fen || match.fen;
-  const lastMoveObj =
-    history.effectivePly >= 0 && matchMoves[history.effectivePly]
-      ? { from: matchMoves[history.effectivePly].from, to: matchMoves[history.effectivePly].to }
+    viewPly === null
+      ? activeOptimistic?.fen || match.fen
+      : viewPly === -1
+      ? START_FEN
+      : matchMoves[viewPly]?.fen || match.fen;
+  const lastMoveFrom =
+    viewPly === null && activeOptimistic
+      ? activeOptimistic.from
+      : history.effectivePly >= 0 && matchMoves[history.effectivePly]
+      ? matchMoves[history.effectivePly].from
       : null;
+  const lastMoveTo =
+    viewPly === null && activeOptimistic
+      ? activeOptimistic.to
+      : history.effectivePly >= 0 && matchMoves[history.effectivePly]
+      ? matchMoves[history.effectivePly].to
+      : null;
+  const lastMoveObj = useMemo(
+    () => (lastMoveFrom && lastMoveTo ? { from: lastMoveFrom, to: lastMoveTo } : null),
+    [lastMoveFrom, lastMoveTo]
+  );
 
   const captureMovesSlice = useMemo(
     () => (history.effectivePly >= 0 ? matchMoves.slice(0, history.effectivePly + 1) : []),
@@ -914,8 +1023,11 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const bottomTrust = bottomColor === 'w' ? whiteTrust : blackTrust;
   const topClock = topColor === 'w' ? clocks.w : clocks.b;
   const bottomClock = bottomColor === 'w' ? clocks.w : clocks.b;
-  const topTurn = match.status === 'live' && match.turn === topColor;
-  const bottomTurn = match.status === 'live' && match.turn === bottomColor;
+  const EMPTY_PREMOVES = useMemo<QueuedPremove[]>(() => [], []);
+  const boardPremoves = history.isViewingHistory ? EMPTY_PREMOVES : premoves;
+
+  const topTurn = match.status === 'live' && (activeOptimistic ? topColor !== playerColor : match.turn === topColor);
+  const bottomTurn = match.status === 'live' && (activeOptimistic ? bottomColor !== playerColor : match.turn === bottomColor);
   const topMat = getSideMaterial(captureSummary, topColor);
   const bottomMat = getSideMaterial(captureSummary, bottomColor);
   const topCaptured = topMat.captured;
@@ -1615,15 +1727,8 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                 playerColor={playerColor}
                 allowPremoves={true}
                 lastMove={lastMoveObj}
-                premoves={history.isViewingHistory ? [] : premoves}
-                onPremovesChange={
-                  history.isViewingHistory
-                    ? undefined
-                    : (next) => {
-                        if (next.length > premoves.length) playPremoveSound();
-                        setPremoves(next);
-                      }
-                }
+                premoves={boardPremoves}
+                onPremovesChange={history.isViewingHistory ? undefined : handlePremovesChange}
                 onMove={handlePlayerMove}
               />
 
@@ -1822,9 +1927,27 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
 
           {renderPlayerBar(bottomPlayer, bottomTrust, bottomColor, bottomClock, bottomTurn, bottomCaptured, bottomAdv)}
 
+          {isActiveParticipant && match.status === 'live' && history.isViewingHistory && (
+            <button
+              type="button"
+              onClick={history.goLive}
+              className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-amber-400/50 bg-amber-500/20 px-4 py-2 text-xs font-extrabold text-amber-100 transition hover:bg-amber-500/30"
+            >
+              <span>Viewing an earlier move — Board locked.</span>
+              <span className="underline">Click here to return to Live (↓)</span>
+            </button>
+          )}
+
           {moveError && (
-            <div className="rounded-xl border border-red-500/35 bg-red-500/15 px-3 py-1.5 text-center text-xs text-red-200">
-              {moveError}
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-red-500/35 bg-red-500/15 px-3 py-1.5 text-center text-xs text-red-200">
+              <span className="flex-1">{moveError}</span>
+              <button
+                type="button"
+                onClick={() => setMoveError('')}
+                className="cursor-pointer font-bold text-red-300 hover:text-white"
+              >
+                ×
+              </button>
             </div>
           )}
 

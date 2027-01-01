@@ -1384,7 +1384,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-2.5">
-                          <ClassificationIcon classification={currentMove.classification} size={32} className="shrink-0 drop-shadow" />
+                          <ClassificationIcon classification={currentMove.classification} size={32} className="shrink-0 rounded-full shadow" />
                           <div>
                             <div className="text-sm font-extrabold text-white">
                               {Math.ceil(currentMove.ply / 2)}.{currentMove.color === 'b' ? '..' : ''}{' '}

@@ -212,6 +212,21 @@ export const HostPanel: React.FC<HostPanelProps> = ({
     'all' | 'active' | 'finished' | 'playoffs' | 'leg1' | 'leg2' | 'leg3'
   >('all');
 
+  // Friendly Withdrawal / Forfeit-All Modal state (separate from cheating Ban!)
+  const [withdrawModal, setWithdrawModal] = useState<{
+    playerId: string;
+    playerName: string;
+    reason: string;
+    forfeitFinished: boolean;
+  } | null>(null);
+  const [reinstateModal, setReinstateModal] = useState<{
+    playerId: string;
+    playerName: string;
+    wasWithdrawn: boolean;
+    forfeitedUnplayedCount: number;
+    revertForfeits: boolean;
+  } | null>(null);
+
   useEffect(() => {
     const rec = new HostProctorReceiver(hostId, onSendSignal, (matchId, playerId, data) => {
       setRemoteStreams((prev) => ({ ...prev, [`${matchId}:${playerId}`]: data }));
@@ -401,7 +416,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
 
   const removedEmailsCount = Object.keys(tournament.removedEmails || {}).length;
 
-  const handleDiscipline = (playerId: string, action: 'warn' | 'suspend' | 'ban' | 'reinstate', matchId?: string) => {
+  const handleDiscipline = (playerId: string, action: 'warn' | 'suspend' | 'withdraw' | 'ban' | 'reinstate', matchId?: string) => {
     const p = playerMap.get(playerId);
     if (!p) return;
     if (action === 'warn') {
@@ -412,6 +427,13 @@ export const HostPanel: React.FC<HostPanelProps> = ({
       const reason = window.prompt(`Suspend ${p.name} — reason:`, 'Suspicious activity — pending Host review');
       if (!reason) return;
       runAction({ type: 'SUSPEND_PLAYER', playerId, reason }, `${p.name} suspended`);
+    } else if (action === 'withdraw') {
+      setWithdrawModal({
+        playerId,
+        playerName: p.name,
+        reason: 'Withdrew from tournament (personal reason)',
+        forfeitFinished: false,
+      });
     } else if (action === 'ban') {
       const reason = window.prompt(
         isFree
@@ -422,7 +444,20 @@ export const HostPanel: React.FC<HostPanelProps> = ({
       if (!reason) return;
       runAction({ type: 'BAN_PLAYER', playerId, reason }, `${p.name} permanently banned & disqualified`);
     } else {
-      runAction({ type: 'REINSTATE_PLAYER', playerId, reason: 'Reinstated by Host' }, `${p.name} reinstated`);
+      const forfeitedUnplayedCount = allMatches.filter(
+        (m) =>
+          (m.whiteId === p.id || m.blackId === p.id) &&
+          m.status === 'finished' &&
+          m.endReason === 'forfeit' &&
+          (m.moves || []).length === 0
+      ).length;
+      setReinstateModal({
+        playerId,
+        playerName: p.name,
+        wasWithdrawn: p.disciplineStatus === 'withdrawn',
+        forfeitedUnplayedCount,
+        revertForfeits: p.disciplineStatus === 'withdrawn' && forfeitedUnplayedCount > 0,
+      });
     }
   };
 
@@ -845,6 +880,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                     {standings.map((row) => {
                       const p = row.player;
                       const isBanned = p.disciplineStatus === 'banned';
+                      const isWithdrawn = p.disciplineStatus === 'withdrawn';
                       const isSusp = p.disciplineStatus === 'suspended';
                       return (
                         <tr key={p.id} className="hover:bg-white/[0.02]">
@@ -906,21 +942,33 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                             <TrustBadge trust={row.trust} showScore />
                           </td>
                           <td className="px-3 py-2.5 text-right">
-                            <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => handleDiscipline(p.id, 'warn')}
-                                className="cursor-pointer rounded-md bg-amber-500/15 px-2 py-1 text-[10px] font-bold text-amber-300 hover:bg-amber-500/30"
-                                title="Issue Warning"
-                              >
-                                Warn
-                              </button>
-                              {isSusp || isBanned ? (
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1">
+                              {!isWithdrawn && !isBanned && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDiscipline(p.id, 'warn')}
+                                  className="cursor-pointer rounded-md bg-amber-500/15 px-2 py-1 text-[10px] font-bold text-amber-300 hover:bg-amber-500/30"
+                                  title="Issue Warning"
+                                >
+                                  Warn
+                                </button>
+                              )}
+                              {!isWithdrawn && !isBanned && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDiscipline(p.id, 'withdraw')}
+                                  className="cursor-pointer rounded-md border border-slate-400/30 bg-slate-500/20 px-2 py-1 text-[10px] font-bold text-slate-200 hover:bg-slate-500/35"
+                                  title="Withdraw & forfeit all remaining games (non-punitive — does NOT ban)"
+                                >
+                                  Withdraw
+                                </button>
+                              )}
+                              {isSusp || isBanned || isWithdrawn ? (
                                 <button
                                   type="button"
                                   onClick={() => handleDiscipline(p.id, 'reinstate')}
                                   className="cursor-pointer rounded-md bg-emerald-500/15 px-2 py-1 text-[10px] font-bold text-emerald-300 hover:bg-emerald-500/30"
-                                  title="Reinstate"
+                                  title="Reinstate player back into tournament"
                                 >
                                   Reinstate
                                 </button>
@@ -1685,6 +1733,32 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                         </button>
                         <button
                           type="button"
+                          onClick={() =>
+                            runAction(
+                              { type: 'HOST_OVERRIDE_RESULT', matchId: m.id, winnerId: m.blackId, reason: 'forfeit', resultText: '0-1 (Forfeit)' },
+                              `${w.name} forfeited — win awarded to ${b.name}`
+                            )
+                          }
+                          className="cursor-pointer rounded-lg bg-slate-600/25 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-600/45"
+                          title={`Forfeit this match for ${w.name}`}
+                        >
+                          {w.name} Forfeit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            runAction(
+                              { type: 'HOST_OVERRIDE_RESULT', matchId: m.id, winnerId: m.whiteId, reason: 'forfeit', resultText: '1-0 (Forfeit)' },
+                              `${b.name} forfeited — win awarded to ${w.name}`
+                            )
+                          }
+                          className="cursor-pointer rounded-lg bg-slate-600/25 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-600/45"
+                          title={`Forfeit this match for ${b.name}`}
+                        >
+                          {b.name} Forfeit
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => runAction({ type: 'HOST_OVERRIDE_RESULT', matchId: m.id, winnerId: null, resultText: '½-½ (Host)' })}
                           className="cursor-pointer rounded-lg bg-white/8 px-2.5 py-1.5 text-xs font-semibold text-slate-300 hover:bg-white/15"
                         >
@@ -2033,6 +2107,174 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               Save Tournament Config
             </button>
           </form>
+        </div>
+      )}
+
+      {/* Friendly Withdraw / Forfeit All Games Modal */}
+      {withdrawModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="surface-card w-full max-w-md space-y-4 p-5">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-black text-white">
+                  Withdraw {withdrawModal.playerName} (Forfeit Remaining Games)
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  Use this for personal withdrawals (e.g. unable to play more games). Unlike <strong>Ban</strong>,
+                  this does <strong>NOT</strong> lock their account, does <strong>NOT</strong> mark them as a cheater,
+                  and keeps all other pairings &amp; completed games intact.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWithdrawModal(null)}
+                className="cursor-pointer rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/10 p-3 text-[11px] leading-relaxed text-emerald-100">
+              • All <strong>pending / waiting / paused / live</strong> games of{' '}
+              <strong>{withdrawModal.playerName}</strong> become forfeits (opponents receive <strong>1.0 pt</strong>).
+              <br />• They keep any Brilliant Move honors and can still sign in to watch games, play bots &amp; play friends.
+              <br />• You can click <strong>Reinstate</strong> later to reopen unplayed forfeited games if they return!
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <label className="block text-[10px] font-bold uppercase text-slate-400">
+                Withdrawal Reason (shown as neutral note)
+              </label>
+              <input
+                type="text"
+                value={withdrawModal.reason}
+                onChange={(e) =>
+                  setWithdrawModal((prev) => (prev ? { ...prev, reason: e.target.value } : null))
+                }
+                placeholder="Withdrew from tournament (personal reason)"
+                className="w-full rounded-xl border border-white/12 bg-[#0e1117] px-3 py-2 text-white"
+              />
+              <label className="flex cursor-pointer items-center gap-2 pt-1 text-[11px] text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={withdrawModal.forfeitFinished}
+                  onChange={(e) =>
+                    setWithdrawModal((prev) =>
+                      prev ? { ...prev, forfeitFinished: e.target.checked } : null
+                    )
+                  }
+                  className="rounded border-white/20"
+                />
+                <span>Also forfeit already-completed games (leave unchecked to preserve played results)</span>
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setWithdrawModal(null)}
+                className="btn-chess-secondary px-4 py-2 text-xs"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const target = withdrawModal;
+                  setWithdrawModal(null);
+                  await runAction(
+                    {
+                      type: 'WITHDRAW_PLAYER',
+                      playerId: target.playerId,
+                      reason: target.reason,
+                      forfeitFinished: target.forfeitFinished,
+                    },
+                    `${target.playerName} withdrawn — remaining games forfeited without affecting other pairings.`
+                  );
+                }}
+                className="btn-chess-primary px-4 py-2 text-xs"
+              >
+                Withdraw &amp; Forfeit Games
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reinstate Player Modal (with optional reopen of unplayed forfeits!) */}
+      {reinstateModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="surface-card w-full max-w-md space-y-4 p-5">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-black text-white">
+                  Reinstate {reinstateModal.playerName}
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  Restores <strong>{reinstateModal.playerName}</strong> to active status and makes them eligible for standings &amp; matches again.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReinstateModal(null)}
+                className="cursor-pointer rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {reinstateModal.forfeitedUnplayedCount > 0 && (
+              <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-white/10 bg-[#131720] p-3 text-xs text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={reinstateModal.revertForfeits}
+                  onChange={(e) =>
+                    setReinstateModal((prev) =>
+                      prev ? { ...prev, revertForfeits: e.target.checked } : null
+                    )
+                  }
+                  className="mt-0.5 rounded border-white/20"
+                />
+                <span>
+                  Also reopen <strong>{reinstateModal.forfeitedUnplayedCount}</strong> unplayed forfeited{' '}
+                  {reinstateModal.forfeitedUnplayedCount === 1 ? 'match' : 'matches'} back to Pending so they can be played.
+                </span>
+              </label>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setReinstateModal(null)}
+                className="btn-chess-secondary px-4 py-2 text-xs"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const target = reinstateModal;
+                  setReinstateModal(null);
+                  await runAction(
+                    {
+                      type: 'REINSTATE_PLAYER',
+                      playerId: target.playerId,
+                      reason: target.wasWithdrawn
+                        ? 'Rejoined tournament (reinstated by Host)'
+                        : 'Reinstated by Host',
+                      revertForfeits: target.revertForfeits,
+                    },
+                    target.revertForfeits && target.forfeitedUnplayedCount > 0
+                      ? `${target.playerName} reinstated & ${target.forfeitedUnplayedCount} forfeited match(es) reopened!`
+                      : `${target.playerName} reinstated!`
+                  );
+                }}
+                className="btn-chess-primary px-4 py-2 text-xs"
+              >
+                Confirm Reinstate
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

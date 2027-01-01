@@ -178,6 +178,7 @@ export interface StandingRow {
   projectedPayout: number | null; // null = Title Only (Free)
   isDisqualified: boolean;
   isSuspended: boolean;
+  isWithdrawn: boolean;
   playoffSeed: number | null;
   trust: TrustAssessment;
 }
@@ -227,6 +228,9 @@ export function computePlayerTrust(
   if (player.disciplineStatus === 'suspended') {
     return { level: 'red', label: 'SUSPENDED', score: 80, issues: [player.disciplineReason || 'Suspended'] };
   }
+  if (player.disciplineStatus === 'withdrawn') {
+    return { level: 'green', label: 'Withdrawn', score: player.suspicionScore || 0, issues: [player.disciplineReason || 'Withdrew from tournament'] };
+  }
 
   let score = player.suspicionScore || 0;
   const issues: string[] = [];
@@ -275,6 +279,14 @@ export function isPlayerBannedOrDQ(player: Player | undefined, tournament?: Tour
     if (rec?.status === 'banned') return true;
   }
   return false;
+}
+
+export function isPlayerWithdrawn(player: Player | undefined): boolean {
+  return player?.disciplineStatus === 'withdrawn';
+}
+
+export function isPlayerUnavailable(player: Player | undefined, tournament?: Tournament | null): boolean {
+  return isPlayerBannedOrDQ(player, tournament) || isPlayerWithdrawn(player);
 }
 
 export function computeStandingsAndPrizePool(tournament: Tournament): {
@@ -373,7 +385,8 @@ export function computeStandingsAndPrizePool(tournament: Tournament): {
   const rawRows: StandingRow[] = players.map((p) => {
     const st = stats.get(p.id)!;
     const isDQ = isPlayerBannedOrDQ(p, tournament);
-    const isSuspended = !isDQ && p.disciplineStatus === 'suspended';
+    const isWithdrawn = !isDQ && isPlayerWithdrawn(p);
+    const isSuspended = !isDQ && !isWithdrawn && p.disciplineStatus === 'suspended';
     const totalPoints = Number((isDQ ? 0 : st.leaguePoints).toFixed(2));
     const trust = computePlayerTrust(p, allMatches, tournament.proctorStatuses || {});
     return {
@@ -391,6 +404,7 @@ export function computeStandingsAndPrizePool(tournament: Tournament): {
       projectedPayout: p.entryTier === 'PAID' ? 0 : null,
       isDisqualified: isDQ,
       isSuspended,
+      isWithdrawn,
       playoffSeed: null,
       trust,
     };
@@ -409,9 +423,10 @@ export function computeStandingsAndPrizePool(tournament: Tournament): {
     row.tiebreakSB = Number(sb.toFixed(2));
   }
 
-  // Sort overall leaderboard: DQ last, then totalPoints, SB, wins, Elo desc, seed asc
+  // Sort overall leaderboard: active first, withdrawn after active (keeping earned points!), DQ last
   rawRows.sort((a, b) => {
     if (a.isDisqualified !== b.isDisqualified) return a.isDisqualified ? 1 : -1;
+    if (a.isWithdrawn !== b.isWithdrawn) return a.isWithdrawn ? 1 : -1;
     if (b.totalPoints !== a.totalPoints) return b.totalPoints - a.totalPoints;
     if (b.tiebreakSB !== a.tiebreakSB) return b.tiebreakSB - a.tiebreakSB;
     if (b.wins !== a.wins) return b.wins - a.wins;
@@ -419,12 +434,12 @@ export function computeStandingsAndPrizePool(tournament: Tournament): {
     return a.player.seed - b.player.seed;
   });
 
-  // Assign overall rank & Top 4 playoff seeds (eligible non-DQ players)
+  // Assign overall rank & Top 4 playoff seeds (eligible active non-DQ, non-withdrawn players)
   let eligibleSeed = 0;
   const top4PlayoffSeeds: Player[] = [];
   rawRows.forEach((row, idx) => {
     row.rank = idx + 1;
-    if (!row.isDisqualified) {
+    if (!row.isDisqualified && !row.isWithdrawn) {
       eligibleSeed += 1;
       if (eligibleSeed <= 4) {
         row.playoffSeed = eligibleSeed;
