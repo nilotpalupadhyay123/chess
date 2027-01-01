@@ -532,11 +532,16 @@ export class StockfishClient {
   private destroyed = false;
   private currentSkill = 20;
   private cancelActiveEval: (() => void) | null = null;
+  private waitForStopPromise: Promise<void> | null = null;
   private evalSeq = 0;
   public variant: StockfishVariant;
 
   constructor(variant: StockfishVariant = 'lite') {
     this.variant = variant;
+  }
+
+  get isDestroyed(): boolean {
+    return this.destroyed;
   }
 
   private getWorkerUrl(): string {
@@ -545,6 +550,8 @@ export class StockfishClient {
         ? document.baseURI
         : window.location.href;
     const baseUrl = new URL(base);
+    baseUrl.search = '';
+    baseUrl.hash = '';
     if (!baseUrl.pathname.endsWith('/')) {
       baseUrl.pathname += '/';
     }
@@ -558,6 +565,8 @@ export class StockfishClient {
         ? document.baseURI
         : window.location.href;
     const baseUrl = new URL(base);
+    baseUrl.search = '';
+    baseUrl.hash = '';
     if (!baseUrl.pathname.endsWith('/')) {
       baseUrl.pathname += '/';
     }
@@ -695,8 +704,44 @@ export class StockfishClient {
     return this.readyPromise;
   }
 
+  private waitForBestmoveAfterStop(w: Worker): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let done = false;
+      const cleanup = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        w.removeEventListener('message', onDrain);
+        resolve();
+      };
+      const onDrain = (ev: MessageEvent<string>) => {
+        const line = String(ev.data || '');
+        if (line.startsWith('bestmove ')) cleanup();
+      };
+      const timer = setTimeout(cleanup, 1200);
+      w.addEventListener('message', onDrain);
+      try {
+        w.postMessage('stop');
+      } catch {
+        cleanup();
+      }
+    });
+  }
+
+  cancelSearch() {
+    if (this.cancelActiveEval) {
+      const fn = this.cancelActiveEval;
+      this.cancelActiveEval = null;
+      fn();
+    }
+  }
+
   async setSkillLevel(skill: number) {
     await this.init(1);
+    if (this.waitForStopPromise) {
+      await this.waitForStopPromise;
+      this.waitForStopPromise = null;
+    }
     const clamped = Math.max(0, Math.min(20, Math.round(skill)));
     if (this.worker && clamped !== this.currentSkill) {
       this.currentSkill = clamped;
@@ -727,11 +772,18 @@ export class StockfishClient {
       return { cp: 0, mate: null, bestMoveUci: null, pvUci: [], secondBestCp: null, lines: [], depth };
     }
 
-    // Cancel any previous in-flight search so listeners & bestmove lines never cross
+    // Cancel any previous in-flight search AND wait for its stale bestmove to drain
+    // so an earlier position's move can never leak into this search!
     if (this.cancelActiveEval) {
-      this.cancelActiveEval();
+      const fn = this.cancelActiveEval;
       this.cancelActiveEval = null;
+      fn();
     }
+    if (this.waitForStopPromise) {
+      await this.waitForStopPromise;
+      this.waitForStopPromise = null;
+    }
+    if (this.destroyed || this.worker !== w) throw new Error('Worker unavailable');
     const seq = ++this.evalSeq;
     const sideSign = chess.turn() === 'w' ? 1 : -1;
 
@@ -745,11 +797,17 @@ export class StockfishClient {
       let settled = false;
       const lineMap = new Map<number, { cp: number; mate: number | null; pvUci: string[]; depth: number }>();
 
+      const clearCancelRef = () => {
+        if (this.cancelActiveEval === cancelFn) this.cancelActiveEval = null;
+      };
+
       const finish = () => {
         if (settled) return;
         settled = true;
         clearTimeout(guard);
+        clearCancelRef();
         w.removeEventListener('message', onMsg);
+        w.removeEventListener('error', onErr);
         const lines: EngineLine[] = Array.from(lineMap.entries())
           .sort((a, b) => a[0] - b[0])
           .map(([mpv, info]) => ({
@@ -771,16 +829,14 @@ export class StockfishClient {
         });
       };
 
-      this.cancelActiveEval = () => {
+      const cancelFn = () => {
         if (settled) return;
         settled = true;
         clearTimeout(guard);
+        clearCancelRef();
         w.removeEventListener('message', onMsg);
-        try {
-          w.postMessage('stop');
-        } catch {
-          // ignore
-        }
+        w.removeEventListener('error', onErr);
+        this.waitForStopPromise = this.waitForBestmoveAfterStop(w);
         resolve({
           cp: bestCp,
           mate: bestMate,
@@ -791,18 +847,20 @@ export class StockfishClient {
           depth: maxDepth,
         });
       };
+      this.cancelActiveEval = cancelFn;
+
+      const onErr = () => {
+        finish();
+      };
 
       const guard = setTimeout(() => {
         if (seq !== this.evalSeq) return;
-        try {
-          w.postMessage('stop');
-        } catch {
-          // ignore
-        }
+        this.waitForStopPromise = this.waitForBestmoveAfterStop(w);
         finish();
       }, Math.max(3000, timeBudget + 2200));
 
       const onMsg = (ev: MessageEvent<string>) => {
+        if (seq !== this.evalSeq) return;
         const line = String(ev.data || '');
         if (line.startsWith('info ') && line.includes(' score ')) {
           const depthMatch = line.match(/\bdepth (\d+)/);
@@ -845,6 +903,7 @@ export class StockfishClient {
       };
 
       w.addEventListener('message', onMsg);
+      w.addEventListener('error', onErr);
       w.postMessage(`position fen ${fen}`);
       w.postMessage(`go depth ${depth} movetime ${timeBudget}`);
     });
@@ -852,6 +911,7 @@ export class StockfishClient {
 
   /**
    * Computes a human-like move for a BotProfile using Stockfish 19 UCI Skill Level + controlled blunder rate.
+   * Always validates returned moves against legal chess.js moves so a stale/empty result never freezes play.
    */
   async pickBotMove(
     fen: string,
@@ -871,15 +931,21 @@ export class StockfishClient {
 
     await this.setSkillLevel(bot.skillLevel);
     const res = await this.evaluate(fen, bot.depth, bot.moveTimeMs);
-    if (!res.bestMoveUci || res.bestMoveUci.length < 4) {
-      const pick = legal[Math.floor(Math.random() * legal.length)];
-      return { from: pick.from, to: pick.to, promotion: pick.promotion };
+    if (res.bestMoveUci && res.bestMoveUci.length >= 4) {
+      const from = res.bestMoveUci.slice(0, 2);
+      const to = res.bestMoveUci.slice(2, 4);
+      const promo = res.bestMoveUci[4] || undefined;
+      const match = legal.find(
+        (m) => m.from === from && m.to === to && (m.promotion || undefined) === promo
+      ) || legal.find((m) => m.from === from && m.to === to);
+      if (match) {
+        return { from: match.from, to: match.to, promotion: match.promotion };
+      }
     }
-    return {
-      from: res.bestMoveUci.slice(0, 2),
-      to: res.bestMoveUci.slice(2, 4),
-      promotion: res.bestMoveUci[4] || undefined,
-    };
+
+    // Safe fallback if Stockfish returned none/illegal/stale move
+    const fallback = legal.find((m) => m.san.includes('#')) || legal[Math.floor(Math.random() * legal.length)];
+    return { from: fallback.from, to: fallback.to, promotion: fallback.promotion };
   }
 
   destroy() {

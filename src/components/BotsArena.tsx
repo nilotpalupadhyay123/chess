@@ -57,6 +57,47 @@ const BOT_STATUS_LINES: Record<string, string[]> = {
   takeback: ['Move undone — try another candidate.', 'Position restored.'],
 };
 
+const FALLBACK_PIECE_VAL: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+
+/**
+ * Guaranteed instant legal move picker if Stockfish WASM stalls, fails to load,
+ * or is temporarily unavailable — prevents the bot from ever freezing on its turn.
+ */
+function pickSmartFallbackMove(
+  fen: string
+): { from: string; to: string; promotion?: string } | null {
+  try {
+    const c = new Chess(fen);
+    const legal = c.moves({ verbose: true });
+    if (!legal.length) return null;
+    const center = new Set(['e4', 'd4', 'e5', 'd5']);
+    let bestScore = -Infinity;
+    let bestMoves: typeof legal = [];
+    for (const mv of legal) {
+      let score = Math.random() * 0.6;
+      if (mv.san.includes('#')) score += 10_000;
+      else if (mv.san.includes('+')) score += 1.8;
+      if (mv.captured) {
+        score += (FALLBACK_PIECE_VAL[mv.captured] || 1) * 1.4 - (FALLBACK_PIECE_VAL[mv.piece] || 1) * 0.25;
+      }
+      if (mv.promotion === 'q') score += 8;
+      if (mv.san === 'O-O' || mv.san === 'O-O-O') score += 1.2;
+      if (center.has(mv.to)) score += mv.piece === 'p' ? 1.1 : 0.7;
+      if (mv.piece === 'n' || mv.piece === 'b') score += 0.35;
+      if (score > bestScore + 0.05) {
+        bestScore = score;
+        bestMoves = [mv];
+      } else if (Math.abs(score - bestScore) <= 0.05) {
+        bestMoves.push(mv);
+      }
+    }
+    const chosen = bestMoves[Math.floor(Math.random() * bestMoves.length)] || legal[0];
+    return { from: chosen.from, to: chosen.to, promotion: chosen.promotion };
+  } catch {
+    return null;
+  }
+}
+
 export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, onReviewPgn }) => {
   const [selectedBot, setSelectedBot] = useState<BotProfile>(BOT_PROFILES[2]);
   const [playAsChoice, setPlayAsChoice] = useState<'w' | 'b' | 'random'>('w');
@@ -84,7 +125,9 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
   useEffect(() => {
     return () => {
       engineRef.current?.destroy();
+      engineRef.current = null;
       hintEngineRef.current?.destroy();
+      hintEngineRef.current = null;
     };
   }, []);
 
@@ -201,22 +244,64 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
     setBotThinking(true);
 
     const think = async () => {
-      if (!engineRef.current) engineRef.current = new StockfishClient();
-      await new Promise((r) => setTimeout(r, 260 + Math.random() * 240));
+      await new Promise((r) => setTimeout(r, 240 + Math.random() * 200));
       if (cancelled) return;
-      const pick = await engineRef.current.pickBotMove(fen, selectedBot);
+
+      let pick: { from: string; to: string; promotion?: string } | null = null;
+      let usedFallback = false;
+
+      let raceTimer: number | undefined;
+      try {
+        if (!engineRef.current || engineRef.current.isDestroyed) {
+          engineRef.current = new StockfishClient();
+        }
+        // Cap Stockfish wait time so a slow/stalled WASM init never freezes the bot
+        const timeoutMs = Math.max(6000, selectedBot.moveTimeMs + 5500);
+        pick = await Promise.race([
+          engineRef.current.pickBotMove(fen, selectedBot),
+          new Promise<null>((_, reject) => {
+            raceTimer = window.setTimeout(() => reject(new Error('Bot think timed out')), timeoutMs);
+          }),
+        ]);
+      } catch {
+        usedFallback = true;
+        // Recreate a fresh worker on the next move instead of reusing a broken/stalled one
+        engineRef.current?.destroy();
+        engineRef.current = null;
+        pick = pickSmartFallbackMove(fen);
+      } finally {
+        if (raceTimer !== undefined) window.clearTimeout(raceTimer);
+      }
+
       if (cancelled) return;
+      if (!pick) {
+        pick = pickSmartFallbackMove(fen);
+        usedFallback = true;
+      }
+
       setBotThinking(false);
       if (!pick) return;
-      applyMove(pick.from, pick.to, pick.promotion);
+
+      const played = applyMove(pick.from, pick.to, pick.promotion);
+      if (!played) {
+        // Defensive recovery if a stale/unexpected move was ever returned
+        const recovery = pickSmartFallbackMove(fen);
+        if (recovery) applyMove(recovery.from, recovery.to, recovery.promotion);
+      } else if (usedFallback) {
+        setBotLine('Backup engine played instantly while WASM recovered.');
+      }
     };
 
     think().catch(() => {
-      if (!cancelled) setBotThinking(false);
+      if (cancelled) return;
+      setBotThinking(false);
+      const recovery = pickSmartFallbackMove(fen);
+      if (recovery) applyMove(recovery.from, recovery.to, recovery.promotion);
     });
 
     return () => {
       cancelled = true;
+      engineRef.current?.cancelSearch();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fen, started, gameOverText, playerColor, selectedBot]);
@@ -253,7 +338,9 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
     const seq = ++hintSeqRef.current;
     const targetFen = fen;
     try {
-      if (!hintEngineRef.current) hintEngineRef.current = new StockfishClient();
+      if (!hintEngineRef.current || hintEngineRef.current.isDestroyed) {
+        hintEngineRef.current = new StockfishClient();
+      }
       const res = await hintEngineRef.current.evaluate(targetFen, 10, 500);
       if (seq !== hintSeqRef.current) return;
       if (res.bestMoveUci && res.bestMoveUci.length >= 4) {
@@ -266,7 +353,8 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
         ]);
       }
     } catch {
-      // ignore hint failure cleanly
+      hintEngineRef.current?.destroy();
+      hintEngineRef.current = null;
     }
   };
 
