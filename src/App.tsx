@@ -1237,6 +1237,7 @@ export function App() {
                 sheetSyncing={sheetSyncing}
                 sheetLastSyncedAt={sheetLastSyncedAt}
                 hostId={hostClientIdRef.current}
+                hostEmail={identity.user?.email}
                 dispatch={dispatch}
                 onSaveGlobalConfig={handleSaveGlobalConfig}
                 onSendSignal={handleSendSignal}

@@ -259,9 +259,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       )}
 
       {identity.role === 'host' && (
-        <div className="flex items-center gap-2 rounded-xl border border-[#f5b82e]/35 bg-[#f5b82e]/10 p-3.5 text-xs text-[#fcd34d]">
-          <ShieldCheck className="h-4 w-4 shrink-0" />
-          <span>Authorized Host account verified by email allowlist. Full admin &amp; proctoring controls unlocked.</span>
+        <div className="flex flex-col gap-1.5 rounded-xl border border-[#f5b82e]/35 bg-[#f5b82e]/10 p-3.5 text-xs text-[#fcd34d]">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 shrink-0" />
+            <span>Authorized Host account verified by email allowlist. Full admin &amp; proctoring controls unlocked.</span>
+          </div>
+          {!identity.player && (
+            <div className="pl-6 text-[11px] text-amber-100/90">
+              Playing under an alternate email? Open <strong>Host Panel → Roster &amp; Sync</strong>, click{' '}
+              <strong>Edit email</strong> on your player row, then click <strong>Use Host Email</strong> to move
+              your slot to <span className="font-mono-tabular">{identity.user.email}</span> without losing any matches.
+            </div>
+          )}
         </div>
       )}
     </div>

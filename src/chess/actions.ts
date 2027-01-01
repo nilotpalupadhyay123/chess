@@ -1137,10 +1137,16 @@ export function applyTournamentAction(
         const normNext = normalizeEmail(nextEmail);
         const oldKey = emailToDocKey(oldEmail || p.id);
         const newKey = emailToDocKey(normNext || p.id);
-        if (oldKey && newKey && oldKey !== newKey) {
+        const emailChanged = Boolean(oldKey && newKey && oldKey !== newKey);
+        const nextIsHost = Boolean(normNext && isHostEmail(normNext, t));
+        if (emailChanged) {
           if (t.bans[oldKey]) {
-            t.bans[newKey] = { ...t.bans[oldKey], id: newKey, email: normNext };
-            delete t.bans[oldKey];
+            if (nextIsHost && t.bans[oldKey].status === 'warned') {
+              delete t.bans[oldKey];
+            } else {
+              t.bans[newKey] = { ...t.bans[oldKey], id: newKey, email: normNext };
+              delete t.bans[oldKey];
+            }
           }
           if (oldEmail && oldEmail !== normNext) {
             t.removedEmails = t.removedEmails || {};
@@ -1153,11 +1159,19 @@ export function applyTournamentAction(
           ...p,
           name: action.name !== undefined ? action.name.trim() || p.name : p.name,
           email: nextEmail,
+          uid: emailChanged ? null : p.uid,
           className: action.className !== undefined ? action.className.trim() || p.className : p.className,
           elo: action.elo !== undefined && Number.isFinite(action.elo) ? Math.max(100, Math.min(3500, Math.round(action.elo))) : p.elo,
           entryTier: t.isFreeTournament ? 'FREE' : action.entryTier !== undefined ? action.entryTier : p.entryTier,
           paymentRef: t.isFreeTournament ? '' : action.paymentRef !== undefined ? action.paymentRef.trim() : p.paymentRef,
-          ...(banRec
+          ...(nextIsHost
+            ? {
+                disciplineStatus: 'active',
+                disciplineReason: '',
+                suspicionScore: 0,
+                trustClearedAt: nowMs,
+              }
+            : banRec
             ? { disciplineStatus: banRec.status, disciplineReason: banRec.reason, disciplineAt: banRec.issuedAt }
             : {}),
         };

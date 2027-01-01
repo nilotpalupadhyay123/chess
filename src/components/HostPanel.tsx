@@ -71,6 +71,7 @@ interface HostPanelProps {
   sheetSyncing?: boolean;
   sheetLastSyncedAt?: number | null;
   hostId: string;
+  hostEmail?: string;
   dispatch: (action: TournamentAction) => Promise<{ ok: boolean; error?: string; warning?: string }>;
   onSaveGlobalConfig: (patch: {
     name?: string;
@@ -111,6 +112,7 @@ export const HostPanel: React.FC<HostPanelProps> = ({
   sheetSyncing = false,
   sheetLastSyncedAt = null,
   hostId,
+  hostEmail = '',
   dispatch,
   onSaveGlobalConfig,
   onSendSignal,
@@ -244,6 +246,9 @@ export const HostPanel: React.FC<HostPanelProps> = ({
   const [brilPly, setBrilPly] = useState('');
   const [brilNote, setBrilNote] = useState('');
   const [brilNominate, setBrilNominate] = useState(true);
+  const [editingEmailPlayerId, setEditingEmailPlayerId] = useState<string | null>(null);
+  const [editingEmailDraft, setEditingEmailDraft] = useState('');
+  const normalizedHostEmail = normalizeEmail(hostEmail);
 
   const copyPgnText = (key: string, text: string, label?: string) => {
     navigator.clipboard?.writeText(text).catch(() => {});
@@ -950,9 +955,81 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                                   <span className="font-bold text-white">{p.name}</span>
                                   <DisciplineBadge status={p.disciplineStatus} />
                                 </div>
-                                <div className="font-mono-tabular text-[10px] text-slate-400">
-                                  {normalizeEmail(p.email)}
-                                  {!isFree && p.paymentRef ? ` • Ref: ${p.paymentRef}` : ''}
+                                <div className="font-mono-tabular mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+                                  {editingEmailPlayerId === p.id ? (
+                                    <div className="flex flex-wrap items-center gap-1">
+                                      <input
+                                        type="email"
+                                        value={editingEmailDraft}
+                                        onChange={(e) => setEditingEmailDraft(e.target.value)}
+                                        placeholder="player@gmail.com"
+                                        className="w-48 rounded border border-emerald-500/50 bg-[#0e1117] px-2 py-0.5 text-[10px] text-white focus:outline-none"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          const next = normalizeEmail(editingEmailDraft);
+                                          if (!next) return;
+                                          const ok = await runAction(
+                                            { type: 'UPDATE_PLAYER', playerId: p.id, email: next },
+                                            `Updated ${p.name}'s email to ${next} (all matches & score kept!)`
+                                          );
+                                          if (ok) {
+                                            setEditingEmailPlayerId(null);
+                                            setEditingEmailDraft('');
+                                          }
+                                        }}
+                                        className="cursor-pointer rounded bg-emerald-500/25 px-1.5 py-0.5 font-sans text-[10px] font-bold text-emerald-200 hover:bg-emerald-500/40"
+                                      >
+                                        Save
+                                      </button>
+                                      {normalizedHostEmail && normalizedHostEmail !== normalizeEmail(p.email) && (
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            const ok = await runAction(
+                                              { type: 'UPDATE_PLAYER', playerId: p.id, email: normalizedHostEmail },
+                                              `Linked ${p.name} to Host email ${normalizedHostEmail} — you can now play as Host!`
+                                            );
+                                            if (ok) {
+                                              setEditingEmailPlayerId(null);
+                                              setEditingEmailDraft('');
+                                            }
+                                          }}
+                                          className="cursor-pointer rounded border border-[#f5b82e]/40 bg-[#f5b82e]/15 px-1.5 py-0.5 font-sans text-[10px] font-bold text-[#fcd34d] hover:bg-[#f5b82e]/30"
+                                          title={`Move ${p.name}'s slot to ${normalizedHostEmail} without losing any matches`}
+                                        >
+                                          Use Host Email
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingEmailPlayerId(null);
+                                          setEditingEmailDraft('');
+                                        }}
+                                        className="cursor-pointer rounded bg-white/10 px-1.5 py-0.5 font-sans text-[10px] text-slate-300 hover:bg-white/20"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <>
+                                      <span>{normalizeEmail(p.email)}</span>
+                                      {!isFree && p.paymentRef ? <span>• Ref: {p.paymentRef}</span> : null}
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingEmailPlayerId(p.id);
+                                          setEditingEmailDraft(normalizeEmail(p.email));
+                                        }}
+                                        className="cursor-pointer font-sans text-[10px] font-semibold text-sky-300 underline hover:text-sky-200"
+                                        title="Change linked login email (keeps all matches, scores, and Elo intact)"
+                                      >
+                                        Edit email
+                                      </button>
+                                    </>
+                                  )}
                                 </div>
                               </div>
                             </div>
