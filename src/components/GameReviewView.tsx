@@ -48,6 +48,23 @@ import { BoardArrow, ChessBoard } from './ChessBoard';
 import { CapturedPiecesStrip, getSideMaterial, useCaptureSummary } from './CapturedPieces';
 import { ClassificationIcon } from './ClassificationIcon';
 import { EvalBar } from './EvalBar';
+import {
+  MainBranchMap,
+  MainMoveDisplay,
+  VariationCursor,
+  VariationMoveList,
+  VariationStep,
+  addMoveToTree,
+  countAllVariations,
+  deleteBranchFromTree,
+  formatMoveNumber,
+  getActiveVariationNode,
+  getVariationNodesToCursor,
+  stepCursorEnd,
+  stepCursorLeft,
+  stepCursorRight,
+  stepCursorStart,
+} from './VariationMoveList';
 
 interface GameReviewViewProps {
   tournament: Tournament | null;
@@ -60,16 +77,6 @@ interface GameReviewViewProps {
   isFreeTournament?: boolean;
   dispatch?: (action: TournamentAction) => Promise<{ ok: boolean; error?: string }>;
   onClose?: () => void;
-}
-
-interface SandboxMove {
-  san: string;
-  uci: string;
-  from: string;
-  to: string;
-  promotion?: string;
-  fen: string;
-  color: Color;
 }
 
 const ORDER_CLASSES: MoveClassification[] = [
@@ -152,10 +159,9 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
   const [copiedPgn, setCopiedPgn] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
-  // Sandbox / What-If Variation Explorer state
-  const [sandboxBasePly, setSandboxBasePly] = useState<number | null>(null);
-  const [sandboxMoves, setSandboxMoves] = useState<SandboxMove[]>([]);
-  const [sandboxIdx, setSandboxIdx] = useState<number>(-1);
+  // Chess.com-style nested variation tree (never deletes or hides the main game!)
+  const [branches, setBranches] = useState<MainBranchMap>({});
+  const [varCursor, setVarCursor] = useState<VariationCursor | null>(null);
   const [liveEval, setLiveEval] = useState<{
     cp: number;
     mate: number | null;
@@ -216,80 +222,120 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     return out;
   }, [activeMatch, customPgn]);
 
-  const inSandbox = sandboxBasePly !== null && sandboxMoves.length > 0;
-  const maxGamePly = report ? report.moves.length - 1 : rawGameMoves.length - 1;
+  const mainMoves: MainMoveDisplay[] = useMemo(() => {
+    if (report) {
+      return report.moves.map((m) => ({
+        ply: m.ply,
+        san: m.san,
+        uci: m.uci,
+        from: m.from,
+        to: m.to,
+        promotion: m.uci.length > 4 ? m.uci[4] : undefined,
+        color: m.color,
+        fen: m.fenAfter,
+        classification: m.classification,
+      }));
+    }
+    return rawGameMoves;
+  }, [report, rawGameMoves]);
+
+  const activeVarNode = useMemo(
+    () => getActiveVariationNode(branches, varCursor),
+    [branches, varCursor]
+  );
+  const activeVarNodesToCursor = useMemo(
+    () => getVariationNodesToCursor(branches, varCursor),
+    [branches, varCursor]
+  );
+  const totalVariations = useMemo(() => countAllVariations(branches), [branches]);
+
+  const inSandbox = Boolean(varCursor && activeVarNode);
+  const maxGamePly = mainMoves.length - 1;
 
   const getGameFenAt = (idx: number): string => {
     if (idx < 0) return START_FEN;
-    if (report?.moves[idx]) return report.moves[idx].fenAfter;
-    if (rawGameMoves[idx]) return rawGameMoves[idx].fen;
+    if (mainMoves[idx]) return mainMoves[idx].fen;
     return START_FEN;
   };
 
   const getGameLastMoveAt = (idx: number): { from: string; to: string } | null => {
     if (idx < 0) return null;
-    if (report?.moves[idx]) return { from: report.moves[idx].from, to: report.moves[idx].to };
-    if (rawGameMoves[idx]) return { from: rawGameMoves[idx].from, to: rawGameMoves[idx].to };
+    if (mainMoves[idx]) return { from: mainMoves[idx].from, to: mainMoves[idx].to };
     return null;
   };
 
   const currentMove = !inSandbox && report && plyIndex >= 0 ? report.moves[plyIndex] : null;
-  const displayFen = inSandbox
-    ? sandboxIdx >= 0
-      ? sandboxMoves[sandboxIdx].fen
-      : getGameFenAt(sandboxBasePly!)
-    : getGameFenAt(plyIndex);
-
+  const displayFen = inSandbox ? activeVarNode!.fen : getGameFenAt(plyIndex);
   const displayedLastMove = inSandbox
-    ? sandboxIdx >= 0
-      ? { from: sandboxMoves[sandboxIdx].from, to: sandboxMoves[sandboxIdx].to }
-      : getGameLastMoveAt(sandboxBasePly!)
+    ? { from: activeVarNode!.from, to: activeVarNode!.to }
     : getGameLastMoveAt(plyIndex);
 
   const captureMoves = useMemo(() => {
-    const baseCount = inSandbox ? (sandboxBasePly ?? -1) + 1 : plyIndex + 1;
+    const baseCount = inSandbox ? (varCursor?.basePly ?? -1) + 1 : plyIndex + 1;
     const base =
       baseCount > 0
-        ? report
-          ? report.moves.slice(0, baseCount).map((m) => ({
-              from: m.from,
-              to: m.to,
-              promotion: m.uci.length > 4 ? m.uci[4] : undefined,
-            }))
-          : rawGameMoves.slice(0, baseCount).map((m) => ({
-              from: m.from,
-              to: m.to,
-              promotion: m.promotion,
-            }))
+        ? mainMoves.slice(0, baseCount).map((m) => ({
+            from: m.from,
+            to: m.to,
+            promotion: m.promotion,
+          }))
         : [];
-    if (inSandbox && sandboxIdx >= 0) {
+    if (inSandbox && activeVarNodesToCursor.length > 0) {
       return [
         ...base,
-        ...sandboxMoves.slice(0, sandboxIdx + 1).map((sm) => ({
-          from: sm.from,
-          to: sm.to,
-          promotion: sm.promotion,
+        ...activeVarNodesToCursor.map((n) => ({
+          from: n.from,
+          to: n.to,
+          promotion: n.promotion,
         })),
       ];
     }
     return base;
-  }, [inSandbox, sandboxBasePly, sandboxIdx, sandboxMoves, plyIndex, report, rawGameMoves]);
+  }, [inSandbox, varCursor, activeVarNodesToCursor, plyIndex, mainMoves]);
   const captureSummary = useCaptureSummary(displayFen, captureMoves);
   const topColor: Color = orientation === 'w' ? 'b' : 'w';
   const bottomColor: Color = orientation;
   const topMat = getSideMaterial(captureSummary, topColor);
   const bottomMat = getSideMaterial(captureSummary, bottomColor);
 
-  const exitSandbox = () => {
-    setSandboxBasePly(null);
-    setSandboxMoves([]);
-    setSandboxIdx(-1);
+  /** Return to the main game WITHOUT deleting saved variations! */
+  const exitSandbox = (targetPly?: number) => {
+    const fallback = varCursor ? Math.min(maxGamePly, Math.max(-1, varCursor.basePly + 1)) : plyIndex;
+    setVarCursor(null);
+    setLiveEval(null);
+    if (targetPly !== undefined) {
+      setPlyIndex(Math.max(-1, Math.min(maxGamePly, targetPly)));
+    } else if (varCursor) {
+      setPlyIndex(fallback);
+    }
+  };
+
+  const resetAllVariations = () => {
+    setBranches({});
+    setVarCursor(null);
     setLiveEval(null);
   };
 
   const jumpToGamePly = (idx: number) => {
-    exitSandbox();
+    setVarCursor(null);
+    setLiveEval(null);
     setPlyIndex(Math.max(-1, Math.min(maxGamePly, idx)));
+  };
+
+  const handleDeleteBranch = (basePly: number, parentPath: VariationStep[], branchIdx: number) => {
+    setBranches((prev) => deleteBranchFromTree(prev, basePly, parentPath, branchIdx));
+    if (varCursor && varCursor.basePly === basePly && varCursor.path.length > parentPath.length) {
+      const samePrefix = parentPath.every(
+        (st, i) =>
+          varCursor.path[i].branchIdx === st.branchIdx &&
+          varCursor.path[i].moveIdx === st.moveIdx
+      );
+      if (samePrefix && varCursor.path[parentPath.length].branchIdx === branchIdx) {
+        setVarCursor(null);
+        setLiveEval(null);
+        setPlyIndex(Math.max(-1, Math.min(maxGamePly, basePly + 1)));
+      }
+    }
   };
 
   // Live Stockfish 19 analysis whenever exploring a custom sandbox line OR stepping before full review!
@@ -351,7 +397,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     };
   }, []);
 
-  // Make ANY alternative move on the board (creates/extends sandbox variation!)
+  // Make ANY alternative move on the board (adds to Chess.com-style nested variation tree!)
   const handleExploreMove = (from: string, to: string, promotion?: string): boolean => {
     let chess: Chess;
     let moved;
@@ -371,37 +417,32 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     else if (moved.san.includes('x')) playCaptureSound();
     else playMoveSound();
 
-    // If user played the exact next real game move while NOT in sandbox, just advance normally!
-    if (!inSandbox && plyIndex + 1 <= maxGamePly) {
-      const realNext = report?.moves[plyIndex + 1] || rawGameMoves[plyIndex + 1];
-      if (realNext && realNext.from === from && realNext.to === to && !promotion) {
-        setPlyIndex(plyIndex + 1);
-        return true;
-      }
-    }
-
-    const basePly = inSandbox ? sandboxBasePly! : plyIndex;
-    const prefix = inSandbox ? sandboxMoves.slice(0, sandboxIdx + 1) : [];
-    const nextList: SandboxMove[] = [
-      ...prefix,
-      {
-        san: moved.san,
-        uci: `${moved.from}${moved.to}${moved.promotion || ''}`,
+    const res = addMoveToTree({
+      branches,
+      mainMoves,
+      plyIndex,
+      cursor: varCursor,
+      move: {
         from: moved.from,
         to: moved.to,
         promotion: moved.promotion,
+        san: moved.san,
+        uci: `${moved.from}${moved.to}${moved.promotion || ''}`,
         fen: chess.fen(),
         color: moved.color,
       },
-    ];
-    setSandboxBasePly(basePly);
-    setSandboxMoves(nextList);
-    setSandboxIdx(nextList.length - 1);
+    });
+    setBranches(res.branches);
+    setPlyIndex(res.plyIndex);
+    setVarCursor(res.cursor);
     return true;
   };
 
-  /** Plays a UCI or SAN continuation starting from either current position or a specific base ply (e.g. clicking Best Move!) */
+  /** Plays a SAN continuation starting from either current position or a specific main-game ply (e.g. clicking Try Re1!). */
   const playEngineContinuation = (baseIdx: number, sanMoves: string[], startFromReal = false) => {
+    let simBranches = branches;
+    let simPly = startFromReal ? baseIdx : plyIndex;
+    let simCursor: VariationCursor | null = startFromReal ? null : varCursor;
     const baseFen = startFromReal ? getGameFenAt(baseIdx) : displayFen;
     let chess: Chess;
     try {
@@ -409,29 +450,39 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     } catch {
       return;
     }
-    const played: SandboxMove[] = startFromReal ? [] : sandboxMoves.slice(0, sandboxIdx + 1);
+    let playedAny = false;
     for (const san of sanMoves) {
       try {
         const mv = chess.move(san);
         if (!mv) break;
-        played.push({
-          san: mv.san,
-          uci: `${mv.from}${mv.to}${mv.promotion || ''}`,
-          from: mv.from,
-          to: mv.to,
-          promotion: mv.promotion,
-          fen: chess.fen(),
-          color: mv.color,
+        const step = addMoveToTree({
+          branches: simBranches,
+          mainMoves,
+          plyIndex: simPly,
+          cursor: simCursor,
+          move: {
+            from: mv.from,
+            to: mv.to,
+            promotion: mv.promotion,
+            san: mv.san,
+            uci: `${mv.from}${mv.to}${mv.promotion || ''}`,
+            fen: chess.fen(),
+            color: mv.color,
+          },
         });
+        simBranches = step.branches;
+        simPly = step.plyIndex;
+        simCursor = step.cursor;
+        playedAny = true;
       } catch {
         break;
       }
     }
-    if (!played.length) return;
+    if (!playedAny) return;
     playMoveSound();
-    setSandboxBasePly(startFromReal ? baseIdx : sandboxBasePly ?? plyIndex);
-    setSandboxMoves(played);
-    setSandboxIdx(played.length - 1);
+    setBranches(simBranches);
+    setPlyIndex(simPly);
+    setVarCursor(simCursor);
   };
 
   const jumpToNextClassification = (cls: MoveClassification) => {
@@ -564,20 +615,27 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
       ) {
         return;
       }
-      if (inSandbox) {
+      if (inSandbox && varCursor) {
         if (e.key === 'ArrowRight') {
           e.preventDefault();
-          setSandboxIdx((p) => Math.min(sandboxMoves.length - 1, p + 1));
+          setVarCursor(stepCursorRight(branches, varCursor));
         } else if (e.key === 'ArrowLeft') {
           e.preventDefault();
-          setSandboxIdx((p) => Math.max(-1, p - 1));
+          const prev = stepCursorLeft(varCursor);
+          setVarCursor(prev.cursor);
+          if (prev.cursor === null && prev.plyIndex !== undefined) {
+            setLiveEval(null);
+            setPlyIndex(prev.plyIndex);
+          }
         } else if (e.key === 'ArrowUp' || e.key === 'Home') {
           e.preventDefault();
-          setSandboxIdx(-1);
+          setVarCursor(stepCursorStart(varCursor));
         } else if (e.key === 'ArrowDown' || e.key === 'End') {
           e.preventDefault();
-          setSandboxIdx(sandboxMoves.length - 1);
-        } else if (e.key === 'Escape') exitSandbox();
+          setVarCursor(stepCursorEnd(branches, varCursor));
+        } else if (e.key === 'Escape') {
+          exitSandbox();
+        }
         return;
       }
       if (e.key === 'ArrowRight') {
@@ -596,7 +654,8 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [inSandbox, sandboxMoves.length, maxGamePly]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inSandbox, varCursor, branches, maxGamePly]);
 
   const evalCp = inSandbox
     ? liveEval?.cp ?? 0
@@ -652,9 +711,9 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
       })
       .join(' ');
     const areaWhite = `${pathLine} L${w},${h} L0,${h} Z`;
-    const activeX = (inSandbox ? sandboxBasePly! + 1 : plyIndex + 1) * step;
+    const activeX = (inSandbox && varCursor ? varCursor.basePly + 1 : plyIndex + 1) * step;
     return { w, h, pathLine, areaWhite, activeX };
-  }, [report, plyIndex, inSandbox, sandboxBasePly]);
+  }, [report, plyIndex, inSandbox, varCursor]);
 
   const exportPgn = () => (activeMatch ? activeMatch.pgn : customPgn);
 
@@ -684,7 +743,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
             onChange={(e) => {
               setSelectedMatchId(e.target.value);
               setReport(null);
-              exitSandbox();
+              resetAllVariations();
               setPlyIndex(-1);
             }}
             className="rounded-lg border border-white/15 bg-[#1d1b18] px-2.5 py-1.5 text-xs font-semibold text-white focus:border-[#81b64c] focus:outline-none"
@@ -877,18 +936,31 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
             <div className="flex items-center gap-0.5">
               <button
                 type="button"
-                onClick={() => (inSandbox ? setSandboxIdx(-1) : jumpToGamePly(-1))}
+                onClick={() =>
+                  inSandbox && varCursor
+                    ? setVarCursor(stepCursorStart(varCursor))
+                    : jumpToGamePly(-1)
+                }
+                title={inSandbox ? 'Start of this line (↑)' : 'Starting position (↑)'}
                 className="cursor-pointer rounded-lg p-1.5 text-white hover:bg-white/10"
               >
                 <ChevronsLeft className="h-4 w-4" />
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  inSandbox
-                    ? setSandboxIdx((p) => Math.max(-1, p - 1))
-                    : setPlyIndex((p) => Math.max(-1, p - 1))
-                }
+                onClick={() => {
+                  if (inSandbox && varCursor) {
+                    const prev = stepCursorLeft(varCursor);
+                    setVarCursor(prev.cursor);
+                    if (prev.cursor === null && prev.plyIndex !== undefined) {
+                      setLiveEval(null);
+                      setPlyIndex(prev.plyIndex);
+                    }
+                  } else {
+                    setPlyIndex((p) => Math.max(-1, p - 1));
+                  }
+                }}
+                title="Previous move (←)"
                 className="cursor-pointer rounded-lg p-1.5 text-white hover:bg-white/10"
               >
                 <ChevronLeft className="h-4 w-4" />
@@ -896,10 +968,11 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
               <button
                 type="button"
                 onClick={() =>
-                  inSandbox
-                    ? setSandboxIdx((p) => Math.min(sandboxMoves.length - 1, p + 1))
+                  inSandbox && varCursor
+                    ? setVarCursor(stepCursorRight(branches, varCursor))
                     : setPlyIndex((p) => Math.min(maxGamePly, p + 1))
                 }
+                title="Next move (→)"
                 className="cursor-pointer rounded-lg p-1.5 text-white hover:bg-white/10"
               >
                 <ChevronRight className="h-4 w-4" />
@@ -907,10 +980,11 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
               <button
                 type="button"
                 onClick={() =>
-                  inSandbox
-                    ? setSandboxIdx(sandboxMoves.length - 1)
+                  inSandbox && varCursor
+                    ? setVarCursor(stepCursorEnd(branches, varCursor))
                     : setPlyIndex(maxGamePly)
                 }
+                title={inSandbox ? 'End of this line (↓)' : 'Last move (↓)'}
                 className="cursor-pointer rounded-lg p-1.5 text-white hover:bg-white/10"
               >
                 <ChevronsRight className="h-4 w-4" />
@@ -947,57 +1021,80 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
             </div>
           </div>
 
-          {/* Sandbox Variation Breadcrumb Banner */}
-          {inSandbox && (
+          {/* Active Variation Breadcrumb Banner (keeps variation saved nested in the move list!) */}
+          {inSandbox && varCursor && activeVarNode && (
             <div className="rounded-xl border border-[#8f5cc9]/60 bg-[#8f5cc9]/15 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-extrabold text-[#e4cdff]">
-                  <GitBranch className="h-4 w-4" />
+                  <GitBranch className="h-4 w-4 shrink-0" />
                   <span>
-                    Exploring custom line (from move {sandboxBasePly! >= 0 ? Math.ceil((sandboxBasePly! + 1) / 2) : 'Start'})
+                    Trying line from{' '}
+                    {mainMoves[varCursor.basePly + 1]
+                      ? `${formatMoveNumber(mainMoves[varCursor.basePly + 1].ply, mainMoves[varCursor.basePly + 1].color, true)} ${mainMoves[varCursor.basePly + 1].san}`
+                      : varCursor.basePly >= 0
+                      ? `move ${Math.ceil((varCursor.basePly + 1) / 2)}`
+                      : 'Start'}
+                    {' '}— main game stays visible
                   </span>
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => {
-                      if (sandboxIdx <= 0 || sandboxMoves.length <= 1) exitSandbox();
-                      else {
-                        const next = sandboxMoves.slice(0, sandboxIdx);
-                        if (next.length === 0) exitSandbox();
-                        else {
-                          setSandboxMoves(next);
-                          setSandboxIdx(next.length - 1);
-                        }
+                      const prev = stepCursorLeft(varCursor);
+                      setVarCursor(prev.cursor);
+                      if (prev.cursor === null && prev.plyIndex !== undefined) {
+                        setLiveEval(null);
+                        setPlyIndex(prev.plyIndex);
                       }
                     }}
                     className="btn-chess-secondary flex items-center gap-1 px-2.5 py-1 text-[11px]"
+                    title="Step back (←)"
                   >
-                    <Undo2 className="h-3 w-3" /> Undo
+                    <Undo2 className="h-3 w-3" /> Back
                   </button>
                   <button
                     type="button"
-                    onClick={exitSandbox}
-                    className="btn-chess-primary flex items-center gap-1 px-2.5 py-1 text-[11px]"
+                    onClick={() => {
+                      const parentPath = varCursor.path.slice(0, -1);
+                      const branchIdx = varCursor.path[varCursor.path.length - 1].branchIdx;
+                      handleDeleteBranch(varCursor.basePly, parentPath, branchIdx);
+                    }}
+                    className="cursor-pointer rounded-lg border border-red-400/35 bg-red-500/15 px-2.5 py-1 text-[11px] font-bold text-red-200 hover:bg-red-500/25"
+                    title="Delete this tried line"
                   >
-                    <RotateCcw className="h-3 w-3" /> Back to Game
+                    Remove Line
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => exitSandbox()}
+                    className="btn-chess-primary flex items-center gap-1 px-2.5 py-1 text-[11px]"
+                    title="Return to main game while keeping this line nested (Esc)"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    {mainMoves[varCursor.basePly + 1]
+                      ? `Back to ${mainMoves[varCursor.basePly + 1].san}`
+                      : 'Back to Game'}
                   </button>
                 </div>
               </div>
-              <div className="mt-2 flex flex-wrap gap-1">
-                {sandboxMoves.map((sm, idx) => (
-                  <button
-                    key={`${sm.uci}-${idx}`}
-                    type="button"
-                    onClick={() => setSandboxIdx(idx)}
-                    className={`cursor-pointer rounded px-2 py-0.5 font-mono text-xs font-bold transition ${
-                      idx === sandboxIdx
+              <div className="mt-2 flex flex-wrap items-center gap-1 font-mono-tabular text-[11px]">
+                {activeVarNodesToCursor.map((node, i) => (
+                  <span
+                    key={node.id}
+                    className={`rounded px-1.5 py-0.5 font-bold ${
+                      i === activeVarNodesToCursor.length - 1
                         ? 'bg-[#8f5cc9] text-white'
-                        : 'bg-black/30 text-[#d6d2c9] hover:bg-white/15'
+                        : 'bg-black/30 text-[#ddd6fe]'
                     }`}
                   >
-                    {sm.san}
-                  </button>
+                    {(i === 0 || node.color === 'w') && (
+                      <span className="mr-0.5 opacity-75">
+                        {formatMoveNumber(node.ply, node.color, true)}
+                      </span>
+                    )}
+                    {node.san}
+                  </span>
                 ))}
               </div>
             </div>
@@ -1088,8 +1185,8 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
             </div>
           ) : (
             <>
-              {/* Live Sandbox Engine Lines Card (always visible while exploring OR before full review!) */}
-              {(inSandbox || !report) && (
+              {/* Live Sandbox Engine Lines Card (shown at top before full review; swaps into Coach slot after review!) */}
+              {!report && (
                 <div className="rounded-xl border border-white/10 bg-[#1d1b18] p-3">
                   <div className="mb-2 flex items-center justify-between text-xs">
                     <span className="font-extrabold text-white">
@@ -1100,7 +1197,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                     </span>
                   </div>
                   <p className="mb-2 text-[11px] text-[#8b877f]">
-                    Drag any piece on the board to test your own idea (like <strong>Qd8</strong> instead of <strong>Qb6</strong>), or click a suggested move below!
+                    Drag any piece on the board to test your own idea — your tried lines stay nested inside the move list!
                   </p>
                   {liveEval?.lines && liveEval.lines.length > 0 && (
                     <div className="space-y-1.5">
@@ -1143,30 +1240,30 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                     </p>
                   </div>
 
-                  {/* Clickable Raw Move List before full review */}
-                  <div className="max-h-72 overflow-y-auto rounded-xl bg-[#1d1b18] p-2">
-                    <div className="grid grid-cols-2 gap-1">
-                      {rawGameMoves.map((m, idx) => {
-                        const active = !inSandbox && idx === plyIndex;
-                        return (
-                          <button
-                            key={m.ply}
-                            type="button"
-                            onClick={() => jumpToGamePly(idx)}
-                            className={`flex cursor-pointer items-center justify-between rounded px-2 py-1 text-xs font-semibold transition ${
-                              active ? 'bg-[#81b64c]/30 text-white ring-1 ring-[#81b64c]' : 'text-[#d6d2c9] hover:bg-white/10'
-                            }`}
-                          >
-                            <span>
-                              <span className="mr-1 text-[#8b877f]">
-                                {m.color === 'w' ? `${Math.ceil(m.ply / 2)}.` : `${Math.ceil(m.ply / 2)}...`}
-                              </span>
-                              {m.san}
-                            </span>
-                          </button>
-                        );
-                      })}
+                  {/* Chess.com-style Nested Move Tree before full review */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between px-0.5 text-[10px] font-bold uppercase tracking-wider text-[#8b877f]">
+                      <span>Game Moves {totalVariations > 0 ? `• ${totalVariations} tried line${totalVariations > 1 ? 's' : ''}` : ''}</span>
+                      {inSandbox && (
+                        <button
+                          type="button"
+                          onClick={() => exitSandbox()}
+                          className="cursor-pointer text-[#c4b5fd] hover:underline"
+                        >
+                          Return to Game
+                        </button>
+                      )}
                     </div>
+                    <VariationMoveList
+                      mainMoves={mainMoves}
+                      branches={branches}
+                      plyIndex={plyIndex}
+                      cursor={varCursor}
+                      onSelectMainPly={jumpToGamePly}
+                      onSelectCursor={setVarCursor}
+                      onDeleteBranch={handleDeleteBranch}
+                      maxHeightClass="max-h-72"
+                    />
                   </div>
                 </>
               ) : (
@@ -1336,11 +1433,55 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                         </div>
                       )}
                     </div>
-                  ) : !inSandbox ? (
+                  ) : inSandbox ? (
+                    <div className="rounded-xl border border-[#8f5cc9]/50 bg-[#1d1b18] p-3">
+                      <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+                        <span className="flex items-center gap-1.5 font-extrabold text-[#e4cdff]">
+                          <GitBranch className="h-3.5 w-3.5" />
+                          Live Analysis (Nested Line)
+                        </span>
+                        <span className="font-mono text-[10px] text-[#a9da78]">
+                          {liveEval?.thinking
+                            ? 'Thinking...'
+                            : liveEval
+                            ? `d${liveEval.depth} • ${formatEvalScore(liveEval.cp, liveEval.mate)}`
+                            : ''}
+                        </span>
+                      </div>
+                      <p className="mb-2 text-[11px] text-[#b9b5ad]">
+                        Keep testing moves or click a line below — your main game moves stay intact right underneath!
+                      </p>
+                      {liveEval?.lines && liveEval.lines.length > 0 && (
+                        <div className="space-y-1">
+                          {liveEval.lines.map((ln) => (
+                            <div
+                              key={ln.multipv}
+                              className="flex flex-wrap items-center gap-1 rounded-lg bg-[#262421] px-2 py-1 text-[11px]"
+                            >
+                              <span className="mr-1 rounded bg-white/10 px-1.5 py-0.5 font-mono font-bold text-[#c7e09f]">
+                                {formatEvalScore(ln.cp, ln.mate)}
+                              </span>
+                              {ln.pvSan.slice(0, 5).map((san, idx) => (
+                                <button
+                                  key={`${ln.multipv}-${idx}`}
+                                  type="button"
+                                  onClick={() => playEngineContinuation(plyIndex, ln.pvSan.slice(0, idx + 1), false)}
+                                  className="cursor-pointer rounded px-1.5 py-0.5 font-mono font-semibold text-[#e5e2dc] hover:bg-[#81b64c]/30 hover:text-white"
+                                  title="Continue this nested line up to this move"
+                                >
+                                  {san}
+                                </button>
+                              ))}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
                     <div className="rounded-xl bg-[#21201d] p-3 text-xs text-[#b9b5ad]">
                       Starting position. Click any move below, click a count row to jump to Blunders/Tricky moves, or drag pieces freely to explore!
                     </div>
-                  ) : null}
+                  )}
 
                   {/* Clickable Move Classification Counts (click any row to jump/cycle!) */}
                   <div className="max-h-52 shrink-0 overflow-y-auto rounded-xl bg-[#21201d] p-1.5">
@@ -1366,33 +1507,32 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                     ))}
                   </div>
 
-                  {/* Scrollable Move List */}
-                  <div className="max-h-44 overflow-y-auto rounded-xl bg-[#1d1b18] p-2">
-                    <div className="grid grid-cols-2 gap-1">
-                      {report.moves.map((m, idx) => {
-                        const active = !inSandbox && idx === plyIndex;
-                        return (
-                          <button
-                            key={m.ply}
-                            type="button"
-                            onClick={() => jumpToGamePly(idx)}
-                            className={`flex cursor-pointer items-center justify-between rounded px-2 py-1 text-xs font-semibold transition ${
-                              active
-                                ? 'bg-[#81b64c]/30 text-white ring-1 ring-[#81b64c]'
-                                : 'text-[#d6d2c9] hover:bg-white/10'
-                            }`}
-                          >
-                            <span>
-                              <span className="mr-1 text-[#8b877f]">
-                                {m.color === 'w' ? `${Math.ceil(m.ply / 2)}.` : `${Math.ceil(m.ply / 2)}...`}
-                              </span>
-                              {m.san}
-                            </span>
-                            <ClassificationIcon classification={m.classification} size={16} />
-                          </button>
-                        );
-                      })}
+                  {/* Chess.com-style Nested Move Tree (keeps ALL main game moves visible alongside tried lines!) */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between px-0.5 text-[10px] font-bold uppercase tracking-wider text-[#8b877f]">
+                      <span>
+                        Game Moves {totalVariations > 0 ? `• ${totalVariations} nested line${totalVariations > 1 ? 's' : ''}` : ''}
+                      </span>
+                      {inSandbox && (
+                        <button
+                          type="button"
+                          onClick={() => exitSandbox()}
+                          className="cursor-pointer text-[#c4b5fd] hover:underline"
+                        >
+                          Return to Game (Esc)
+                        </button>
+                      )}
                     </div>
+                    <VariationMoveList
+                      mainMoves={mainMoves}
+                      branches={branches}
+                      plyIndex={plyIndex}
+                      cursor={varCursor}
+                      onSelectMainPly={jumpToGamePly}
+                      onSelectCursor={setVarCursor}
+                      onDeleteBranch={handleDeleteBranch}
+                      maxHeightClass="max-h-72"
+                    />
                   </div>
                 </>
               )}
@@ -1430,7 +1570,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                 onClick={() => {
                   setSelectedMatchId('custom');
                   setShowPasteModal(false);
-                  exitSandbox();
+                  resetAllVariations();
                   setReport(null);
                   setPlyIndex(-1);
                 }}
