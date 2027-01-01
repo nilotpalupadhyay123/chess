@@ -19,6 +19,7 @@ interface ProfileViewProps {
   onOpenAuth: () => void;
   onSignOut: () => void;
   onOpenMatch: (matchId: string) => void;
+  onClearMyFlags?: () => void;
 }
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
@@ -27,6 +28,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onOpenAuth,
   onSignOut,
   onOpenMatch,
+  onClearMyFlags,
 }) => {
   if (!identity.user) {
     return (
@@ -157,8 +159,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
             <div className="rounded-xl bg-[#131720] p-3">
               <div className="text-[10px] font-bold uppercase text-slate-400">Fair Play Status</div>
-              <div className="mt-1.5">
+              <div className="mt-1.5 flex flex-wrap items-center gap-2">
                 <TrustBadge trust={standingRow.trust} showScore />
+                {onClearMyFlags && (standingRow.trust.score > 0 || identity.player.disciplineStatus === 'warned') && (
+                  <button
+                    type="button"
+                    onClick={onClearMyFlags}
+                    className="cursor-pointer rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300 transition hover:bg-emerald-500/30"
+                    title="Clear host coordination flags and reset your Trust badge to Verified"
+                  >
+                    Reset My Trust to Verified
+                  </button>
+                )}
               </div>
             </div>
           </div>

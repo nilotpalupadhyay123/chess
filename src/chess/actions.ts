@@ -118,6 +118,7 @@ export type TournamentAction =
   | { type: 'ADD_INTEGRITY_EVENT'; event: IntegrityEvent }
   | { type: 'ISSUE_WARNING'; matchId?: string; playerId: string; message: string }
   | { type: 'CLEAR_PLAYER_FLAGS'; playerId: string }
+  | { type: 'CLEAR_ALL_FLAGS' }
   | { type: 'SUSPEND_PLAYER'; playerId: string; reason: string }
   | { type: 'WITHDRAW_PLAYER'; playerId: string; reason?: string; forfeitFinished?: boolean }
   | { type: 'BAN_PLAYER'; playerId: string; reason: string }
@@ -155,6 +156,7 @@ export const HOST_ONLY_ACTIONS = new Set<TournamentAction['type']>([
   'RESET_MATCH',
   'ISSUE_WARNING',
   'CLEAR_PLAYER_FLAGS',
+  'CLEAR_ALL_FLAGS',
   'SUSPEND_PLAYER',
   'WITHDRAW_PLAYER',
   'BAN_PLAYER',
@@ -2187,6 +2189,36 @@ export function applyTournamentAction(
       // Clear any stale host warningMessage on proctor statuses for this player
       for (const [k, st] of Object.entries(t.proctorStatuses || {})) {
         if (st?.playerId === p.id && st.warningMessage) {
+          t.proctorStatuses[k] = { ...st, warningMessage: null, updatedAt: nowMs };
+        }
+      }
+      break;
+    }
+
+    case 'CLEAR_ALL_FLAGS': {
+      const clearedIds = new Set<string>();
+      for (const p of t.players) {
+        const banKey = emailToDocKey(p.email || p.id);
+        const isBannedOrSusp =
+          p.disciplineStatus === 'banned' ||
+          p.disciplineStatus === 'suspended' ||
+          t.bans[banKey]?.status === 'banned' ||
+          t.bans[banKey]?.status === 'suspended';
+        if (isBannedOrSusp) continue;
+        p.suspicionScore = 0;
+        p.trustClearedAt = nowMs;
+        p.warningsCount = 0;
+        if (p.disciplineStatus === 'warned') {
+          p.disciplineStatus = 'active';
+          p.disciplineReason = '';
+        }
+        if (t.bans[banKey]?.status === 'warned') {
+          delete t.bans[banKey];
+        }
+        clearedIds.add(p.id);
+      }
+      for (const [k, st] of Object.entries(t.proctorStatuses || {})) {
+        if (st && clearedIds.has(st.playerId) && st.warningMessage) {
           t.proctorStatuses[k] = { ...st, warningMessage: null, updatedAt: nowMs };
         }
       }

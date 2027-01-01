@@ -1,9 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
   Calendar,
+  CheckCircle2,
   Clock,
   Coins,
+  Copy,
   Crown,
+  Download,
   Eye,
   Filter,
   Play,
@@ -13,6 +16,12 @@ import {
   Users,
 } from 'lucide-react';
 import { computeFormatSummary, computePlayoffSeriesSummary, getLeaguePairKey } from '../chess/bracket';
+import {
+  buildAllTournamentPgns,
+  buildCleanMatchPgn,
+  downloadTextFile,
+  getMatchPgnFilename,
+} from '../chess/pgnExport';
 import { computeBrilliancyLeaderboard, computeStandingsAndPrizePool } from '../chess/scoring';
 import { MatchGame, Player, Tournament } from '../types/tournament';
 import { DisciplineBadge, EntryTierBadge, PlayerAvatar, TrustBadge } from './Badges';
@@ -45,6 +54,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
   const [legFilter, setLegFilter] = useState<number | 'all'>('all');
   const [playerFilter, setPlayerFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'upcoming' | 'live' | 'finished'>('all');
+  const [copiedPgnKey, setCopiedPgnKey] = useState<string | null>(null);
 
   React.useEffect(() => {
     setSubTab(initialSubTab);
@@ -70,6 +80,12 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
   );
 
   const allMatches = useMemo(() => Object.values(tournament.matches || {}), [tournament.matches]);
+  const pgnExport = useMemo(() => buildAllTournamentPgns(tournament), [tournament]);
+  const copyPgnText = (key: string, text: string) => {
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedPgnKey(key);
+    window.setTimeout(() => setCopiedPgnKey((prev) => (prev === key ? null : prev)), 1600);
+  };
   const leagueMatches = useMemo(
     () =>
       allMatches
@@ -368,6 +384,20 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 Game Review
+              </button>
+            )}
+            {isDone && (m.moves || []).length > 0 && (
+              <button
+                type="button"
+                onClick={() => copyPgnText(m.id, buildCleanMatchPgn(m, tournament))}
+                className="btn-chess-secondary px-2.5 py-1.5 text-xs"
+                title="Copy PGN for En Croissant / Stockfish"
+              >
+                {copiedPgnKey === m.id ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
               </button>
             )}
             {isDone && (
@@ -838,7 +868,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                   </select>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {([
                     { id: 'all' as const, label: 'All' },
                     { id: 'upcoming' as const, label: 'Upcoming' },
@@ -858,6 +888,38 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                       {st.label}
                     </button>
                   ))}
+                  {pgnExport.gameCount > 0 && (
+                    <>
+                      <span className="mx-0.5 hidden h-4 w-px bg-white/10 sm:inline-block" />
+                      <button
+                        type="button"
+                        onClick={() => copyPgnText('__all__', pgnExport.text)}
+                        className="btn-chess-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px]"
+                        title="Copy all played games as En Croissant–ready multi-game PGN"
+                      >
+                        {copiedPgnKey === '__all__' ? (
+                          <CheckCircle2 className="h-3 w-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        {copiedPgnKey === '__all__' ? 'Copied All!' : `Copy All PGNs (${pgnExport.gameCount})`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadTextFile(
+                            `${(tournament.code || 'NYCA27').replace(/[^a-zA-Z0-9_-]/g, '_')}_All_Games.pgn`,
+                            pgnExport.text
+                          )
+                        }
+                        className="btn-chess-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px]"
+                        title="Download single .pgn file with all played games for En Croissant / Stockfish"
+                      >
+                        <Download className="h-3 w-3" />
+                        .pgn
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
@@ -1071,6 +1133,30 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
                                     className="btn-chess-primary flex flex-1 items-center justify-center gap-1 py-1 text-[11px]"
                                   >
                                     <Sparkles className="h-3 w-3" /> Review
+                                  </button>
+                                )}
+                                {isDone && (m.moves || []).length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => copyPgnText(m.id, buildCleanMatchPgn(m, tournament))}
+                                    className="btn-chess-secondary px-2 py-1 text-[11px]"
+                                    title="Copy PGN for En Croissant / Stockfish"
+                                  >
+                                    {copiedPgnKey === m.id ? (
+                                      <CheckCircle2 className="h-3 w-3 text-emerald-400" />
+                                    ) : (
+                                      <Copy className="h-3 w-3" />
+                                    )}
+                                  </button>
+                                )}
+                                {isDone && (m.moves || []).length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => downloadTextFile(getMatchPgnFilename(m, tournament), buildCleanMatchPgn(m, tournament))}
+                                    className="btn-chess-secondary px-2 py-1 text-[11px]"
+                                    title="Download .pgn file"
+                                  >
+                                    <Download className="h-3 w-3" />
                                   </button>
                                 )}
                                 {isDone && (

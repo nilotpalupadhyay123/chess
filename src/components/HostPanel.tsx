@@ -5,6 +5,8 @@ import {
   Camera,
   CheckCircle2,
   Coins,
+  Copy,
+  Download,
   FileSpreadsheet,
   Gift,
   Maximize2,
@@ -28,6 +30,12 @@ import {
 } from 'lucide-react';
 import { TournamentAction } from '../chess/actions';
 import { computeFormatSummary, computePlayoffSeriesSummary, getMatchClockLabel } from '../chess/bracket';
+import {
+  buildAllTournamentPgns,
+  buildCleanMatchPgn,
+  downloadTextFile,
+  getMatchPgnFilename,
+} from '../chess/pgnExport';
 import {
   computePlayerTrust,
   computeStandingsAndPrizePool,
@@ -227,6 +235,22 @@ export const HostPanel: React.FC<HostPanelProps> = ({
     revertForfeits: boolean;
   } | null>(null);
 
+  // En Croissant PGN export & manual Brilliant Move award form
+  const [copiedPgnKey, setCopiedPgnKey] = useState<string | null>(null);
+  const [showPgnExportModal, setShowPgnExportModal] = useState(false);
+  const [brilMatchId, setBrilMatchId] = useState('');
+  const [brilPlayerId, setBrilPlayerId] = useState('');
+  const [brilPly, setBrilPly] = useState('');
+  const [brilNote, setBrilNote] = useState('');
+  const [brilNominate, setBrilNominate] = useState(true);
+
+  const copyPgnText = (key: string, text: string, label?: string) => {
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedPgnKey(key);
+    if (label) flash(label, 'ok');
+    window.setTimeout(() => setCopiedPgnKey((prev) => (prev === key ? null : prev)), 1800);
+  };
+
   useEffect(() => {
     const rec = new HostProctorReceiver(hostId, onSendSignal, (matchId, playerId, data) => {
       setRemoteStreams((prev) => ({ ...prev, [`${matchId}:${playerId}`]: data }));
@@ -316,6 +340,22 @@ export const HostPanel: React.FC<HostPanelProps> = ({
         (a, b) => (a.stage === b.stage ? a.round - b.round || a.position - b.position : a.stage === 'league' ? -1 : 1)
       ),
     [tournament.matches]
+  );
+
+  const pgnExport = useMemo(() => buildAllTournamentPgns(tournament), [tournament]);
+  const playedMatchesForBril = useMemo(
+    () => allMatches.filter((m) => (m.moves || []).length > 0),
+    [allMatches]
+  );
+  const flaggedClearableCount = useMemo(
+    () =>
+      standings.filter(
+        (row) =>
+          (row.trust.score > 0 || row.player.disciplineStatus === 'warned') &&
+          row.player.disciplineStatus !== 'banned' &&
+          row.player.disciplineStatus !== 'suspended'
+      ).length,
+    [standings]
   );
 
   const activeMatches = useMemo(
@@ -836,27 +876,44 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                   )}
                 </div>
               </div>
-              {needsDbFreeCleanup && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await onSaveGlobalConfig({
-                      isFreeTournament: true,
-                      registrationOpen: regOpen,
-                      entryFeePaid: 0,
-                      brilliancyPrizeAmount: 0,
-                      brilliancyUnlockPaidCount: 0,
-                    });
-                    await runAction(
-                      { type: 'CONVERT_ALL_TO_FREE' },
-                      'All players & database config updated to 100% Free Mode!'
-                    );
-                  }}
-                  className="btn-chess-primary px-3 py-1.5 text-[11px]"
-                >
-                  Sync DB to Free ({rawPaidCount > 0 ? `${rawPaidCount} old Paid → Free` : 'Save Flags'})
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {flaggedClearableCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      runAction(
+                        { type: 'CLEAR_ALL_FLAGS' },
+                        `Cleared flags for ${flaggedClearableCount} player${flaggedClearableCount === 1 ? '' : 's'} — reset to Verified!`
+                      )
+                    }
+                    className="cursor-pointer rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3 py-1.5 text-[11px] font-bold text-emerald-200 transition hover:bg-emerald-500/30"
+                    title="Reset High Risk / Flagged / Warned badges to Verified for all non-banned, non-suspended players"
+                  >
+                    Clear All Flags ({flaggedClearableCount})
+                  </button>
+                )}
+                {needsDbFreeCleanup && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onSaveGlobalConfig({
+                        isFreeTournament: true,
+                        registrationOpen: regOpen,
+                        entryFeePaid: 0,
+                        brilliancyPrizeAmount: 0,
+                        brilliancyUnlockPaidCount: 0,
+                      });
+                      await runAction(
+                        { type: 'CONVERT_ALL_TO_FREE' },
+                        'All players & database config updated to 100% Free Mode!'
+                      );
+                    }}
+                    className="btn-chess-primary px-3 py-1.5 text-[11px]"
+                  >
+                    Sync DB to Free ({rawPaidCount > 0 ? `${rawPaidCount} old Paid → Free` : 'Save Flags'})
+                  </button>
+                )}
+              </div>
             </div>
 
             {playersList.length === 0 ? (
@@ -1451,6 +1508,60 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                 Takebacks: {tournament.allowTakebacks ? 'ON' : 'OFF (Click to Enable)'}
               </button>
             </div>
+
+            {/* En Croissant / Stockfish PGN Export Toolbar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-500/25 bg-teal-500/5 px-3 py-2 text-[11px]">
+              <div className="text-slate-300">
+                <strong className="text-teal-300">Export PGNs (En Croissant / Stockfish):</strong>{' '}
+                {pgnExport.gameCount > 0
+                  ? `${pgnExport.gameCount} played game${pgnExport.gameCount === 1 ? '' : 's'} ready for local Stockfish analysis.`
+                  : 'No games with moves yet.'}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={pgnExport.gameCount === 0}
+                  onClick={() =>
+                    copyPgnText(
+                      '__all__',
+                      pgnExport.text,
+                      `Copied all ${pgnExport.gameCount} PGN${pgnExport.gameCount === 1 ? '' : 's'} to clipboard — paste into En Croissant!`
+                    )
+                  }
+                  className="btn-chess-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px] disabled:opacity-45"
+                >
+                  {copiedPgnKey === '__all__' ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {copiedPgnKey === '__all__' ? 'Copied!' : `Copy All PGNs (${pgnExport.gameCount})`}
+                </button>
+                <button
+                  type="button"
+                  disabled={pgnExport.gameCount === 0}
+                  onClick={() => {
+                    downloadTextFile(
+                      `${(tournament.code || 'NYCA27').replace(/[^a-zA-Z0-9_-]/g, '_')}_All_Games.pgn`,
+                      pgnExport.text
+                    );
+                    flash(`Downloaded ${pgnExport.gameCount} game(s) as .pgn — open it in En Croissant!`, 'ok');
+                  }}
+                  className="btn-chess-primary inline-flex items-center gap-1 px-2.5 py-1 text-[11px] disabled:opacity-45"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download .pgn (All)
+                </button>
+                <button
+                  type="button"
+                  disabled={pgnExport.gameCount === 0}
+                  onClick={() => setShowPgnExportModal(true)}
+                  className="btn-chess-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px] disabled:opacity-45"
+                >
+                  View / Copy PGNs
+                </button>
+              </div>
+            </div>
             {parallelRoundGroups.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3 py-2">
                 <span className="mr-1 inline-flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-wider text-emerald-300">
@@ -1852,9 +1963,30 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                       </>
                     )}
                     {(m.moves || []).length > 0 && (
-                      <button type="button" onClick={() => onReviewMatch(m.id)} className="btn-chess-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs text-teal-300">
-                        <Sparkles className="h-3.5 w-3.5" /> Review
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyPgnText(
+                              m.id,
+                              buildCleanMatchPgn(m, tournament),
+                              `Copied PGN for ${w?.name || 'White'} vs ${b?.name || 'Black'}!`
+                            )
+                          }
+                          className="btn-chess-secondary inline-flex items-center gap-1 px-2.5 py-1.5 text-xs"
+                          title="Copy En Croissant / Stockfish-ready PGN"
+                        >
+                          {copiedPgnKey === m.id ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                          {copiedPgnKey === m.id ? 'Copied' : 'Copy PGN'}
+                        </button>
+                        <button type="button" onClick={() => onReviewMatch(m.id)} className="btn-chess-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs text-teal-300">
+                          <Sparkles className="h-3.5 w-3.5" /> Review
+                        </button>
+                      </>
                     )}
                     <button type="button" onClick={() => onOpenMatch(m.id)} className="btn-chess-secondary ml-auto px-3 py-1.5 text-xs">
                       Open Arena
@@ -1897,9 +2029,176 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               </div>
               <p className="text-[11px] text-slate-400">
                 {isFree
-                  ? 'Open to all players. Inspect any completed match inside Game Review to award a Brilliant Move — shown in its own column & honors table without stacking onto match points.'
-                  : 'Open to BOTH Free & Paid players. Inspect any completed match inside Game Review to award a Brilliant Move — shown in its own column & honors table without stacking onto match points.'}
+                  ? 'Open to all players. Analyze PGNs in En Croissant (local Stockfish) and mark brilliancies below, or award inside Game Review.'
+                  : 'Open to BOTH Free & Paid players. Analyze PGNs in En Croissant (local Stockfish) and mark brilliancies below, or award inside Game Review.'}
               </p>
+
+              {/* Manual Brilliant Move Awarder (for En Croissant / local Stockfish analysis) */}
+              {(() => {
+                const selectedMatch =
+                  playedMatchesForBril.find((m) => m.id === brilMatchId) || playedMatchesForBril[0] || null;
+                const wPlayer = selectedMatch?.whiteId ? playerMap.get(selectedMatch.whiteId) : undefined;
+                const bPlayer = selectedMatch?.blackId ? playerMap.get(selectedMatch.blackId) : undefined;
+                const effectivePlayerId =
+                  selectedMatch && (brilPlayerId === selectedMatch.whiteId || brilPlayerId === selectedMatch.blackId)
+                    ? brilPlayerId
+                    : selectedMatch?.whiteId || selectedMatch?.blackId || '';
+                const selectedColor =
+                  selectedMatch && effectivePlayerId === selectedMatch.blackId ? 'b' : 'w';
+                const candidateMoves = (selectedMatch?.moves || []).filter((mv) => mv.color === selectedColor);
+                const selectedMove =
+                  candidateMoves.find((mv) => String(mv.ply) === brilPly) || candidateMoves[0] || null;
+
+                return (
+                  <div className="space-y-2.5 rounded-xl border border-teal-500/25 bg-[#131720] p-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-teal-300">
+                        Mark Brilliant Move (from En Croissant)
+                      </span>
+                      {pgnExport.gameCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowPgnExportModal(true)}
+                          className="cursor-pointer text-[10px] font-bold text-slate-300 underline hover:text-white"
+                        >
+                          Export All PGNs ({pgnExport.gameCount})
+                        </button>
+                      )}
+                    </div>
+                    {playedMatchesForBril.length === 0 ? (
+                      <div className="text-[11px] text-slate-500">
+                        No played games with moves yet.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <label className="block">
+                          <span className="mb-1 block text-[10px] font-bold uppercase text-slate-400">
+                            Played Game
+                          </span>
+                          <select
+                            value={selectedMatch?.id || ''}
+                            onChange={(e) => {
+                              const nextM = playedMatchesForBril.find((m) => m.id === e.target.value);
+                              setBrilMatchId(e.target.value);
+                              setBrilPlayerId(nextM?.whiteId || '');
+                              setBrilPly('');
+                            }}
+                            className="w-full rounded-lg border border-white/12 bg-[#0e1117] px-2.5 py-1.5 text-xs text-white focus:border-teal-400 focus:outline-none"
+                          >
+                            {playedMatchesForBril.map((m) => {
+                              const wn = playerMap.get(m.whiteId || '')?.name || 'White';
+                              const bn = playerMap.get(m.blackId || '')?.name || 'Black';
+                              return (
+                                <option key={m.id} value={m.id}>
+                                  {m.roundName}: {wn} vs {bn} ({m.resultText || m.status}) — {(m.moves || []).length} ply
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </label>
+
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <label className="block">
+                            <span className="mb-1 block text-[10px] font-bold uppercase text-slate-400">
+                              Player
+                            </span>
+                            <select
+                              value={effectivePlayerId}
+                              onChange={(e) => {
+                                setBrilPlayerId(e.target.value);
+                                setBrilPly('');
+                              }}
+                              className="w-full rounded-lg border border-white/12 bg-[#0e1117] px-2.5 py-1.5 text-xs text-white focus:border-teal-400 focus:outline-none"
+                            >
+                              {wPlayer && (
+                                <option value={wPlayer.id}>White: {wPlayer.name}</option>
+                              )}
+                              {bPlayer && (
+                                <option value={bPlayer.id}>Black: {bPlayer.name}</option>
+                              )}
+                            </select>
+                          </label>
+
+                          <label className="block">
+                            <span className="mb-1 block text-[10px] font-bold uppercase text-slate-400">
+                              Brilliant Move
+                            </span>
+                            <select
+                              value={selectedMove ? String(selectedMove.ply) : ''}
+                              onChange={(e) => setBrilPly(e.target.value)}
+                              className="font-mono-tabular w-full rounded-lg border border-white/12 bg-[#0e1117] px-2.5 py-1.5 text-xs text-teal-200 focus:border-teal-400 focus:outline-none"
+                            >
+                              {candidateMoves.map((mv) => {
+                                const moveNum = Math.ceil(mv.ply / 2);
+                                const label = mv.color === 'w' ? `${moveNum}. ${mv.san}` : `${moveNum}... ${mv.san}`;
+                                return (
+                                  <option key={mv.ply} value={String(mv.ply)}>
+                                    {label} (ply {mv.ply})
+                                  </option>
+                                );
+                              })}
+                            </select>
+                          </label>
+                        </div>
+
+                        <label className="block">
+                          <span className="mb-1 block text-[10px] font-bold uppercase text-slate-400">
+                            Note (Optional)
+                          </span>
+                          <input
+                            type="text"
+                            value={brilNote}
+                            onChange={(e) => setBrilNote(e.target.value)}
+                            placeholder="e.g. Stockfish (En Croissant): !! decisive sacrifice"
+                            className="w-full rounded-lg border border-white/12 bg-[#0e1117] px-2.5 py-1.5 text-xs text-white placeholder-slate-500 focus:border-teal-400 focus:outline-none"
+                          />
+                        </label>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+                            <input
+                              type="checkbox"
+                              checked={brilNominate}
+                              onChange={(e) => setBrilNominate(e.target.checked)}
+                              className="h-3.5 w-3.5 accent-teal-400"
+                            />
+                            Nominate for Best Brilliant Move
+                          </label>
+                          <button
+                            type="button"
+                            disabled={!selectedMatch || !effectivePlayerId || !selectedMove}
+                            onClick={async () => {
+                              if (!selectedMatch || !effectivePlayerId || !selectedMove) return;
+                              const moveNum = Math.ceil(selectedMove.ply / 2);
+                              const moveLabel =
+                                selectedMove.color === 'w'
+                                  ? `${moveNum}. ${selectedMove.san}`
+                                  : `${moveNum}... ${selectedMove.san}`;
+                              const ok = await runAction(
+                                {
+                                  type: 'AWARD_BRILLIANT_MOVE',
+                                  matchId: selectedMatch.id,
+                                  playerId: effectivePlayerId,
+                                  ply: selectedMove.ply,
+                                  san: selectedMove.san,
+                                  note: brilNote.trim() || 'En Croissant / Stockfish Verified Brilliant Move',
+                                  nominateForCash: brilNominate,
+                                },
+                                `Awarded Brilliant Move (${moveLabel}) to ${playerMap.get(effectivePlayerId)?.name || 'player'}!`
+                              );
+                              if (ok) setBrilNote('');
+                            }}
+                            className="btn-chess-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] disabled:opacity-45"
+                          >
+                            <Sparkles className="h-3.5 w-3.5" />
+                            Award Brilliant Move
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {nominatedAwards.length === 0 ? (
                 <div className="rounded-xl bg-[#131720] p-4 text-center text-xs text-slate-500">
@@ -2358,6 +2657,134 @@ export const HostPanel: React.FC<HostPanelProps> = ({
               >
                 Confirm Reinstate
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* En Croissant / Stockfish PGN Export Modal */}
+      {showPgnExportModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+          <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-teal-500/35 bg-[#181d27] shadow-2xl">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-5 py-3.5">
+              <div>
+                <h3 className="text-sm font-extrabold text-white">
+                  Export All Game PGNs ({pgnExport.gameCount}) — En Croissant / Stockfish
+                </h3>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  In En Croissant: download the <strong className="text-teal-300">.pgn</strong> file and import it as a database/file, or copy &amp; paste any game straight into an analysis board.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPgnExportModal(false)}
+                className="btn-chess-secondary inline-flex items-center gap-1 px-2.5 py-1.5 text-xs"
+              >
+                <X className="h-4 w-4" /> Close
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 bg-[#131720] px-5 py-2.5">
+              <span className="text-[11px] text-slate-400">
+                Standard PGN headers included: Event, Site, Date, Round, White, Black, Elo, TimeControl, ECO, Opening, Termination, Result.
+              </span>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  disabled={pgnExport.gameCount === 0}
+                  onClick={() =>
+                    copyPgnText(
+                      '__modal_all__',
+                      pgnExport.text,
+                      `Copied all ${pgnExport.gameCount} games to clipboard!`
+                    )
+                  }
+                  className="btn-chess-secondary inline-flex items-center gap-1 px-3 py-1.5 text-[11px]"
+                >
+                  {copiedPgnKey === '__modal_all__' ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {copiedPgnKey === '__modal_all__' ? 'Copied All!' : 'Copy All'}
+                </button>
+                <button
+                  type="button"
+                  disabled={pgnExport.gameCount === 0}
+                  onClick={() =>
+                    downloadTextFile(
+                      `${(tournament.code || 'NYCA27').replace(/[^a-zA-Z0-9_-]/g, '_')}_All_Games.pgn`,
+                      pgnExport.text
+                    )
+                  }
+                  className="btn-chess-primary inline-flex items-center gap-1 px-3 py-1.5 text-[11px]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download All .pgn
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 space-y-4 overflow-y-auto p-5">
+              <div>
+                <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  All Games Combined (Click inside to select all)
+                </div>
+                <textarea
+                  readOnly
+                  value={pgnExport.text}
+                  onFocus={(e) => e.currentTarget.select()}
+                  rows={8}
+                  className="font-mono-tabular w-full rounded-xl border border-white/10 bg-[#0e1117] p-3 text-[11px] leading-relaxed text-slate-200 focus:border-teal-400 focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Individual Games ({pgnExport.gameCount})
+                </div>
+                {pgnExport.games.map((g) => (
+                  <div
+                    key={g.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-[#131720] px-3.5 py-2.5 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-bold text-white">
+                        {g.label}
+                        {g.isArchived && (
+                          <span className="ml-1.5 rounded bg-slate-600/35 px-1.5 py-0.5 text-[9px] font-bold uppercase text-slate-300">
+                            Prev Game
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-mono-tabular text-[11px] text-slate-400">
+                        Result: <strong className="text-emerald-300">{g.resultText}</strong> • {g.moveCount} ply ({Math.ceil(g.moveCount / 2)} moves)
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => copyPgnText(g.id, g.pgn, `Copied PGN: ${g.whiteName} vs ${g.blackName}`)}
+                        className="btn-chess-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px]"
+                      >
+                        {copiedPgnKey === g.id ? (
+                          <CheckCircle2 className="h-3 w-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        {copiedPgnKey === g.id ? 'Copied' : 'Copy'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => downloadTextFile(g.filename, g.pgn)}
+                        className="btn-chess-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px]"
+                      >
+                        <Download className="h-3 w-3" /> .pgn
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         </div>

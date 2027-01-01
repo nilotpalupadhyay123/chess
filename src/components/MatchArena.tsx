@@ -7,6 +7,7 @@ import {
   Camera,
   CheckCircle2,
   Copy,
+  Download,
   EyeOff,
   Flag,
   FlipVertical,
@@ -40,6 +41,7 @@ import {
   uid,
 } from '../chess/bracket';
 import { detectOpening } from '../chess/openings';
+import { buildCleanMatchPgn, downloadTextFile, getMatchPgnFilename } from '../chess/pgnExport';
 import { computePlayerTrust } from '../chess/scoring';
 import {
   isSoundMuted,
@@ -2004,14 +2006,22 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
               <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => dispatch({ type: 'RESPOND_DRAW', matchId: match.id, playerId: myId!, accept: true })}
+                  onClick={() => {
+                    dispatch({ type: 'RESPOND_DRAW', matchId: match.id, playerId: myId!, accept: true }).then((r) => {
+                      if (!r.ok && r.error) setMoveError(r.error);
+                    });
+                  }}
                   className="btn-chess-primary px-3 py-1 text-xs"
                 >
                   Accept
                 </button>
                 <button
                   type="button"
-                  onClick={() => dispatch({ type: 'RESPOND_DRAW', matchId: match.id, playerId: myId!, accept: false })}
+                  onClick={() => {
+                    dispatch({ type: 'RESPOND_DRAW', matchId: match.id, playerId: myId!, accept: false }).then((r) => {
+                      if (!r.ok && r.error) setMoveError(r.error);
+                    });
+                  }}
                   className="btn-chess-secondary px-3 py-1 text-xs"
                 >
                   Decline
@@ -2026,14 +2036,22 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
               <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => dispatch({ type: 'RESPOND_TAKEBACK', matchId: match.id, playerId: myId!, accept: true })}
+                  onClick={() => {
+                    dispatch({ type: 'RESPOND_TAKEBACK', matchId: match.id, playerId: myId!, accept: true }).then((r) => {
+                      if (!r.ok && r.error) setMoveError(r.error);
+                    });
+                  }}
                   className="btn-chess-primary px-3 py-1 text-xs"
                 >
                   Accept
                 </button>
                 <button
                   type="button"
-                  onClick={() => dispatch({ type: 'RESPOND_TAKEBACK', matchId: match.id, playerId: myId!, accept: false })}
+                  onClick={() => {
+                    dispatch({ type: 'RESPOND_TAKEBACK', matchId: match.id, playerId: myId!, accept: false }).then((r) => {
+                      if (!r.ok && r.error) setMoveError(r.error);
+                    });
+                  }}
                   className="btn-chess-secondary px-3 py-1 text-xs"
                 >
                   Decline
@@ -2300,10 +2318,16 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                   <button
                     type="button"
                     disabled={!canRequestTakeback || match.takebackOfferFrom === playerColor}
-                    onClick={() => dispatch({ type: 'REQUEST_TAKEBACK', matchId: match.id, playerId: myId! })}
+                    onClick={() => {
+                      dispatch({ type: 'REQUEST_TAKEBACK', matchId: match.id, playerId: myId! }).then((r) => {
+                        if (!r.ok && r.error) setMoveError(r.error);
+                      });
+                    }}
                     title={
                       !tournament.allowTakebacks
                         ? 'Takebacks are currently OFF — Host can enable them in the match header or Host Panel → Matches & Clocks'
+                        : !matchMoves.some((mv) => mv.color === playerColor)
+                        ? 'Make at least one move before requesting a takeback'
                         : match.takebackOfferFrom === playerColor
                         ? 'Takeback request sent to opponent'
                         : 'Request an opponent-approved takeback'
@@ -2320,7 +2344,11 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                   <button
                     type="button"
                     disabled={match.drawOfferFrom === playerColor}
-                    onClick={() => dispatch({ type: 'OFFER_DRAW', matchId: match.id, playerId: myId! })}
+                    onClick={() => {
+                      dispatch({ type: 'OFFER_DRAW', matchId: match.id, playerId: myId! }).then((r) => {
+                        if (!r.ok && r.error) setMoveError(r.error);
+                      });
+                    }}
                     className="btn-chess-secondary flex flex-1 items-center justify-center gap-1.5 py-2 text-xs disabled:opacity-50"
                   >
                     <Handshake className="h-3.5 w-3.5" />
@@ -2361,14 +2389,26 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      navigator.clipboard?.writeText(match.pgn || '').catch(() => {});
+                      const cleanPgn = buildCleanMatchPgn(match, tournament);
+                      navigator.clipboard?.writeText(cleanPgn).catch(() => {});
                       setCopiedPgn(true);
                       setTimeout(() => setCopiedPgn(false), 1600);
                     }}
                     className="btn-chess-secondary flex items-center justify-center gap-1 px-2.5 py-2 text-xs"
-                    title="Copy PGN"
+                    title="Copy En Croissant / Stockfish-ready PGN"
                   >
                     {copiedPgn ? <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cleanPgn = buildCleanMatchPgn(match, tournament);
+                      downloadTextFile(getMatchPgnFilename(match, tournament), cleanPgn);
+                    }}
+                    className="btn-chess-secondary flex items-center justify-center gap-1 px-2.5 py-2 text-xs"
+                    title="Download .pgn file (import into En Croissant / Stockfish)"
+                  >
+                    <Download className="h-3.5 w-3.5" />
                   </button>
                   {match.status === 'finished' && (
                     <button

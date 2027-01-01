@@ -491,6 +491,15 @@ export function App() {
                 playerId: m.brilliantAward!.playerId,
               }))
           : [];
+      const preWarnedPlayers =
+        action.type === 'CLEAR_ALL_FLAGS'
+          ? (curT?.players || [])
+              .filter((p) => curT?.bans?.[emailToDocKey(p.email || p.id)]?.status === 'warned')
+              .map((p) => ({
+                email: p.email,
+                uid: curT?.bans?.[emailToDocKey(p.email || p.id)]?.uid || p.uid,
+              }))
+          : [];
       const res = await transport.dispatchAction(code, action, actor);
 
       // Mirror committed discipline/ban, withdrawal, roster, & brilliancy records to Firestore!
@@ -526,6 +535,11 @@ export function App() {
           const p = committedTournament.players.find((x) => x.id === action.playerId) || prePlayer;
           if (p && preBanStatus === 'warned') {
             removeBanFromFirestore(p.email, prevBanUid || p.uid).catch(() => {});
+          }
+          syncRosterToFirestore(committedTournament.players).catch(() => {});
+        } else if (action.type === 'CLEAR_ALL_FLAGS') {
+          for (const wp of preWarnedPlayers) {
+            removeBanFromFirestore(wp.email, wp.uid).catch(() => {});
           }
           syncRosterToFirestore(committedTournament.players).catch(() => {});
         } else if (action.type === 'REINSTATE_PLAYER') {
@@ -1255,6 +1269,13 @@ export function App() {
               onOpenAuth={() => setShowAuthModal(true)}
               onSignOut={() => signOutUser()}
               onOpenMatch={openMatch}
+              onClearMyFlags={
+                identity.role === 'host' && identity.player
+                  ? () => {
+                      dispatch({ type: 'CLEAR_PLAYER_FLAGS', playerId: identity.player!.id }).catch(() => {});
+                    }
+                  : undefined
+              }
             />
           )}
         </div>
