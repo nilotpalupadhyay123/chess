@@ -79,6 +79,7 @@ export type TournamentAction =
   | { type: 'AUTO_APPLY_TIME_ODDS' }
   | { type: 'APPLY_OFFICIAL_FORMAT_CLOCKS' }
   | { type: 'SET_ALL_MATCHES_TIME_CONTROL'; baseMs: number; incrementMs: number; includePlayoffs?: boolean }
+  | { type: 'SET_ALL_PROCTOR_POLICY'; policy: ProctorPolicy; includeLive?: boolean }
   | { type: 'SEED_PLAYOFFS'; includeThirdPlace?: boolean; semiBestOf?: number; finalBestOf?: number; thirdBestOf?: number; autoOdds?: boolean; useOfficialFormat?: boolean }
   | { type: 'RESET_ALL_MATCHES' }
   | { type: 'START_TOURNAMENT' }
@@ -116,6 +117,7 @@ export type TournamentAction =
   | { type: 'UPDATE_PROCTOR_STATUS'; status: ProctorStatus }
   | { type: 'ADD_INTEGRITY_EVENT'; event: IntegrityEvent }
   | { type: 'ISSUE_WARNING'; matchId?: string; playerId: string; message: string }
+  | { type: 'CLEAR_PLAYER_FLAGS'; playerId: string }
   | { type: 'SUSPEND_PLAYER'; playerId: string; reason: string }
   | { type: 'WITHDRAW_PLAYER'; playerId: string; reason?: string; forfeitFinished?: boolean }
   | { type: 'BAN_PLAYER'; playerId: string; reason: string }
@@ -137,6 +139,7 @@ export const HOST_ONLY_ACTIONS = new Set<TournamentAction['type']>([
   'AUTO_APPLY_TIME_ODDS',
   'APPLY_OFFICIAL_FORMAT_CLOCKS',
   'SET_ALL_MATCHES_TIME_CONTROL',
+  'SET_ALL_PROCTOR_POLICY',
   'SEED_PLAYOFFS',
   'RESET_ALL_MATCHES',
   'START_TOURNAMENT',
@@ -151,6 +154,7 @@ export const HOST_ONLY_ACTIONS = new Set<TournamentAction['type']>([
   'ADD_SERIES_TIEBREAK',
   'RESET_MATCH',
   'ISSUE_WARNING',
+  'CLEAR_PLAYER_FLAGS',
   'SUSPEND_PLAYER',
   'WITHDRAW_PLAYER',
   'BAN_PLAYER',
@@ -1316,6 +1320,17 @@ export function applyTournamentAction(
       break;
     }
 
+    case 'SET_ALL_PROCTOR_POLICY': {
+      t.proctorPolicy = action.policy;
+      const includeLive = action.includeLive !== false;
+      for (const m of Object.values(t.matches)) {
+        if (m.status === 'finished') continue;
+        if (!includeLive && m.status === 'live') continue;
+        m.proctorPolicy = action.policy;
+      }
+      break;
+    }
+
     case 'SEED_PLAYOFFS': {
       const { top4PlayoffSeeds } = computeStandingsAndPrizePool(t);
       if (top4PlayoffSeeds.length < 2) {
@@ -2155,6 +2170,29 @@ export function applyTournamentAction(
       break;
     }
 
+    case 'CLEAR_PLAYER_FLAGS': {
+      const p = playersMap.get(action.playerId);
+      if (!p) return { tournament: current, error: 'Player not found.' };
+      p.suspicionScore = 0;
+      p.trustClearedAt = nowMs;
+      p.warningsCount = 0;
+      if (p.disciplineStatus === 'warned') {
+        p.disciplineStatus = 'active';
+        p.disciplineReason = '';
+      }
+      const banKey = emailToDocKey(p.email || p.id);
+      if (t.bans[banKey]?.status === 'warned') {
+        delete t.bans[banKey];
+      }
+      // Clear any stale host warningMessage on proctor statuses for this player
+      for (const [k, st] of Object.entries(t.proctorStatuses || {})) {
+        if (st?.playerId === p.id && st.warningMessage) {
+          t.proctorStatuses[k] = { ...st, warningMessage: null, updatedAt: nowMs };
+        }
+      }
+      break;
+    }
+
     case 'SUSPEND_PLAYER': {
       const p = playersMap.get(action.playerId);
       if (!p) return { tournament: current, error: 'Player not found.' };
@@ -2365,6 +2403,7 @@ export function applyTournamentAction(
       p.disciplineReason = '';
       p.eliminated = false;
       p.suspicionScore = 0;
+      p.trustClearedAt = nowMs;
       const banKey = emailToDocKey(p.email || p.id);
       delete t.bans[banKey];
 

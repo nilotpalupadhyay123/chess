@@ -233,6 +233,7 @@ export function computePlayerTrust(
   }
 
   let score = player.suspicionScore || 0;
+  const clearedAt = player.trustClearedAt || 0;
   const issues: string[] = [];
   let computedFromEvents = 0;
 
@@ -240,6 +241,7 @@ export function computePlayerTrust(
     if (m.whiteId !== player.id && m.blackId !== player.id) continue;
     for (const ev of m.integrityEvents || []) {
       if (ev.playerId !== player.id) continue;
+      if (clearedAt > 0 && ev.timestamp <= clearedAt) continue;
       const d = ev.suspicionDelta ?? getSuspicionDeltaForEvent(ev.type);
       computedFromEvents += d;
       if (d >= 10 && issues.length < 4) {

@@ -157,6 +157,7 @@ export interface Player {
   disciplineReason?: string;
   disciplineAt?: number;
   suspicionScore?: number;
+  trustClearedAt?: number;
   eliminated?: boolean;
   registeredAt?: number;
   syncedFromSheet?: boolean;

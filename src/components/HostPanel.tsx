@@ -943,6 +943,21 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                           </td>
                           <td className="px-3 py-2.5 text-right">
                             <div className="inline-flex flex-wrap items-center justify-end gap-1">
+                              {(row.trust.score > 0 || p.disciplineStatus === 'warned') && !isBanned && !isSusp && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    runAction(
+                                      { type: 'CLEAR_PLAYER_FLAGS', playerId: p.id },
+                                      `Cleared Fair Play flags for ${p.name} — reset to Verified!`
+                                    )
+                                  }
+                                  className="cursor-pointer rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-1 text-[10px] font-bold text-emerald-300 hover:bg-emerald-500/30"
+                                  title="Clear false-positive / coordination flags and reset Trust badge to Verified"
+                                >
+                                  Clear Flags
+                                </button>
+                              )}
                               {!isWithdrawn && !isBanned && (
                                 <button
                                   type="button"
@@ -1175,6 +1190,21 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                           >
                             Warn
                           </button>
+                          {trust.score > 0 && p.disciplineStatus !== 'banned' && p.disciplineStatus !== 'suspended' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                runAction(
+                                  { type: 'CLEAR_PLAYER_FLAGS', playerId: pid },
+                                  `Cleared flags for ${p.name} — reset to Verified!`
+                                )
+                              }
+                              className="cursor-pointer rounded-lg bg-emerald-500/20 px-2 py-1 text-[10px] font-bold text-emerald-200 hover:bg-emerald-500/35"
+                              title="Reset Trust badge to Verified"
+                            >
+                              Clear Flags
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleDiscipline(pid, 'suspend', m.id)}
@@ -1365,6 +1395,61 @@ export const HostPanel: React.FC<HostPanelProps> = ({
                   Auto-Apply Elo Odds (Optional)
                 </button>
               </div>
+            </div>
+
+            {/* Global Mobile / Proctor Policy & Takebacks Controls */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-[#131720] px-3 py-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="mr-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  All Matches Mode:
+                </span>
+                {([
+                  { id: 'strict' as const, label: 'Strict (PC: Screen + Cam)' },
+                  { id: 'screen-only' as const, label: 'Screen Only (PC)' },
+                  { id: 'honor' as const, label: 'Honor Mode (Mobile OK)' },
+                ]).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      runAction(
+                        { type: 'SET_ALL_PROCTOR_POLICY', policy: opt.id, includeLive: true },
+                        opt.id === 'honor'
+                          ? 'All non-finished matches switched to Honor Mode — mobile phones can check in & play!'
+                          : `All non-finished matches set to ${opt.label}`
+                      )
+                    }
+                    className={`cursor-pointer rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                      tournament.proctorPolicy === opt.id
+                        ? opt.id === 'honor'
+                          ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                          : 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
+                        : 'border-white/10 bg-[#181d27] text-slate-300 hover:border-white/25 hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  runAction(
+                    { type: 'UPDATE_META', allowTakebacks: !tournament.allowTakebacks },
+                    !tournament.allowTakebacks
+                      ? 'Opponent-approved Takebacks ENABLED for all live matches!'
+                      : 'Takebacks disabled.'
+                  )
+                }
+                className={`cursor-pointer rounded-lg border px-3 py-1 text-[11px] font-bold transition ${
+                  tournament.allowTakebacks
+                    ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                    : 'border-amber-400/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                }`}
+                title="Allow players to request opponent-approved takebacks during live matches"
+              >
+                Takebacks: {tournament.allowTakebacks ? 'ON' : 'OFF (Click to Enable)'}
+              </button>
             </div>
             {parallelRoundGroups.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3 py-2">

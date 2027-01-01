@@ -686,7 +686,12 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       if (document.hidden) {
         tabSwitchCountRef.current += 1;
         awayStartRef.current = Date.now();
-        logEv('tab_hidden', 'warn', `Switched away from tab (#${tabSwitchCountRef.current})`, 10);
+        // Playing Host coordinates matches/players across tabs — log neutrally with 0 suspicion points
+        if (isHost) {
+          logEv('tab_hidden', 'info', `Host switched tab to coordinate (#${tabSwitchCountRef.current})`, 0);
+        } else {
+          logEv('tab_hidden', 'warn', `Switched away from tab (#${tabSwitchCountRef.current})`, 10);
+        }
         pushProctorStatus({ tabVisible: false });
       } else {
         let awaySec = 0;
@@ -704,7 +709,11 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     const onBlur = () => {
       blurCountRef.current += 1;
       if (!document.hidden && blurCountRef.current <= 12) {
-        logEv('window_blur', 'warn', `Window lost focus / Alt-Tab (#${blurCountRef.current})`, 5);
+        if (isHost) {
+          logEv('window_blur', 'info', `Host window blurred while coordinating (#${blurCountRef.current})`, 0);
+        } else {
+          logEv('window_blur', 'warn', `Window lost focus / Alt-Tab (#${blurCountRef.current})`, 5);
+        }
       }
       pushProctorStatus();
     };
@@ -1261,15 +1270,29 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
         </div>
         <h2 className="text-xl font-black text-white">Desktop Browser Required for Proctored Match</h2>
         <p className="mt-2 text-xs leading-relaxed text-slate-300">
-          Your match requires strict <strong>Entire Screen + Webcam</strong> proctoring, which mobile browsers
-          do not support. Please rejoin this match from a desktop or laptop using Chrome, Edge, or Brave.
+          This match is currently set to <strong>{match.proctorPolicy === 'screen-only' ? 'Entire Screen Only' : 'Strict (Entire Screen + Webcam)'}</strong>,
+          which mobile browsers do not support. Use a laptop/PC (Chrome, Edge, or Brave) — <strong>or ask the Host to switch this match to Honor Mode (Mobile OK)</strong> in{' '}
+          <strong>Host Panel → Matches &amp; Clocks</strong>.
         </p>
         <p className="mt-2 text-[11px] text-slate-400">
-          Hub, Standings, Playoffs, and Spectator Mode remain fully mobile-friendly!
+          Hub, Standings, Playoffs, Play Friend, and Spectator Mode are always mobile-friendly!
         </p>
-        <button type="button" onClick={onBack} className="btn-chess-primary mt-5 px-6 py-2.5 text-sm">
-          Return to Standings
-        </button>
+        <div className="mt-5 flex flex-wrap justify-center gap-2">
+          {isHost && (
+            <button
+              type="button"
+              onClick={() =>
+                dispatch({ type: 'CONFIGURE_MATCH', matchId: match.id, proctorPolicy: 'honor' })
+              }
+              className="btn-chess-primary px-5 py-2.5 text-sm"
+            >
+              Switch This Match to Honor Mode (Mobile OK)
+            </button>
+          )}
+          <button type="button" onClick={onBack} className="btn-chess-secondary px-6 py-2.5 text-sm">
+            Return to Standings
+          </button>
+        </div>
       </div>
     );
   }
@@ -1378,6 +1401,20 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                   <Play className="h-3.5 w-3.5" /> Resume
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() =>
+                  dispatch({ type: 'UPDATE_META', allowTakebacks: !tournament.allowTakebacks })
+                }
+                className={`cursor-pointer rounded-lg px-2.5 py-1.5 text-[11px] font-bold transition ${
+                  tournament.allowTakebacks
+                    ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/45'
+                    : 'bg-[#202634] text-amber-200 ring-1 ring-amber-400/35 hover:bg-[#2a3347]'
+                }`}
+                title="Toggle opponent-approved Takebacks for tournament matches"
+              >
+                Takebacks {tournament.allowTakebacks ? 'ON' : 'OFF'}
+              </button>
             </>
           )}
 
@@ -1668,6 +1705,16 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                   <div key={p!.id} className="flex items-center justify-between gap-1 text-[11px]">
                     <span className="truncate font-semibold text-white">{p!.name}</span>
                     <div className="flex gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          dispatch({ type: 'CLEAR_PLAYER_FLAGS', playerId: p!.id })
+                        }
+                        className="cursor-pointer rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300 hover:bg-emerald-500/35"
+                        title="Clear coordination/disconnect flags & reset Trust to Verified"
+                      >
+                        Clear
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -2250,17 +2297,26 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
 
               {isActiveParticipant && match.status === 'live' && (
                 <>
-                  {tournament.allowTakebacks && (
-                    <button
-                      type="button"
-                      disabled={!canRequestTakeback || match.takebackOfferFrom === playerColor}
-                      onClick={() => dispatch({ type: 'REQUEST_TAKEBACK', matchId: match.id, playerId: myId! })}
-                      className="btn-chess-secondary flex flex-1 items-center justify-center gap-1 py-2 text-xs"
-                    >
-                      <Undo2 className="h-3.5 w-3.5" />
-                      {match.takebackOfferFrom === playerColor ? 'Sent' : 'Takeback'}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    disabled={!canRequestTakeback || match.takebackOfferFrom === playerColor}
+                    onClick={() => dispatch({ type: 'REQUEST_TAKEBACK', matchId: match.id, playerId: myId! })}
+                    title={
+                      !tournament.allowTakebacks
+                        ? 'Takebacks are currently OFF — Host can enable them in the match header or Host Panel → Matches & Clocks'
+                        : match.takebackOfferFrom === playerColor
+                        ? 'Takeback request sent to opponent'
+                        : 'Request an opponent-approved takeback'
+                    }
+                    className="btn-chess-secondary flex flex-1 items-center justify-center gap-1 py-2 text-xs disabled:opacity-45"
+                  >
+                    <Undo2 className="h-3.5 w-3.5" />
+                    {!tournament.allowTakebacks
+                      ? 'Takeback (Off)'
+                      : match.takebackOfferFrom === playerColor
+                      ? 'Sent'
+                      : 'Takeback'}
+                  </button>
                   <button
                     type="button"
                     disabled={match.drawOfferFrom === playerColor}

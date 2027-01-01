@@ -458,8 +458,15 @@ export function App() {
         playerId: curId.player?.id,
       };
       const prePlayer =
-        action.type === 'REMOVE_PLAYER' || action.type === 'REINSTATE_PLAYER' || action.type === 'UPDATE_PLAYER'
+        action.type === 'REMOVE_PLAYER' ||
+        action.type === 'REINSTATE_PLAYER' ||
+        action.type === 'UPDATE_PLAYER' ||
+        action.type === 'CLEAR_PLAYER_FLAGS'
           ? curT?.players.find((x) => x.id === action.playerId)
+          : undefined;
+      const preBanStatus =
+        prePlayer
+          ? curT?.bans?.[emailToDocKey(prePlayer.email || prePlayer.id)]?.status
           : undefined;
       const removedEmail = action.type === 'REMOVE_PLAYER' ? prePlayer?.email : undefined;
       const prevBanUid =
@@ -514,6 +521,12 @@ export function App() {
           syncRosterToFirestore(committedTournament.players).catch(() => {});
         } else if (action.type === 'WITHDRAW_PLAYER') {
           // Withdrawal intentionally does NOT write to Firestore bans/bannedUids!
+          syncRosterToFirestore(committedTournament.players).catch(() => {});
+        } else if (action.type === 'CLEAR_PLAYER_FLAGS') {
+          const p = committedTournament.players.find((x) => x.id === action.playerId) || prePlayer;
+          if (p && preBanStatus === 'warned') {
+            removeBanFromFirestore(p.email, prevBanUid || p.uid).catch(() => {});
+          }
           syncRosterToFirestore(committedTournament.players).catch(() => {});
         } else if (action.type === 'REINSTATE_PLAYER') {
           const p = committedTournament.players.find((x) => x.id === action.playerId) || prePlayer;

@@ -107,6 +107,8 @@ function normalizeTournamentArrays(val: Tournament): Tournament {
   val.proctorStatuses = val.proctorStatuses || {};
   val.bans = val.bans || {};
   val.removedEmails = val.removedEmails || {};
+  // Default takebacks ON when unset on legacy tournament documents
+  if (val.allowTakebacks === undefined) val.allowTakebacks = true;
   val.defaultTimeControl = val.defaultTimeControl || {
     id: '10+3',
     label: '10 | 3',
