@@ -212,10 +212,20 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
 
   const liveItemKey = isRoomView ? `room:${activeRoomCode}` : openGameId ? `game:${openGameId}` : null;
 
+  const premovesRef = useRef<QueuedPremove[]>(premoves);
+  premovesRef.current = premoves;
+
   const history = useMoveHistoryNavigation({
     totalMoves: liveItem?.moves.length ?? 0,
     enabled: Boolean(liveItem),
     resetKey: liveItemKey,
+    onBeforeArrowLeft: () => {
+      if (premovesRef.current.length > 0) {
+        setPremoves([]);
+        return true;
+      }
+      return false;
+    },
   });
 
   const shownFenForCaptures = liveItem
@@ -579,7 +589,7 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
 
         {/* Shareable Room Invite Banner while waiting */}
         {isRoomView && activeRoom!.status === 'waiting' && (
-          <div className="flex flex-col gap-3 rounded-2xl border border-emerald-400/40 bg-emerald-500/10 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-col gap-2.5 rounded-2xl border border-emerald-400/40 bg-emerald-500/10 p-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <div className="text-xs font-extrabold uppercase tracking-wider text-emerald-300">
                 Waiting for your friend to join (No login needed!)
@@ -642,7 +652,7 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
         )}
 
         <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px]">
-          <div className="mx-auto w-full max-w-[600px] space-y-2.5">
+          <div className="mx-auto w-full max-w-[540px] space-y-2">
             {renderPlayerBar(topColor)}
             <ChessBoard
               fen={shownFen}

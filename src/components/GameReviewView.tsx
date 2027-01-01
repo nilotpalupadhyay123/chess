@@ -162,6 +162,27 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
   // Chess.com-style nested variation tree (never deletes or hides the main game!)
   const [branches, setBranches] = useState<MainBranchMap>({});
   const [varCursor, setVarCursor] = useState<VariationCursor | null>(null);
+
+  // Synchronous refs so rapid ArrowLeft/ArrowRight presses never read stale closure state
+  const branchesRef = useRef<MainBranchMap>(branches);
+  branchesRef.current = branches;
+  const varCursorRef = useRef<VariationCursor | null>(varCursor);
+  varCursorRef.current = varCursor;
+  const plyIndexRef = useRef<number>(plyIndex);
+  plyIndexRef.current = plyIndex;
+
+  const commitBranches = (next: MainBranchMap) => {
+    branchesRef.current = next;
+    setBranches(next);
+  };
+  const commitVarCursor = (next: VariationCursor | null) => {
+    varCursorRef.current = next;
+    setVarCursor(next);
+  };
+  const commitPlyIndex = (next: number) => {
+    plyIndexRef.current = next;
+    setPlyIndex(next);
+  };
   const [liveEval, setLiveEval] = useState<{
     cp: number;
     mate: number | null;
@@ -300,40 +321,43 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
 
   /** Return to the main game WITHOUT deleting saved variations! */
   const exitSandbox = (targetPly?: number) => {
-    const fallback = varCursor ? Math.min(maxGamePly, Math.max(-1, varCursor.basePly + 1)) : plyIndex;
-    setVarCursor(null);
+    const cur = varCursorRef.current;
+    const fallback = cur ? Math.min(maxGamePly, Math.max(-1, cur.basePly + 1)) : plyIndexRef.current;
+    commitVarCursor(null);
     setLiveEval(null);
     if (targetPly !== undefined) {
-      setPlyIndex(Math.max(-1, Math.min(maxGamePly, targetPly)));
-    } else if (varCursor) {
-      setPlyIndex(fallback);
+      commitPlyIndex(Math.max(-1, Math.min(maxGamePly, targetPly)));
+    } else if (cur) {
+      commitPlyIndex(fallback);
     }
   };
 
   const resetAllVariations = () => {
-    setBranches({});
-    setVarCursor(null);
+    commitBranches({});
+    commitVarCursor(null);
     setLiveEval(null);
   };
 
   const jumpToGamePly = (idx: number) => {
-    setVarCursor(null);
+    commitVarCursor(null);
     setLiveEval(null);
-    setPlyIndex(Math.max(-1, Math.min(maxGamePly, idx)));
+    commitPlyIndex(Math.max(-1, Math.min(maxGamePly, idx)));
   };
 
   const handleDeleteBranch = (basePly: number, parentPath: VariationStep[], branchIdx: number) => {
-    setBranches((prev) => deleteBranchFromTree(prev, basePly, parentPath, branchIdx));
-    if (varCursor && varCursor.basePly === basePly && varCursor.path.length > parentPath.length) {
+    const nextMap = deleteBranchFromTree(branchesRef.current, basePly, parentPath, branchIdx);
+    commitBranches(nextMap);
+    const cur = varCursorRef.current;
+    if (cur && cur.basePly === basePly && cur.path.length > parentPath.length) {
       const samePrefix = parentPath.every(
         (st, i) =>
-          varCursor.path[i].branchIdx === st.branchIdx &&
-          varCursor.path[i].moveIdx === st.moveIdx
+          cur.path[i].branchIdx === st.branchIdx &&
+          cur.path[i].moveIdx === st.moveIdx
       );
-      if (samePrefix && varCursor.path[parentPath.length].branchIdx === branchIdx) {
-        setVarCursor(null);
+      if (samePrefix && cur.path[parentPath.length].branchIdx === branchIdx) {
+        commitVarCursor(null);
         setLiveEval(null);
-        setPlyIndex(Math.max(-1, Math.min(maxGamePly, basePly + 1)));
+        commitPlyIndex(Math.max(-1, Math.min(maxGamePly, basePly + 1)));
       }
     }
   };
@@ -418,10 +442,10 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     else playMoveSound();
 
     const res = addMoveToTree({
-      branches,
+      branches: branchesRef.current,
       mainMoves,
-      plyIndex,
-      cursor: varCursor,
+      plyIndex: plyIndexRef.current,
+      cursor: varCursorRef.current,
       move: {
         from: moved.from,
         to: moved.to,
@@ -432,17 +456,17 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
         color: moved.color,
       },
     });
-    setBranches(res.branches);
-    setPlyIndex(res.plyIndex);
-    setVarCursor(res.cursor);
+    commitBranches(res.branches);
+    commitPlyIndex(res.plyIndex);
+    commitVarCursor(res.cursor);
     return true;
   };
 
   /** Plays a SAN continuation starting from either current position or a specific main-game ply (e.g. clicking Try Re1!). */
   const playEngineContinuation = (baseIdx: number, sanMoves: string[], startFromReal = false) => {
-    let simBranches = branches;
-    let simPly = startFromReal ? baseIdx : plyIndex;
-    let simCursor: VariationCursor | null = startFromReal ? null : varCursor;
+    let simBranches = branchesRef.current;
+    let simPly = startFromReal ? baseIdx : plyIndexRef.current;
+    let simCursor: VariationCursor | null = startFromReal ? null : varCursorRef.current;
     const baseFen = startFromReal ? getGameFenAt(baseIdx) : displayFen;
     let chess: Chess;
     try {
@@ -480,9 +504,9 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     }
     if (!playedAny) return;
     playMoveSound();
-    setBranches(simBranches);
-    setPlyIndex(simPly);
-    setVarCursor(simCursor);
+    commitBranches(simBranches);
+    commitPlyIndex(simPly);
+    commitVarCursor(simCursor);
   };
 
   const jumpToNextClassification = (cls: MoveClassification) => {
@@ -603,7 +627,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     }
   };
 
-  // Keyboard navigation
+  // Keyboard navigation using synchronous refs so rapid presses never read stale closure state
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.altKey || e.ctrlKey || e.metaKey) return;
@@ -615,24 +639,26 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
       ) {
         return;
       }
-      if (inSandbox && varCursor) {
+      const cur = varCursorRef.current;
+      const curBranches = branchesRef.current;
+      if (cur && getActiveVariationNode(curBranches, cur)) {
         if (e.key === 'ArrowRight') {
           e.preventDefault();
-          setVarCursor(stepCursorRight(branches, varCursor));
+          commitVarCursor(stepCursorRight(curBranches, cur));
         } else if (e.key === 'ArrowLeft') {
           e.preventDefault();
-          const prev = stepCursorLeft(varCursor);
-          setVarCursor(prev.cursor);
+          const prev = stepCursorLeft(cur);
+          commitVarCursor(prev.cursor);
           if (prev.cursor === null && prev.plyIndex !== undefined) {
             setLiveEval(null);
-            setPlyIndex(prev.plyIndex);
+            commitPlyIndex(prev.plyIndex);
           }
         } else if (e.key === 'ArrowUp' || e.key === 'Home') {
           e.preventDefault();
-          setVarCursor(stepCursorStart(varCursor));
+          commitVarCursor(stepCursorStart(cur));
         } else if (e.key === 'ArrowDown' || e.key === 'End') {
           e.preventDefault();
-          setVarCursor(stepCursorEnd(branches, varCursor));
+          commitVarCursor(stepCursorEnd(curBranches, cur));
         } else if (e.key === 'Escape') {
           exitSandbox();
         }
@@ -640,22 +666,22 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
       }
       if (e.key === 'ArrowRight') {
         e.preventDefault();
-        setPlyIndex((p) => Math.min(maxGamePly, p + 1));
+        commitPlyIndex(Math.min(maxGamePly, plyIndexRef.current + 1));
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        setPlyIndex((p) => Math.max(-1, p - 1));
+        commitPlyIndex(Math.max(-1, plyIndexRef.current - 1));
       } else if (e.key === 'ArrowUp' || e.key === 'Home') {
         e.preventDefault();
-        setPlyIndex(-1);
+        commitPlyIndex(-1);
       } else if (e.key === 'ArrowDown' || e.key === 'End') {
         e.preventDefault();
-        setPlyIndex(maxGamePly);
+        commitPlyIndex(maxGamePly);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inSandbox, varCursor, branches, maxGamePly]);
+  }, [maxGamePly]);
 
   const evalCp = inSandbox
     ? liveEval?.cp ?? 0
@@ -938,7 +964,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                 type="button"
                 onClick={() =>
                   inSandbox && varCursor
-                    ? setVarCursor(stepCursorStart(varCursor))
+                    ? commitVarCursor(stepCursorStart(varCursor))
                     : jumpToGamePly(-1)
                 }
                 title={inSandbox ? 'Start of this line (↑)' : 'Starting position (↑)'}
@@ -949,15 +975,16 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (inSandbox && varCursor) {
-                    const prev = stepCursorLeft(varCursor);
-                    setVarCursor(prev.cursor);
+                  const cur = varCursorRef.current;
+                  if (cur && getActiveVariationNode(branchesRef.current, cur)) {
+                    const prev = stepCursorLeft(cur);
+                    commitVarCursor(prev.cursor);
                     if (prev.cursor === null && prev.plyIndex !== undefined) {
                       setLiveEval(null);
-                      setPlyIndex(prev.plyIndex);
+                      commitPlyIndex(prev.plyIndex);
                     }
                   } else {
-                    setPlyIndex((p) => Math.max(-1, p - 1));
+                    commitPlyIndex(Math.max(-1, plyIndexRef.current - 1));
                   }
                 }}
                 title="Previous move (←)"
@@ -967,11 +994,14 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  inSandbox && varCursor
-                    ? setVarCursor(stepCursorRight(branches, varCursor))
-                    : setPlyIndex((p) => Math.min(maxGamePly, p + 1))
-                }
+                onClick={() => {
+                  const cur = varCursorRef.current;
+                  if (cur && getActiveVariationNode(branchesRef.current, cur)) {
+                    commitVarCursor(stepCursorRight(branchesRef.current, cur));
+                  } else {
+                    commitPlyIndex(Math.min(maxGamePly, plyIndexRef.current + 1));
+                  }
+                }}
                 title="Next move (→)"
                 className="cursor-pointer rounded-lg p-1.5 text-white hover:bg-white/10"
               >
@@ -979,11 +1009,14 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  inSandbox && varCursor
-                    ? setVarCursor(stepCursorEnd(branches, varCursor))
-                    : setPlyIndex(maxGamePly)
-                }
+                onClick={() => {
+                  const cur = varCursorRef.current;
+                  if (cur && getActiveVariationNode(branchesRef.current, cur)) {
+                    commitVarCursor(stepCursorEnd(branchesRef.current, cur));
+                  } else {
+                    commitPlyIndex(maxGamePly);
+                  }
+                }}
                 title={inSandbox ? 'End of this line (↓)' : 'Last move (↓)'}
                 className="cursor-pointer rounded-lg p-1.5 text-white hover:bg-white/10"
               >
@@ -1041,11 +1074,13 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      const prev = stepCursorLeft(varCursor);
-                      setVarCursor(prev.cursor);
+                      const cur = varCursorRef.current;
+                      if (!cur) return;
+                      const prev = stepCursorLeft(cur);
+                      commitVarCursor(prev.cursor);
                       if (prev.cursor === null && prev.plyIndex !== undefined) {
                         setLiveEval(null);
-                        setPlyIndex(prev.plyIndex);
+                        commitPlyIndex(prev.plyIndex);
                       }
                     }}
                     className="btn-chess-secondary flex items-center gap-1 px-2.5 py-1 text-[11px]"
@@ -1260,7 +1295,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                       plyIndex={plyIndex}
                       cursor={varCursor}
                       onSelectMainPly={jumpToGamePly}
-                      onSelectCursor={setVarCursor}
+                      onSelectCursor={commitVarCursor}
                       onDeleteBranch={handleDeleteBranch}
                       maxHeightClass="max-h-72"
                     />
@@ -1529,7 +1564,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                       plyIndex={plyIndex}
                       cursor={varCursor}
                       onSelectMainPly={jumpToGamePly}
-                      onSelectCursor={setVarCursor}
+                      onSelectCursor={commitVarCursor}
                       onDeleteBranch={handleDeleteBranch}
                       maxHeightClass="max-h-72"
                     />

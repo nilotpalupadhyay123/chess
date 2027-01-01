@@ -139,10 +139,20 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
     }
   }, [fen]);
 
+  const premovesRef = useRef<QueuedPremove[]>(premoves);
+  premovesRef.current = premoves;
+
   const history = useMoveHistoryNavigation({
     totalMoves: moves.length,
     enabled: started || moves.length > 0,
     resetKey: gameSeq,
+    onBeforeArrowLeft: () => {
+      if (premovesRef.current.length > 0) {
+        setPremoves([]);
+        return true;
+      }
+      return false;
+    },
   });
 
   const shownFen = history.isViewingHistory

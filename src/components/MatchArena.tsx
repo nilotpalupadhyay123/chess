@@ -200,10 +200,20 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const matchIntegrityEvents = match.integrityEvents || [];
   const proctorStatusesMap = tournament.proctorStatuses || {};
 
+  const premovesRef = useRef<QueuedPremove[]>(premoves);
+  premovesRef.current = premoves;
+
   const history = useMoveHistoryNavigation({
     totalMoves: matchMoves.length,
     enabled: !expandedFeed,
     resetKey: match.id,
+    onBeforeArrowLeft: () => {
+      if (premovesRef.current.length > 0) {
+        setPremoves([]);
+        return true;
+      }
+      return false;
+    },
   });
   const { viewPly } = history;
 

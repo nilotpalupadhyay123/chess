@@ -171,10 +171,37 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   const drawTapOriginRef = useRef<string | null>(null);
 
   React.useEffect(() => {
-    setPromotionPending(null);
-    setDragState(null);
-    setSelected(null);
-  }, [fen, interactive]);
+    if (!interactive) {
+      setPromotionPending(null);
+      setDragState(null);
+      setSelected(null);
+      return;
+    }
+    const board = parseFenBoard(fen);
+    const activePieces = playerColor ? applyPremovesToMap(board, premoves) : board;
+    setSelected((prev) => {
+      if (!prev) return null;
+      const p = activePieces.get(prev);
+      if (!p) return null;
+      if (playerColor && p[0] !== playerColor) return null;
+      return prev;
+    });
+    setDragState((prev) => {
+      if (!prev) return null;
+      const p = activePieces.get(prev.from);
+      if (!p || p !== prev.piece) return null;
+      return prev;
+    });
+    setPromotionPending((prev) => {
+      if (!prev) return null;
+      if (prev.isPremove) {
+        const p = activePieces.get(prev.from);
+        return p && p[0] === prev.color ? prev : null;
+      }
+      return null;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fen, interactive, playerColor]);
 
   React.useEffect(() => {
     if (clearArrowsSignal > 0) {
@@ -387,6 +414,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
         : piece[0] === chess.turn());
 
     if (canPickPiece && piece) {
+      e.preventDefault();
       setSelected(sq);
       const rect = boardRef.current?.getBoundingClientRect();
       if (rect) {
@@ -704,7 +732,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       {premoves.length > 0 && (
         <div className="mt-1.5 flex items-center justify-between rounded-md bg-[#ca3431]/20 px-2.5 py-1 text-[11px] font-medium text-[#ff9f9b]">
           <span>
-            {premoves.length} premove{premoves.length > 1 ? 's' : ''} queued (right-click board to cancel)
+            {premoves.length} premove{premoves.length > 1 ? 's' : ''} queued (right-click board or press ← to cancel)
           </span>
           {onPremovesChange && (
             <button

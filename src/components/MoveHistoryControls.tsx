@@ -13,6 +13,8 @@ interface UseMoveHistoryNavigationOptions {
   enabled: boolean;
   resetKey?: string | number | null;
   autoPlayIntervalMs?: number;
+  /** Return true to intercept ArrowLeft (e.g. to cancel queued premoves before stepping back). */
+  onBeforeArrowLeft?: () => boolean;
 }
 
 export interface MoveHistoryController {
@@ -56,6 +58,7 @@ export function useMoveHistoryNavigation({
   enabled,
   resetKey = null,
   autoPlayIntervalMs = 800,
+  onBeforeArrowLeft,
 }: UseMoveHistoryNavigationOptions): MoveHistoryController {
   const [viewPly, setViewPly] = useState<number | null>(null);
   const [isAutoPlaying, setIsAutoPlaying] = useState(false);
@@ -64,6 +67,8 @@ export function useMoveHistoryNavigation({
   const prevTotalRef = useRef(totalMoves);
   const viewPlyRef = useRef<number | null>(viewPly);
   viewPlyRef.current = viewPly;
+  const onBeforeArrowLeftRef = useRef(onBeforeArrowLeft);
+  onBeforeArrowLeftRef.current = onBeforeArrowLeft;
   const listContainerRef = useRef<HTMLDivElement | null>(null);
   const moveElsRef = useRef<Map<number, HTMLButtonElement>>(new Map());
 
@@ -224,6 +229,15 @@ export function useMoveHistoryNavigation({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.altKey || e.ctrlKey || e.metaKey) return;
       if (isEditableTarget(e.target)) return;
+
+      if (
+        e.key === 'ArrowLeft' &&
+        viewPlyRef.current === null &&
+        onBeforeArrowLeftRef.current?.()
+      ) {
+        e.preventDefault();
+        return;
+      }
       if (totalMoves === 0) return;
 
       if (e.key === 'ArrowUp' || e.key === 'Home') {
