@@ -199,7 +199,8 @@ function finalizeMatchFromChess(
   matches: Record<string, MatchGame>,
   match: MatchGame,
   chess: Chess,
-  playersMap: Map<string, Player>
+  playersMap: Map<string, Player>,
+  nowMs = Date.now()
 ): boolean {
   if (!chess.isGameOver()) return false;
 
@@ -214,7 +215,8 @@ function finalizeMatchFromChess(
       winnerColor,
       'checkmate',
       winnerColor === 'w' ? '1-0' : '0-1',
-      playersMap
+      playersMap,
+      nowMs
     );
     return true;
   }
@@ -225,14 +227,14 @@ function finalizeMatchFromChess(
   else if (chess.isDraw()) reason = 'fifty_move';
 
   if (match.isArmageddon && match.blackId) {
-    advanceMatchWinner(matches, match.id, match.blackId, 'b', 'armageddon_draw', '0-1 (Armageddon Draw)', playersMap);
+    advanceMatchWinner(matches, match.id, match.blackId, 'b', 'armageddon_draw', '0-1 (Armageddon Draw)', playersMap, nowMs);
   } else {
     match.status = 'finished';
     match.winnerId = null;
     match.winnerColor = null;
     match.endReason = reason;
     match.resultText = '½-½';
-    match.endedAt = Date.now();
+    match.endedAt = nowMs;
     match.lastMoveAt = null;
     match.drawOfferFrom = null;
     match.takebackOfferFrom = null;
@@ -304,7 +306,13 @@ function resetGameBoard(match: MatchGame, swapColors: boolean, armageddon?: bool
   match.status = match.whiteId && match.blackId ? 'waiting' : 'pending';
 }
 
-function checkSuspiciousTiming(match: MatchGame, playerId: string, color: Color, player: Player | undefined) {
+function checkSuspiciousTiming(
+  match: MatchGame,
+  playerId: string,
+  color: Color,
+  player: Player | undefined,
+  nowMs = Date.now()
+) {
   const playerMoves = match.moves.filter((m) => m.color === color && m.ply > 8 && m.thinkMs > 500);
   if (playerMoves.length < 8) return;
   const recent = playerMoves.slice(-8).map((m) => m.thinkMs);
@@ -326,7 +334,7 @@ function checkSuspiciousTiming(match: MatchGame, playerId: string, color: Color,
         severity: 'warn',
         message: `Unusually steady move timing (~${(mean / 1000).toFixed(1)}s/move over last 8 moves)`,
         suspicionDelta: 15,
-        timestamp: Date.now(),
+        timestamp: nowMs,
         ply: match.moves.length,
       });
       if (player) player.suspicionScore = (player.suspicionScore || 0) + 15;
@@ -1180,13 +1188,13 @@ export function applyTournamentAction(
 
       if (m.turn === 'w' && m.whiteClockMs - elapsed <= 0) {
         m.whiteClockMs = 0;
-        advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'timeout', '0-1', playersMap);
+        advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'timeout', '0-1', playersMap, nowMs);
         if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
         break;
       }
       if (m.turn === 'b' && m.blackClockMs - elapsed <= 0) {
         m.blackClockMs = 0;
-        advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'timeout', '1-0', playersMap);
+        advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'timeout', '1-0', playersMap, nowMs);
         if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
         break;
       }
@@ -1245,9 +1253,9 @@ export function applyTournamentAction(
       pgnChess.setHeader('Black', bName);
       pgnChess.setHeader('TimeControl', m.oddsLabel || m.timeControl.label);
 
-      checkSuspiciousTiming(m, action.playerId, moverColor, playersMap.get(action.playerId));
+      checkSuspiciousTiming(m, action.playerId, moverColor, playersMap.get(action.playerId), nowMs);
       // Pass pgnChess (full move history) so Threefold Repetition actually triggers!
-      finalizeMatchFromChess(t.matches, m, pgnChess, playersMap);
+      finalizeMatchFromChess(t.matches, m, pgnChess, playersMap, nowMs);
       const mAfter = t.matches[m.id];
       const afterStatus: string = mAfter.status;
       pgnChess.setHeader(
@@ -1280,7 +1288,7 @@ export function applyTournamentAction(
       if (!responderColor || responderColor === m.drawOfferFrom) break;
       if (action.accept) {
         if (m.isArmageddon && m.blackId) {
-          advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'armageddon_draw', '0-1 (Draw Odds)', playersMap);
+          advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'armageddon_draw', '0-1 (Draw Odds)', playersMap, nowMs);
         } else {
           m.status = 'finished';
           m.winnerId = null;
@@ -1290,6 +1298,7 @@ export function applyTournamentAction(
           m.endedAt = nowMs;
           m.lastMoveAt = null;
           m.drawOfferFrom = null;
+          m.takebackOfferFrom = null;
         }
       } else {
         m.drawOfferFrom = null;
@@ -1352,10 +1361,10 @@ export function applyTournamentAction(
       const m = t.matches[action.matchId];
       if (!m || (m.status !== 'live' && m.status !== 'paused')) break;
       if (m.whiteId === action.playerId) {
-        advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'resignation', '0-1', playersMap);
+        advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'resignation', '0-1', playersMap, nowMs);
         if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
       } else if (m.blackId === action.playerId) {
-        advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'resignation', '1-0', playersMap);
+        advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'resignation', '1-0', playersMap, nowMs);
         if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
       }
       break;
@@ -1367,11 +1376,11 @@ export function applyTournamentAction(
       const elapsed = Math.max(0, nowMs - m.lastMoveAt);
       if (m.turn === 'w' && m.whiteClockMs - elapsed <= 0) {
         m.whiteClockMs = 0;
-        advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'timeout', '0-1', playersMap);
+        advanceMatchWinner(t.matches, m.id, m.blackId, 'b', 'timeout', '0-1', playersMap, nowMs);
         if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
       } else if (m.turn === 'b' && m.blackClockMs - elapsed <= 0) {
         m.blackClockMs = 0;
-        advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'timeout', '1-0', playersMap);
+        advanceMatchWinner(t.matches, m.id, m.whiteId, 'w', 'timeout', '1-0', playersMap, nowMs);
         if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
       }
       break;
@@ -1402,7 +1411,8 @@ export function applyTournamentAction(
           wc,
           action.reason || 'host_decision',
           action.resultText || (wc === 'w' ? '1-0 (Host)' : '0-1 (Host)'),
-          playersMap
+          playersMap,
+          nowMs
         );
       }
       if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
@@ -1759,7 +1769,8 @@ export function applyTournamentAction(
             oppColor,
             'disqualification',
             oppColor === 'w' ? '1-0 (DQ)' : '0-1 (DQ)',
-            playersMap
+            playersMap,
+            nowMs
           );
           if (m.moves.length > 0) updateMatchPgnResult(m, t.name, playersMap);
         }

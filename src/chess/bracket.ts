@@ -776,7 +776,8 @@ export function advanceMatchWinner(
   winnerColor: 'w' | 'b' | null,
   endReason: EndReason,
   resultText: string,
-  _playersMap?: Map<string, Player>
+  _playersMap?: Map<string, Player>,
+  nowMs = Date.now()
 ) {
   const m = matches[matchId];
   if (!m) return;
@@ -785,7 +786,7 @@ export function advanceMatchWinner(
   m.winnerColor = winnerColor;
   m.endReason = endReason;
   m.resultText = resultText;
-  m.endedAt = Date.now();
+  m.endedAt = nowMs;
   m.lastMoveAt = null;
   m.drawOfferFrom = null;
   m.takebackOfferFrom = null;

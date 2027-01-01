@@ -590,6 +590,7 @@ export async function resignFriendlyGame(
             endedAt: nowMs,
             lastMoveAt: null,
             drawOfferFrom: null,
+            takebackOfferFrom: null,
           },
         };
       }
@@ -605,6 +606,7 @@ export async function resignFriendlyGame(
             endedAt: nowMs,
             lastMoveAt: null,
             drawOfferFrom: null,
+            takebackOfferFrom: null,
           },
         };
       }
@@ -1172,6 +1174,7 @@ export async function makeRoomMove(
             endedAt: nowMs,
             lastMoveAt: null,
             drawOfferFrom: null,
+            takebackOfferFrom: null,
           },
         };
       }
@@ -1188,6 +1191,7 @@ export async function makeRoomMove(
             endedAt: nowMs,
             lastMoveAt: null,
             drawOfferFrom: null,
+            takebackOfferFrom: null,
           },
         };
       }
@@ -1278,6 +1282,7 @@ export async function resignFriendlyRoom(
             endedAt: nowMs,
             lastMoveAt: null,
             drawOfferFrom: null,
+            takebackOfferFrom: null,
           },
         };
       }
@@ -1293,6 +1298,7 @@ export async function resignFriendlyRoom(
             endedAt: nowMs,
             lastMoveAt: null,
             drawOfferFrom: null,
+            takebackOfferFrom: null,
           },
         };
       }
@@ -1439,6 +1445,7 @@ export async function claimRoomTimeout(
             endedAt: nowMs,
             lastMoveAt: null,
             drawOfferFrom: null,
+            takebackOfferFrom: null,
           },
         };
       }
@@ -1455,6 +1462,7 @@ export async function claimRoomTimeout(
             endedAt: nowMs,
             lastMoveAt: null,
             drawOfferFrom: null,
+            takebackOfferFrom: null,
           },
         };
       }

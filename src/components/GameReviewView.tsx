@@ -41,6 +41,7 @@ import {
   Tournament,
 } from '../types/tournament';
 import { BoardArrow, ChessBoard } from './ChessBoard';
+import { CapturedPiecesStrip, getSideMaterial, useCaptureSummary } from './CapturedPieces';
 import { ClassificationIcon } from './ClassificationIcon';
 import { EvalBar } from './EvalBar';
 
@@ -176,7 +177,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
 
   // Parse raw game moves even BEFORE running full Stockfish Game Review so you can ALWAYS explore!
   const rawGameMoves = useMemo(() => {
-    const out: Array<{ ply: number; san: string; from: string; to: string; color: Color; fen: string }> = [];
+    const out: Array<{ ply: number; san: string; from: string; to: string; promotion?: string; color: Color; fen: string }> = [];
     const replay = new Chess();
     if (activeMatch) {
       for (const m of activeMatch.moves || []) {
@@ -187,7 +188,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
             promotion: m.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
           });
           if (!mv) continue;
-          out.push({ ply: out.length + 1, san: mv.san, from: mv.from, to: mv.to, color: mv.color, fen: replay.fen() });
+          out.push({ ply: out.length + 1, san: mv.san, from: mv.from, to: mv.to, promotion: mv.promotion, color: mv.color, fen: replay.fen() });
         } catch {
           break;
         }
@@ -200,7 +201,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
       for (const m of loader.history({ verbose: true })) {
         const mv = replay.move({ from: m.from, to: m.to, promotion: m.promotion });
         if (!mv) continue;
-        out.push({ ply: out.length + 1, san: mv.san, from: mv.from, to: mv.to, color: mv.color, fen: replay.fen() });
+        out.push({ ply: out.length + 1, san: mv.san, from: mv.from, to: mv.to, promotion: mv.promotion, color: mv.color, fen: replay.fen() });
       }
     } catch {
       // ignore invalid PGN
@@ -237,6 +238,40 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
       ? { from: sandboxMoves[sandboxIdx].from, to: sandboxMoves[sandboxIdx].to }
       : getGameLastMoveAt(sandboxBasePly!)
     : getGameLastMoveAt(plyIndex);
+
+  const captureMoves = useMemo(() => {
+    const baseCount = inSandbox ? (sandboxBasePly ?? -1) + 1 : plyIndex + 1;
+    const base =
+      baseCount > 0
+        ? report
+          ? report.moves.slice(0, baseCount).map((m) => ({
+              from: m.from,
+              to: m.to,
+              promotion: m.uci.length > 4 ? m.uci[4] : undefined,
+            }))
+          : rawGameMoves.slice(0, baseCount).map((m) => ({
+              from: m.from,
+              to: m.to,
+              promotion: m.promotion,
+            }))
+        : [];
+    if (inSandbox && sandboxIdx >= 0) {
+      return [
+        ...base,
+        ...sandboxMoves.slice(0, sandboxIdx + 1).map((sm) => ({
+          from: sm.from,
+          to: sm.to,
+          promotion: sm.promotion,
+        })),
+      ];
+    }
+    return base;
+  }, [inSandbox, sandboxBasePly, sandboxIdx, sandboxMoves, plyIndex, report, rawGameMoves]);
+  const captureSummary = useCaptureSummary(displayFen, captureMoves);
+  const topColor: Color = orientation === 'w' ? 'b' : 'w';
+  const bottomColor: Color = orientation;
+  const topMat = getSideMaterial(captureSummary, topColor);
+  const bottomMat = getSideMaterial(captureSummary, bottomColor);
 
   const exitSandbox = () => {
     setSandboxBasePly(null);
@@ -466,17 +501,44 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
   // Keyboard navigation
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement) return;
-      if (inSandbox) {
-        if (e.key === 'ArrowRight') setSandboxIdx((p) => Math.min(sandboxMoves.length - 1, p + 1));
-        else if (e.key === 'ArrowLeft') setSandboxIdx((p) => Math.max(-1, p - 1));
-        else if (e.key === 'Escape') exitSandbox();
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      if (
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLSelectElement ||
+        (e.target instanceof HTMLElement && e.target.isContentEditable)
+      ) {
         return;
       }
-      if (e.key === 'ArrowRight') setPlyIndex((p) => Math.min(maxGamePly, p + 1));
-      else if (e.key === 'ArrowLeft') setPlyIndex((p) => Math.max(-1, p - 1));
-      else if (e.key === 'Home') setPlyIndex(-1);
-      else if (e.key === 'End') setPlyIndex(maxGamePly);
+      if (inSandbox) {
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          setSandboxIdx((p) => Math.min(sandboxMoves.length - 1, p + 1));
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          setSandboxIdx((p) => Math.max(-1, p - 1));
+        } else if (e.key === 'ArrowUp' || e.key === 'Home') {
+          e.preventDefault();
+          setSandboxIdx(-1);
+        } else if (e.key === 'ArrowDown' || e.key === 'End') {
+          e.preventDefault();
+          setSandboxIdx(sandboxMoves.length - 1);
+        } else if (e.key === 'Escape') exitSandbox();
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setPlyIndex((p) => Math.min(maxGamePly, p + 1));
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setPlyIndex((p) => Math.max(-1, p - 1));
+      } else if (e.key === 'ArrowUp' || e.key === 'Home') {
+        e.preventDefault();
+        setPlyIndex(-1);
+      } else if (e.key === 'ArrowDown' || e.key === 'End') {
+        e.preventDefault();
+        setPlyIndex(maxGamePly);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -632,8 +694,16 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_410px]">
         <div className="mx-auto flex w-full max-w-[660px] flex-col gap-2">
           {/* Top player label */}
-          <div className="flex items-center justify-between px-8 text-xs font-bold text-[#d6d2c9]">
-            <span>{orientation === 'w' ? blackName : whiteName}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 px-8 text-xs font-bold text-[#d6d2c9]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span>{orientation === 'w' ? blackName : whiteName}</span>
+              <CapturedPiecesStrip
+                captured={topMat.captured}
+                advantage={topMat.advantage}
+                hasAnyCaptures={topMat.hasAnyCaptures}
+                compact
+              />
+            </div>
             {report && (
               <span className="font-mono-tabular rounded bg-[#21201d] px-2 py-0.5 text-[#a9da78]">
                 {(orientation === 'w' ? report.blackAccuracy : report.whiteAccuracy).toFixed(1)}% acc
@@ -665,8 +735,16 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
           </div>
 
           {/* Bottom player label */}
-          <div className="flex items-center justify-between px-8 text-xs font-bold text-[#d6d2c9]">
-            <span>{orientation === 'w' ? whiteName : blackName}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 px-8 text-xs font-bold text-[#d6d2c9]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span>{orientation === 'w' ? whiteName : blackName}</span>
+              <CapturedPiecesStrip
+                captured={bottomMat.captured}
+                advantage={bottomMat.advantage}
+                hasAnyCaptures={bottomMat.hasAnyCaptures}
+                compact
+              />
+            </div>
             {report && (
               <span className="font-mono-tabular rounded bg-[#21201d] px-2 py-0.5 text-[#a9da78]">
                 {(orientation === 'w' ? report.whiteAccuracy : report.blackAccuracy).toFixed(1)}% acc

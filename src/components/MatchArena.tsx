@@ -32,15 +32,14 @@ import {
 } from 'lucide-react';
 import { TournamentAction } from '../chess/actions';
 import {
+  START_FEN,
   computePlayoffSeriesSummary,
   formatClock,
   getLiveClocks,
   getMatchClockLabel,
-  getMaterialDiff,
   uid,
 } from '../chess/bracket';
 import { detectOpening } from '../chess/openings';
-import { ChessPiece } from '../chess/pieces';
 import { computePlayerTrust } from '../chess/scoring';
 import {
   isSoundMuted,
@@ -82,7 +81,9 @@ import {
 } from '../types/tournament';
 import { DisciplineBadge, EntryTierBadge, PlayerAvatar, TrustBadge } from './Badges';
 import { ChessBoard, QueuedPremove } from './ChessBoard';
+import { CapturedPiecesStrip, getSideMaterial, useCaptureSummary } from './CapturedPieces';
 import { EvalBar } from './EvalBar';
+import { MoveHistoryControls, useMoveHistoryNavigation } from './MoveHistoryControls';
 
 interface MatchArenaProps {
   tournament: Tournament;
@@ -170,7 +171,6 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const [copiedPgn, setCopiedPgn] = useState(false);
   const [moveError, setMoveError] = useState('');
   const [nowMs, setNowMs] = useState(getServerNow());
-  const [viewPly, setViewPly] = useState<number | null>(null);
   const [feedsPaused, setFeedsPaused] = useState(false);
   const [expandedFeed, setExpandedFeed] = useState<{
     playerId: string;
@@ -200,6 +200,13 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const matchIntegrityEvents = match.integrityEvents || [];
   const proctorStatusesMap = tournament.proctorStatuses || {};
 
+  const history = useMoveHistoryNavigation({
+    totalMoves: matchMoves.length,
+    enabled: !expandedFeed,
+    resetKey: match.id,
+  });
+  const { viewPly } = history;
+
   const broadcasterRef = useRef<PlayerProctorBroadcaster | null>(null);
   const tabSwitchCountRef = useRef(0);
   const blurCountRef = useRef(0);
@@ -210,7 +217,6 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const prevStatusRef = useRef(match.status);
   const lowTimeBeepedRef = useRef(false);
   const timeoutClaimedRef = useRef(false);
-  const moveListEndRef = useRef<HTMLDivElement>(null);
 
   const screenStreamRef = useRef<MediaStream | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
@@ -332,8 +338,6 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
       else if (last.san === 'O-O' || last.san === 'O-O-O') playCastleSound();
       else if (last.san.includes('x')) playCaptureSound();
       else playMoveSound();
-      setViewPly(null);
-      moveListEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
     prevPlyRef.current = matchMoves.length;
   }, [matchMoves.length, match.status, matchMoves]);
@@ -635,7 +639,8 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
     }
     let cancelled = false;
     if (!evalEngineRef.current) evalEngineRef.current = new StockfishClient();
-    const targetFen = viewPly === null ? match.fen : match.moves[viewPly]?.fen || match.fen;
+    const targetFen =
+      viewPly === null ? match.fen : viewPly === -1 ? START_FEN : match.moves[viewPly]?.fen || match.fen;
     evalEngineRef.current
       .evaluate(targetFen, 9, 650)
       .then((res) => {
@@ -804,17 +809,18 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   };
 
   // Board display
-  const shownFen = viewPly === null ? match.fen : matchMoves[viewPly]?.fen || match.fen;
+  const shownFen =
+    viewPly === null ? match.fen : viewPly === -1 ? START_FEN : matchMoves[viewPly]?.fen || match.fen;
   const lastMoveObj =
-    viewPly === null
-      ? matchMoves.length
-        ? { from: matchMoves[matchMoves.length - 1].from, to: matchMoves[matchMoves.length - 1].to }
-        : null
-      : viewPly >= 0 && matchMoves[viewPly]
-      ? { from: matchMoves[viewPly].from, to: matchMoves[viewPly].to }
+    history.effectivePly >= 0 && matchMoves[history.effectivePly]
+      ? { from: matchMoves[history.effectivePly].from, to: matchMoves[history.effectivePly].to }
       : null;
 
-  const mat = useMemo(() => getMaterialDiff(shownFen), [shownFen]);
+  const captureMovesSlice = useMemo(
+    () => (history.effectivePly >= 0 ? matchMoves.slice(0, history.effectivePly + 1) : []),
+    [matchMoves, history.effectivePly]
+  );
+  const captureSummary = useCaptureSummary(shownFen, captureMovesSlice);
   const opening = useMemo(() => detectOpening(matchMoves.map((m) => m.san)), [matchMoves]);
 
   const topColor: Color = orientation === 'w' ? 'b' : 'w';
@@ -827,10 +833,12 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
   const bottomClock = bottomColor === 'w' ? clocks.w : clocks.b;
   const topTurn = match.status === 'live' && match.turn === topColor;
   const bottomTurn = match.status === 'live' && match.turn === bottomColor;
-  const topCaptured = topColor === 'w' ? mat.whiteCaptured : mat.blackCaptured;
-  const bottomCaptured = bottomColor === 'w' ? mat.whiteCaptured : mat.blackCaptured;
-  const topAdv = topColor === 'w' ? mat.whiteAdvantage : -mat.whiteAdvantage;
-  const bottomAdv = bottomColor === 'w' ? mat.whiteAdvantage : -mat.whiteAdvantage;
+  const topMat = getSideMaterial(captureSummary, topColor);
+  const bottomMat = getSideMaterial(captureSummary, bottomColor);
+  const topCaptured = topMat.captured;
+  const bottomCaptured = bottomMat.captured;
+  const topAdv = topMat.advantage;
+  const bottomAdv = bottomMat.advantage;
 
   const rawMatchChat = chatMessages.filter((c) => c.matchId === match.id);
   const hideSpectatorComms = isActiveParticipant && match.status !== 'finished';
@@ -894,16 +902,14 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
               )}
               {pStatus?.cameraActive && <Camera className="h-3.5 w-3.5 text-emerald-400" />}
             </div>
-            <div className="mt-0.5 flex h-4 items-center gap-1 overflow-hidden">
-              <span className="font-mono-tabular text-[10px] font-semibold text-slate-500">
-                {baseMin}+{incSec}
-              </span>
-              {captured.slice(0, 12).map((cp, i) => (
-                <ChessPiece key={`${cp}-${i}`} piece={cp} className="h-3.5 w-3.5 opacity-90" />
-              ))}
-              {adv > 0 && (
-                <span className="font-mono-tabular text-[11px] font-bold text-slate-300">+{adv}</span>
-              )}
+            <div className="mt-0.5">
+              <CapturedPiecesStrip
+                captured={captured}
+                advantage={adv}
+                hasAnyCaptures={topMat.hasAnyCaptures}
+                labelPrefix={`${baseMin}+${incSec}`}
+                compact
+              />
             </div>
           </div>
         </div>
@@ -1521,15 +1527,19 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
                 fen={shownFen}
                 orientation={orientation}
                 themeId={themeId}
-                interactive={isActiveParticipant && match.status === 'live' && viewPly === null}
+                interactive={isActiveParticipant && match.status === 'live' && !history.isViewingHistory}
                 playerColor={playerColor}
                 allowPremoves={true}
                 lastMove={lastMoveObj}
-                premoves={premoves}
-                onPremovesChange={(next) => {
-                  if (next.length > premoves.length) playPremoveSound();
-                  setPremoves(next);
-                }}
+                premoves={history.isViewingHistory ? [] : premoves}
+                onPremovesChange={
+                  history.isViewingHistory
+                    ? undefined
+                    : (next) => {
+                        if (next.length > premoves.length) playPremoveSound();
+                        setPremoves(next);
+                      }
+                }
                 onMove={handlePlayerMove}
               />
 
@@ -1796,64 +1806,68 @@ export const MatchArena: React.FC<MatchArenaProps> = ({
           </div>
 
           {sidebarTab === 'moves' && (
-            <div className="flex-1 overflow-y-auto p-3">
-              {matchMoves.length === 0 ? (
-                <div className="flex h-full flex-col items-center justify-center py-10 text-center text-xs text-slate-500">
-                  {match.status === 'live'
-                    ? "Game live — White's clock is running! White to make move 1."
-                    : match.status === 'waiting' && match.whiteReady && match.blackReady
-                    ? 'Both players ready — waiting for Host to start game.'
-                    : 'Waiting for match start.'}
-                </div>
-              ) : (
-                <div className="font-mono-tabular space-y-0.5 text-xs">
-                  {moveRows.map((row) => (
-                    <div
-                      key={row.num}
-                      className={`grid grid-cols-[34px_1fr_1fr] items-center rounded px-1.5 py-1 ${
-                        row.num % 2 === 0 ? 'bg-white/[0.03]' : ''
-                      }`}
-                    >
-                      <span className="text-slate-500">{row.num}.</span>
-                      <button
-                        type="button"
-                        onClick={() => row.w && setViewPly(row.w.ply - 1)}
-                        className={`cursor-pointer rounded px-2 py-0.5 text-left font-bold ${
-                          viewPly === (row.w?.ply ?? -9) - 1 ||
-                          (viewPly === null && row.w?.ply === matchMoves.length)
-                            ? 'bg-emerald-500/25 text-white'
-                            : 'text-slate-200 hover:bg-white/10'
+            <div className="flex min-h-0 flex-1 flex-col">
+              <div ref={history.listContainerRef} className="flex-1 overflow-y-auto p-3">
+                {matchMoves.length === 0 ? (
+                  <div className="flex h-full flex-col items-center justify-center py-10 text-center text-xs text-slate-500">
+                    {match.status === 'live'
+                      ? "Game live — White's clock is running! White to make move 1."
+                      : match.status === 'waiting' && match.whiteReady && match.blackReady
+                      ? 'Both players ready — waiting for Host to start game.'
+                      : 'Waiting for match start.'}
+                  </div>
+                ) : (
+                  <div className="font-mono-tabular space-y-0.5 text-xs">
+                    {moveRows.map((row) => (
+                      <div
+                        key={row.num}
+                        className={`grid grid-cols-[34px_1fr_1fr] items-center rounded px-1.5 py-1 ${
+                          row.num % 2 === 0 ? 'bg-white/[0.03]' : ''
                         }`}
                       >
-                        {row.w?.san || ''}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => row.b && setViewPly(row.b.ply - 1)}
-                        className={`cursor-pointer rounded px-2 py-0.5 text-left font-bold ${
-                          row.b &&
-                          (viewPly === row.b.ply - 1 ||
-                            (viewPly === null && row.b.ply === matchMoves.length))
-                            ? 'bg-emerald-500/25 text-white'
-                            : 'text-slate-200 hover:bg-white/10'
-                        }`}
-                      >
-                        {row.b?.san || ''}
-                      </button>
-                    </div>
-                  ))}
-                  <div ref={moveListEndRef} />
-                </div>
-              )}
-              {viewPly !== null && (
-                <button
-                  type="button"
-                  onClick={() => setViewPly(null)}
-                  className="btn-chess-secondary mt-3 w-full py-1.5 text-xs"
-                >
-                  Jump to Live Position
-                </button>
-              )}
+                        <span className="text-slate-500">{row.num}.</span>
+                        {row.w ? (
+                          <button
+                            type="button"
+                            ref={(el) => history.registerMoveEl(row.w!.ply - 1, el)}
+                            onClick={() => history.jumpToPly(row.w!.ply - 1)}
+                            className={`cursor-pointer rounded px-2 py-0.5 text-left font-bold ${
+                              history.effectivePly === row.w.ply - 1
+                                ? 'bg-emerald-500/25 text-white ring-1 ring-emerald-500/40'
+                                : 'text-slate-200 hover:bg-white/10'
+                            }`}
+                          >
+                            {row.w.san}
+                          </button>
+                        ) : (
+                          <span />
+                        )}
+                        {row.b ? (
+                          <button
+                            type="button"
+                            ref={(el) => history.registerMoveEl(row.b!.ply - 1, el)}
+                            onClick={() => history.jumpToPly(row.b!.ply - 1)}
+                            className={`cursor-pointer rounded px-2 py-0.5 text-left font-bold ${
+                              history.effectivePly === row.b.ply - 1
+                                ? 'bg-emerald-500/25 text-white ring-1 ring-emerald-500/40'
+                                : 'text-slate-200 hover:bg-white/10'
+                            }`}
+                          >
+                            {row.b.san}
+                          </button>
+                        ) : (
+                          <span />
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <MoveHistoryControls
+                history={history}
+                totalMoves={matchMoves.length}
+                className="border-t border-white/8 bg-[#131720] p-2.5"
+              />
             </div>
           )}
 

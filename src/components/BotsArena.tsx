@@ -15,9 +15,8 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { START_FEN, getMaterialDiff } from '../chess/bracket';
+import { START_FEN } from '../chess/bracket';
 import { detectOpening } from '../chess/openings';
-import { ChessPiece } from '../chess/pieces';
 import {
   isSoundMuted,
   playCaptureSound,
@@ -38,6 +37,8 @@ import {
   Color,
 } from '../types/tournament';
 import { BoardArrow, ChessBoard, QueuedPremove } from './ChessBoard';
+import { CapturedPiecesStrip, getSideMaterial, useCaptureSummary } from './CapturedPieces';
+import { MoveHistoryControls, useMoveHistoryNavigation } from './MoveHistoryControls';
 
 interface BotsArenaProps {
   themeId: BoardThemeId;
@@ -68,6 +69,8 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
   >([]);
   const [botThinking, setBotThinking] = useState(false);
   const [gameOverText, setGameOverText] = useState<{ title: string; sub: string } | null>(null);
+  const [gameOverDismissed, setGameOverDismissed] = useState(false);
+  const [gameSeq, setGameSeq] = useState(0);
   const [orientation, setOrientation] = useState<Color>('w');
   const [hintArrow, setHintArrow] = useState<BoardArrow[]>([]);
   const [premoves, setPremoves] = useState<QueuedPremove[]>([]);
@@ -93,7 +96,23 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
     }
   }, [fen]);
 
-  const mat = useMemo(() => getMaterialDiff(fen), [fen]);
+  const history = useMoveHistoryNavigation({
+    totalMoves: moves.length,
+    enabled: started || moves.length > 0,
+    resetKey: gameSeq,
+  });
+
+  const shownFen = history.isViewingHistory
+    ? history.viewPly === -1
+      ? START_FEN
+      : moves[history.viewPly!]?.fen ?? fen
+    : fen;
+
+  const visibleMoves = useMemo(
+    () => (history.effectivePly >= 0 ? moves.slice(0, history.effectivePly + 1) : []),
+    [moves, history.effectivePly]
+  );
+  const captureSummary = useCaptureSummary(shownFen, visibleMoves);
   const opening = useMemo(() => detectOpening(moves.map((m) => m.san)), [moves]);
 
   const playMoveAudio = (san: string) => {
@@ -129,8 +148,11 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
     setFen(START_FEN);
     setMoves([]);
     setHintArrow([]);
+    hintSeqRef.current += 1;
     setPremoves([]);
     setGameOverText(null);
+    setGameOverDismissed(false);
+    setGameSeq((s) => s + 1);
     setBotThinking(false);
     setStarted(true);
     setBotLine(BOT_STATUS_LINES.start[Math.floor(Math.random() * BOT_STATUS_LINES.start.length)]);
@@ -145,6 +167,7 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
       const nextFen = c.fen();
       setFen(nextFen);
       setHintArrow([]);
+      hintSeqRef.current += 1;
       setMoves((prev) => [
         ...prev,
         {
@@ -216,14 +239,17 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
     setMoves(nextMoves);
     setFen(nextFen);
     setHintArrow([]);
+    hintSeqRef.current += 1;
     setPremoves([]);
     setGameOverText(null);
+    setGameOverDismissed(false);
+    history.goLive();
     setBotLine(BOT_STATUS_LINES.takeback[Math.floor(Math.random() * BOT_STATUS_LINES.takeback.length)]);
   };
 
   const hintSeqRef = useRef(0);
   const handleShowHint = async () => {
-    if (gameOverText || chess.turn() !== playerColor) return;
+    if (gameOverText || history.isViewingHistory || chess.turn() !== playerColor) return;
     const seq = ++hintSeqRef.current;
     const targetFen = fen;
     try {
@@ -255,63 +281,107 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
     return c.pgn();
   };
 
-  const lastMove = moves.length ? { from: moves[moves.length - 1].from, to: moves[moves.length - 1].to } : null;
+  const lastMove =
+    history.effectivePly >= 0 && moves[history.effectivePly]
+      ? { from: moves[history.effectivePly].from, to: moves[history.effectivePly].to }
+      : null;
   const moveRows: Array<{ num: number; w?: (typeof moves)[0]; b?: (typeof moves)[0] }> = [];
   for (let i = 0; i < moves.length; i += 2) {
     moveRows.push({ num: Math.floor(i / 2) + 1, w: moves[i], b: moves[i + 1] });
   }
 
+  const botColor: Color = playerColor === 'w' ? 'b' : 'w';
+  const botMaterial = getSideMaterial(captureSummary, botColor);
+  const playerMaterial = getSideMaterial(captureSummary, playerColor);
+
+  const renderBotBar = () => (
+    <div className="flex items-center justify-between gap-2 rounded-xl border border-white/8 bg-[#181d27] px-3 py-2.5">
+      <div className="flex min-w-0 items-center gap-2.5">
+        <div
+          className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl font-mono-tabular text-xs font-black text-white shadow-inner ring-1 ring-white/15"
+          style={{ backgroundColor: selectedBot.avatarBg }}
+        >
+          {selectedBot.shortCode}
+          {botThinking && (
+            <span className="absolute -bottom-1 -right-1 h-3 w-3 animate-ping rounded-full bg-emerald-400" />
+          )}
+        </div>
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="truncate text-sm font-extrabold text-white">{selectedBot.name}</span>
+            <span className="text-xs font-normal text-slate-400">({botColor === 'w' ? 'White' : 'Black'})</span>
+            <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold text-[#fcd34d]">
+              {selectedBot.rating}
+            </span>
+            <span
+              className="rounded px-1.5 py-0.5 text-[9px] font-bold uppercase text-slate-950"
+              style={{ backgroundColor: selectedBot.accent }}
+            >
+              {selectedBot.badge}
+            </span>
+          </div>
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400">
+            <span>{botThinking ? <span className="text-emerald-400">Calculating...</span> : botLine}</span>
+          </div>
+          <div className="mt-1">
+            <CapturedPiecesStrip
+              captured={botMaterial.captured}
+              advantage={botMaterial.advantage}
+              hasAnyCaptures={botMaterial.hasAnyCaptures}
+              compact
+            />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+
+  const renderPlayerBar = () => (
+    <div className="flex items-center justify-between gap-2 rounded-xl border border-white/8 bg-[#181d27] px-3 py-2.5">
+      <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-300">
+          <User className="h-5 w-5" />
+        </div>
+        <div className="min-w-0">
+          <div className="text-sm font-extrabold text-white">
+            You <span className="text-xs font-normal text-slate-400">({playerColor === 'w' ? 'White' : 'Black'})</span>
+          </div>
+          <div className="text-[11px] text-slate-400">
+            {opening ? opening.name : 'Local Stockfish WASM Engine'}
+          </div>
+          <div className="mt-1">
+            <CapturedPiecesStrip
+              captured={playerMaterial.captured}
+              advantage={playerMaterial.advantage}
+              hasAnyCaptures={playerMaterial.hasAnyCaptures}
+              compact
+            />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+
+  const topBar = orientation === playerColor ? renderBotBar() : renderPlayerBar();
+  const bottomBar = orientation === playerColor ? renderPlayerBar() : renderBotBar();
+
   return (
     <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_390px]">
       <div className="mx-auto flex w-full max-w-[650px] flex-col gap-2">
-        <div className="flex items-center justify-between rounded-xl border border-white/8 bg-[#181d27] px-3 py-2.5">
-          <div className="flex items-center gap-2.5">
-            <div
-              className="relative flex h-10 w-10 items-center justify-center rounded-xl font-mono-tabular text-xs font-black text-white shadow-inner ring-1 ring-white/15"
-              style={{ backgroundColor: selectedBot.avatarBg }}
-            >
-              {selectedBot.shortCode}
-              {botThinking && (
-                <span className="absolute -bottom-1 -right-1 h-3 w-3 animate-ping rounded-full bg-emerald-400" />
-              )}
-            </div>
-            <div>
-              <div className="flex items-center gap-1.5">
-                <span className="text-sm font-extrabold text-white">{selectedBot.name}</span>
-                <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold text-[#fcd34d]">
-                  {selectedBot.rating}
-                </span>
-                <span
-                  className="rounded px-1.5 py-0.5 text-[9px] font-bold uppercase text-slate-950"
-                  style={{ backgroundColor: selectedBot.accent }}
-                >
-                  {selectedBot.badge}
-                </span>
-              </div>
-              <div className="text-[11px] text-slate-400">
-                {botThinking ? <span className="text-emerald-400">Calculating...</span> : botLine}
-              </div>
-            </div>
-          </div>
-          <div className="flex items-center gap-0.5">
-            {(playerColor === 'w' ? mat.blackCaptured : mat.whiteCaptured).slice(0, 8).map((p, i) => (
-              <ChessPiece key={`${p}-${i}`} piece={p} className="h-4 w-4" />
-            ))}
-          </div>
-        </div>
+        {topBar}
 
         <div className="relative">
           <ChessBoard
-            fen={fen}
+            fen={shownFen}
             orientation={orientation}
             themeId={themeId}
-            interactive={started && !gameOverText}
+            interactive={started && !gameOverText && !history.isViewingHistory}
             playerColor={playerColor}
             allowPremoves={true}
             lastMove={lastMove}
-            premoves={premoves}
-            onPremovesChange={setPremoves}
-            externalArrows={hintArrow}
+            premoves={history.isViewingHistory ? [] : premoves}
+            onPremovesChange={history.isViewingHistory ? undefined : setPremoves}
+            externalArrows={history.isViewingHistory ? [] : hintArrow}
             onMove={(f, t, p) => applyMove(f, t, p)}
           />
 
@@ -339,7 +409,7 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
             </div>
           )}
 
-          {gameOverText && (
+          {gameOverText && !history.isViewingHistory && !gameOverDismissed && (
             <div className="absolute inset-0 z-20 flex items-center justify-center rounded-md bg-black/65 p-4 backdrop-blur-[2px]">
               <div className="animate-pop-in surface-card w-full max-w-sm p-5 text-center">
                 <div className="mx-auto mb-2 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#f5b82e]/15 text-[#fcd34d]">
@@ -364,6 +434,13 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
                   </button>
                   <button
                     type="button"
+                    onClick={() => setGameOverDismissed(true)}
+                    className="btn-chess-secondary py-2 text-xs"
+                  >
+                    Inspect Board & Moves
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => startNewGame(selectedBot)}
                     className="btn-chess-secondary py-2 text-xs"
                   >
@@ -375,26 +452,7 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
           )}
         </div>
 
-        <div className="flex items-center justify-between rounded-xl border border-white/8 bg-[#181d27] px-3 py-2.5">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-300">
-              <User className="h-5 w-5" />
-            </div>
-            <div>
-              <div className="text-sm font-extrabold text-white">
-                You <span className="text-xs font-normal text-slate-400">({playerColor === 'w' ? 'White' : 'Black'})</span>
-              </div>
-              <div className="text-[11px] text-slate-400">
-                {opening ? opening.name : 'Local Stockfish WASM Engine'}
-              </div>
-            </div>
-          </div>
-          <div className="flex items-center gap-0.5">
-            {(playerColor === 'w' ? mat.whiteCaptured : mat.blackCaptured).slice(0, 8).map((p, i) => (
-              <ChessPiece key={`${p}-${i}`} piece={p} className="h-4 w-4" />
-            ))}
-          </div>
-        </div>
+        {bottomBar}
       </div>
 
       <div className="surface-card flex flex-col overflow-hidden">
@@ -446,12 +504,13 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
         </div>
 
         <div className="flex items-center gap-2 px-3 pb-3">
-          <span className="text-[11px] font-bold text-slate-400">Side:</span>
+          <span className="text-[11px] font-bold text-slate-400" title="Applies when starting a New Game">Side:</span>
           {(['w', 'random', 'b'] as const).map((side) => (
             <button
               key={side}
               type="button"
               onClick={() => setPlayAsChoice(side)}
+              title="Applies when starting a New Game"
               className={`flex-1 cursor-pointer rounded-lg py-1.5 text-xs font-bold transition ${
                 playAsChoice === side
                   ? 'bg-[#202634] text-white ring-1 ring-emerald-500'
@@ -463,21 +522,56 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
           ))}
         </div>
 
-        <div className="mx-3 min-h-[160px] max-h-[240px] flex-1 overflow-y-auto rounded-xl border border-white/6 bg-[#0e1117] p-2.5">
+        <div
+          ref={history.listContainerRef}
+          className="mx-3 min-h-[160px] max-h-[240px] flex-1 overflow-y-auto rounded-xl border border-white/6 bg-[#0e1117] p-2.5"
+        >
           {moveRows.length === 0 ? (
             <div className="py-8 text-center text-xs text-slate-500">No moves yet. Start the game to begin.</div>
           ) : (
             <div className="font-mono-tabular space-y-0.5 text-xs">
               {moveRows.map((r) => (
-                <div key={r.num} className="grid grid-cols-[28px_1fr_1fr] rounded px-1 py-0.5 even:bg-white/[0.03]">
+                <div key={r.num} className="grid grid-cols-[28px_1fr_1fr] items-center gap-0.5 rounded px-1 py-0.5 even:bg-white/[0.03]">
                   <span className="text-slate-500">{r.num}.</span>
-                  <span className="font-bold text-white">{r.w?.san || ''}</span>
-                  <span className="font-bold text-slate-300">{r.b?.san || ''}</span>
+                  {r.w ? (
+                    <button
+                      type="button"
+                      ref={(el) => history.registerMoveEl(r.w!.ply - 1, el)}
+                      onClick={() => history.jumpToPly(r.w!.ply - 1)}
+                      className={`cursor-pointer rounded px-1.5 py-0.5 text-left font-bold transition ${
+                        history.effectivePly === r.w.ply - 1
+                          ? 'bg-emerald-500/25 text-white ring-1 ring-emerald-500/40'
+                          : 'text-white hover:bg-white/10'
+                      }`}
+                    >
+                      {r.w.san}
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                  {r.b ? (
+                    <button
+                      type="button"
+                      ref={(el) => history.registerMoveEl(r.b!.ply - 1, el)}
+                      onClick={() => history.jumpToPly(r.b!.ply - 1)}
+                      className={`cursor-pointer rounded px-1.5 py-0.5 text-left font-bold transition ${
+                        history.effectivePly === r.b.ply - 1
+                          ? 'bg-emerald-500/25 text-white ring-1 ring-emerald-500/40'
+                          : 'text-slate-300 hover:bg-white/10'
+                      }`}
+                    >
+                      {r.b.san}
+                    </button>
+                  ) : (
+                    <span />
+                  )}
                 </div>
               ))}
             </div>
           )}
         </div>
+
+        <MoveHistoryControls history={history} totalMoves={moves.length} className="mx-3 mt-2" />
 
         <div className="mt-3 space-y-2 border-t border-white/8 bg-[#131720] p-3">
           <div className="grid grid-cols-3 gap-1.5">
@@ -492,7 +586,7 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
             <button
               type="button"
               onClick={handleShowHint}
-              disabled={!started || Boolean(gameOverText) || botThinking}
+              disabled={!started || Boolean(gameOverText) || botThinking || history.isViewingHistory}
               className="btn-chess-secondary flex items-center justify-center gap-1 py-2 text-xs text-[#fcd34d]"
             >
               <Lightbulb className="h-3.5 w-3.5" /> Hint
@@ -505,6 +599,21 @@ export const BotsArena: React.FC<BotsArenaProps> = ({ themeId, onThemeChange, on
               <FlipVertical className="h-3.5 w-3.5" /> Flip
             </button>
           </div>
+          {gameOverText && (gameOverDismissed || history.isViewingHistory) && (
+            <button
+              type="button"
+              onClick={() =>
+                onReviewPgn(
+                  buildPgn(),
+                  playerColor === 'w' ? 'Player' : selectedBot.name,
+                  playerColor === 'b' ? 'Player' : selectedBot.name
+                )
+              }
+              className="btn-chess-secondary flex w-full items-center justify-center gap-1.5 py-2 text-xs text-emerald-300"
+            >
+              <Sparkles className="h-3.5 w-3.5" /> Analyze Game Review
+            </button>
+          )}
           <div className="flex gap-1.5">
             <button
               type="button"

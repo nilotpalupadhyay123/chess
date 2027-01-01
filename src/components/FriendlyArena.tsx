@@ -21,10 +21,11 @@ import {
   X,
   Eye,
 } from 'lucide-react';
-import { formatClock } from '../chess/bracket';
+import { START_FEN, formatClock } from '../chess/bracket';
 import {
   isSoundMuted,
   playCaptureSound,
+  playCastleSound,
   playCheckSound,
   playGameEndSound,
   playGameStartSound,
@@ -71,6 +72,8 @@ import {
 } from '../types/tournament';
 import { PlayerAvatar } from './Badges';
 import { ChessBoard, QueuedPremove } from './ChessBoard';
+import { CapturedPiecesStrip, getSideMaterial, useCaptureSummary } from './CapturedPieces';
+import { MoveHistoryControls, useMoveHistoryNavigation } from './MoveHistoryControls';
 
 interface FriendlyArenaProps {
   tournamentCode: string;
@@ -152,6 +155,7 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
   const timeoutClaimedRef = useRef(false);
   const prevPlyRef = useRef(0);
   const prevStatusRef = useRef<string | null>(null);
+  const prevItemKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (defaultDisplayName && !roomNameDraft) setRoomNameDraft(defaultDisplayName);
@@ -206,6 +210,30 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
   const isRoomView = Boolean(activeRoomCode && activeRoom);
   const liveItem = isRoomView ? activeRoom! : activeGame;
 
+  const liveItemKey = isRoomView ? `room:${activeRoomCode}` : openGameId ? `game:${openGameId}` : null;
+
+  const history = useMoveHistoryNavigation({
+    totalMoves: liveItem?.moves.length ?? 0,
+    enabled: Boolean(liveItem),
+    resetKey: liveItemKey,
+  });
+
+  const shownFenForCaptures = liveItem
+    ? history.isViewingHistory
+      ? history.viewPly === -1
+        ? START_FEN
+        : liveItem.moves[history.viewPly!]?.fen || liveItem.fen
+      : liveItem.fen
+    : START_FEN;
+  const captureMovesSlice = useMemo(
+    () =>
+      liveItem && history.effectivePly >= 0
+        ? liveItem.moves.slice(0, history.effectivePly + 1)
+        : [],
+    [liveItem, history.effectivePly]
+  );
+  const captureSummary = useCaptureSummary(shownFenForCaptures, captureMovesSlice);
+
   const myColor: Color | null = isRoomView
     ? activeRoom!.whiteId === roomPlayerId
       ? 'w'
@@ -230,9 +258,23 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
     return () => clearInterval(id);
   }, [liveItem?.status, openGameId, activeRoomCode, getServerNow]);
 
-  // Sounds for active game/room
+  // Sounds & per-game state reset when switching between rooms/games
   useEffect(() => {
-    if (!liveItem) return;
+    if (!liveItem || !liveItemKey) {
+      prevItemKeyRef.current = null;
+      prevPlyRef.current = 0;
+      prevStatusRef.current = null;
+      return;
+    }
+    if (prevItemKeyRef.current !== liveItemKey) {
+      prevItemKeyRef.current = liveItemKey;
+      prevPlyRef.current = liveItem.moves.length;
+      prevStatusRef.current = liveItem.status;
+      setResignConfirm(false);
+      setPremoves([]);
+      setCopiedPgn(false);
+      return;
+    }
     if (prevStatusRef.current && prevStatusRef.current !== 'active' && liveItem.status === 'active') {
       playGameStartSound();
     }
@@ -247,12 +289,13 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
       const last = liveItem.moves[liveItem.moves.length - 1];
       if (last.san.includes('#') || last.san.includes('+')) playCheckSound();
       else if (last.san.includes('=')) playPromoteSound();
+      else if (last.san === 'O-O' || last.san === 'O-O-O') playCastleSound();
       else if (last.san.includes('x')) playCaptureSound();
       else playMoveSound();
     }
     prevPlyRef.current = liveItem.moves.length;
     prevStatusRef.current = liveItem.status;
-  }, [liveItem]);
+  }, [liveItem, liveItemKey]);
 
   // Auto-claim timeout when either player's server clock reaches 0 (participants only, retry on blip)
   const clocks = liveItem
@@ -417,9 +460,18 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
   if (liveItem) {
     const topColor: Color = orientation === 'w' ? 'b' : 'w';
     const bottomColor: Color = orientation;
-    const lastMv = liveItem.moves.length
-      ? { from: liveItem.moves[liveItem.moves.length - 1].from, to: liveItem.moves[liveItem.moves.length - 1].to }
-      : null;
+    const shownFen = history.isViewingHistory
+      ? history.viewPly === -1
+        ? START_FEN
+        : liveItem.moves[history.viewPly!]?.fen || liveItem.fen
+      : liveItem.fen;
+    const lastMv =
+      history.effectivePly >= 0 && liveItem.moves[history.effectivePly]
+        ? {
+            from: liveItem.moves[history.effectivePly].from,
+            to: liveItem.moves[history.effectivePly].to,
+          }
+        : null;
 
     const renderPlayerBar = (c: Color) => {
       const name =
@@ -428,9 +480,10 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
           : liveItem.blackName || (isRoomView && activeRoom!.status === 'waiting' ? 'Waiting for friend...' : 'Black');
       const clk = c === 'w' ? clocks.w : clocks.b;
       const isTurn = liveItem.status === 'active' && liveItem.turn === c;
+      const sideMat = getSideMaterial(captureSummary, c);
       return (
-        <div className="flex items-center justify-between rounded-xl border border-white/8 bg-[#181d27] px-3 py-2">
-          <div className="flex items-center gap-2.5">
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-white/8 bg-[#181d27] px-3 py-2">
+          <div className="flex min-w-0 items-center gap-2.5">
             <PlayerAvatar
               player={{
                 name,
@@ -439,15 +492,23 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
               }}
               size="sm"
             />
-            <div>
-              <div className="text-sm font-bold text-white">{name}</div>
+            <div className="min-w-0">
+              <div className="truncate text-sm font-bold text-white">{name}</div>
               <div className="text-[10px] font-semibold uppercase text-slate-400">
                 {c === 'w' ? 'White' : 'Black'} • Unrated Friendly
+              </div>
+              <div className="mt-0.5">
+                <CapturedPiecesStrip
+                  captured={sideMat.captured}
+                  advantage={sideMat.advantage}
+                  hasAnyCaptures={sideMat.hasAnyCaptures}
+                  compact
+                />
               </div>
             </div>
           </div>
           <div
-            className={`font-mono-tabular rounded-lg px-3 py-1.5 text-lg font-black ${
+            className={`font-mono-tabular shrink-0 rounded-lg px-3 py-1.5 text-lg font-black ${
               isTurn
                 ? clk < 15_000
                   ? 'bg-red-600 text-white'
@@ -584,14 +645,14 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
           <div className="mx-auto w-full max-w-[600px] space-y-2.5">
             {renderPlayerBar(topColor)}
             <ChessBoard
-              fen={liveItem.fen}
+              fen={shownFen}
               orientation={orientation}
               themeId={themeId}
-              interactive={Boolean(myColor && liveItem.status === 'active')}
+              interactive={Boolean(myColor && liveItem.status === 'active' && !history.isViewingHistory)}
               playerColor={myColor}
               allowPremoves={Boolean(myColor && liveItem.status === 'active')}
-              premoves={premoves}
-              onPremovesChange={setPremoves}
+              premoves={history.isViewingHistory ? [] : premoves}
+              onPremovesChange={history.isViewingHistory ? undefined : setPremoves}
               lastMove={lastMv}
               onMove={handleBoardMove}
             />
@@ -825,23 +886,63 @@ export const FriendlyArena: React.FC<FriendlyArenaProps> = ({
                   </button>
                 )}
               </div>
-              <div className="max-h-64 overflow-y-auto rounded-xl bg-[#131720] p-2.5 font-mono-tabular text-xs">
+              <div
+                ref={history.listContainerRef}
+                className="max-h-64 overflow-y-auto rounded-xl bg-[#131720] p-2.5 font-mono-tabular text-xs"
+              >
                 {liveItem.moves.length === 0 ? (
                   <div className="text-slate-500">
                     {liveItem.status === 'waiting' ? 'Waiting for friend to join...' : "Waiting for White's first move..."}
                   </div>
                 ) : (
-                  <div className="grid grid-cols-[28px_1fr_1fr] gap-y-1">
-                    {Array.from({ length: Math.ceil(liveItem.moves.length / 2) }).map((_, i) => (
-                      <React.Fragment key={i}>
-                        <span className="text-slate-500">{i + 1}.</span>
-                        <span className="font-semibold text-white">{liveItem.moves[i * 2]?.san}</span>
-                        <span className="text-slate-300">{liveItem.moves[i * 2 + 1]?.san || ''}</span>
-                      </React.Fragment>
-                    ))}
+                  <div className="grid grid-cols-[28px_1fr_1fr] items-center gap-0.5">
+                    {Array.from({ length: Math.ceil(liveItem.moves.length / 2) }).map((_, i) => {
+                      const wIdx = i * 2;
+                      const bIdx = i * 2 + 1;
+                      const wMove = liveItem.moves[wIdx];
+                      const bMove = liveItem.moves[bIdx];
+                      return (
+                        <React.Fragment key={i}>
+                          <span className="text-slate-500">{i + 1}.</span>
+                          {wMove ? (
+                            <button
+                              type="button"
+                              ref={(el) => history.registerMoveEl(wIdx, el)}
+                              onClick={() => history.jumpToPly(wIdx)}
+                              className={`cursor-pointer rounded px-1.5 py-0.5 text-left font-semibold transition ${
+                                history.effectivePly === wIdx
+                                  ? 'bg-emerald-500/25 text-white ring-1 ring-emerald-500/40'
+                                  : 'text-white hover:bg-white/10'
+                              }`}
+                            >
+                              {wMove.san}
+                            </button>
+                          ) : (
+                            <span />
+                          )}
+                          {bMove ? (
+                            <button
+                              type="button"
+                              ref={(el) => history.registerMoveEl(bIdx, el)}
+                              onClick={() => history.jumpToPly(bIdx)}
+                              className={`cursor-pointer rounded px-1.5 py-0.5 text-left font-semibold transition ${
+                                history.effectivePly === bIdx
+                                  ? 'bg-emerald-500/25 text-white ring-1 ring-emerald-500/40'
+                                  : 'text-slate-300 hover:bg-white/10'
+                              }`}
+                            >
+                              {bMove.san}
+                            </button>
+                          ) : (
+                            <span />
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
                   </div>
                 )}
               </div>
+              <MoveHistoryControls history={history} totalMoves={liveItem.moves.length} />
             </div>
           </div>
         </div>
